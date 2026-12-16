@@ -1,0 +1,7 @@
+# Findings gitleaks may ignore. Each line is a fingerprint: commit:file:rule:line.
+# Only ever list test data that is not a secret, with the reason.
+#
+# A fake "BEGIN OPENSSH PRIVATE KEY" header (no key material) that a hostile-input
+# test wrote to a temporary file. The test now builds the header at run time; this
+# entry only covers the commit that still had it as a literal.
+d8b505c0412004be42dfd0c77c43f4e8fe61148f:crates/qfo-core/tests/hostile.rs:private-key:867

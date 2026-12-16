@@ -1,0 +1,1115 @@
+//! The transfer engine.
+//!
+//! One file at a time, in queue order:
+//! 1. stream the source in chunks into `<name>.qfo-part` in the destination
+//!    folder, hashing it (BLAKE3) while reading;
+//! 2. flush the file to the device, read it back and compare hashes;
+//! 3. set its timestamps (for the timestamp methods);
+//! 4. rename it to its final name (only now is an existing file replaced) and
+//!    flush the folder;
+//! 5. record it in the resume journal.
+//!
+//! The source is only ever opened for reading. A cancelled or failed transfer
+//! removes its partial file, keeps the journal, and resumes from the first
+//! unfinished file next time.
+
+use crate::audio::has_audio_extension;
+use crate::destfs::{DestFs, ReadBack, Times};
+use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
+use crate::events::{Event, EventSink};
+use crate::fsinfo::FsKind;
+use crate::journal::{EntryStatus, Journal, JournalLock};
+use crate::manifest::{Manifest, ManifestEntry};
+use crate::naming::{fold_key, with_counter, NameSet};
+use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
+use crate::srcfile::{open_source, SourceError};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_normalization::UnicodeNormalization;
+
+/// What to do when a file with the planned name already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    /// Leave the existing file alone.
+    Skip,
+    /// Write the new file as `name (2).ext`.
+    #[default]
+    KeepBoth,
+    /// Replace the existing file, but only once the new one is fully verified.
+    Replace,
+}
+
+impl ConflictPolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().replace('_', "-").as_str() {
+            "skip" => Some(Self::Skip),
+            "keep-both" | "keepboth" => Some(Self::KeepBoth),
+            "replace" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
+
+/// Default copy chunk size.
+pub const CHUNK_SIZE: usize = 1024 * 1024;
+
+/// Options for a transfer.
+#[derive(Debug, Clone)]
+pub struct TransferOptions {
+    pub conflict: ConflictPolicy,
+    /// Read each file back and compare hashes (on by default).
+    pub verify: bool,
+    pub chunk_size: usize,
+    /// The folder holding the resume journal (the app's data folder).
+    pub journal_dir: PathBuf,
+    /// "Now", for the timestamp base (tests set it).
+    pub now: Option<SystemTime>,
+    /// Replace the set of files an earlier QFO transfer wrote into this
+    /// folder (finding R-M4; see [`crate::manifest`]): a same-named earlier
+    /// file is replaced instead of kept beside the new one, and once every
+    /// new file is written and verified, earlier files that are not part of
+    /// this transfer are removed. Only files in the manifest whose contents
+    /// still match the recorded hash are touched. Needs `verify`.
+    pub replace_earlier: bool,
+}
+
+impl TransferOptions {
+    pub fn new(journal_dir: impl Into<PathBuf>) -> Self {
+        TransferOptions {
+            conflict: ConflictPolicy::default(),
+            verify: true,
+            chunk_size: CHUNK_SIZE,
+            journal_dir: journal_dir.into(),
+            now: None,
+            replace_earlier: false,
+        }
+    }
+}
+
+/// Cancel and pause switches, shared with the user interface.
+#[derive(Debug, Default)]
+pub struct TransferControl {
+    cancelled: AtomicBool,
+    paused: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl TransferControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.wake.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn pause(&self) {
+        if let Ok(mut p) = self.paused.lock() {
+            *p = true;
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Ok(mut p) = self.paused.lock() {
+            *p = false;
+        }
+        self.wake.notify_all();
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.lock().map(|p| *p).unwrap_or(false)
+    }
+
+    /// Blocks while paused. Returns false if cancelled.
+    fn wait_while_paused(&self, sink: &dyn EventSink) -> bool {
+        let Ok(mut paused) = self.paused.lock() else {
+            return !self.is_cancelled();
+        };
+        if *paused && !self.is_cancelled() {
+            sink.emit(Event::Paused);
+            while *paused && !self.is_cancelled() {
+                match self.wake.wait_timeout(paused, Duration::from_millis(100)) {
+                    Ok((g, _)) => paused = g,
+                    Err(_) => return false,
+                }
+            }
+            if !self.is_cancelled() {
+                sink.emit(Event::Resumed);
+            }
+        }
+        !self.is_cancelled()
+    }
+}
+
+/// What happened to one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileOutcome {
+    pub index: usize,
+    pub name: String,
+    pub status: EntryStatus,
+    pub hash: Option<String>,
+    /// Where the verifying read-back came from (see [`ReadBack`]).
+    pub read_back: Option<ReadBack>,
+}
+
+/// The result of a finished transfer.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferReport {
+    pub copied: usize,
+    pub skipped: usize,
+    pub bytes_copied: u64,
+    /// Queue position the run started from (non-zero when resuming).
+    pub resumed_from: usize,
+    pub files: Vec<FileOutcome>,
+    pub playlist: Option<String>,
+    /// Earlier QFO files removed (with `replace_earlier`).
+    pub removed_earlier: Vec<String>,
+    /// Set when the resume journal was damaged and set aside (R-L8).
+    pub journal_problem: Option<String>,
+    pub journal: Journal,
+}
+
+/// Runs transfers, one at a time.
+#[derive(Debug, Default, Clone)]
+pub struct TransferEngine {
+    running: Arc<AtomicBool>,
+}
+
+struct RunningGuard(Arc<AtomicBool>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Maps a destination I/O error to a QFO error, checking whether the drive
+/// is still there.
+fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoError {
+    let gone = !fs.is_dir(dest);
+    let code = match classify_io(e) {
+        _ if gone => ErrorCode::E103,
+        IoClass::Disconnected => ErrorCode::E103,
+        IoClass::Full => ErrorCode::E104,
+        IoClass::TooLarge => ErrorCode::E105,
+        IoClass::BadName => ErrorCode::E106,
+        IoClass::Permission => ErrorCode::E107,
+        IoClass::NotFound | IoClass::Other => ErrorCode::E199,
+    };
+    let msg = match code {
+        ErrorCode::E103 => format!("the destination was disconnected while {what}"),
+        ErrorCode::E104 => format!("the destination is full ({what})"),
+        _ => format!("{what}: {e}"),
+    };
+    QfoError::new(code, msg)
+}
+
+fn source_open_error(e: SourceError, what: &str) -> QfoError {
+    match e {
+        SourceError::Io(e) => source_error(&e, what),
+        other => {
+            let mut err = QfoError::new(ErrorCode::E101, other.to_string());
+            if let Some(fix) = other.fix() {
+                err.fix = fix;
+            }
+            err
+        }
+    }
+}
+
+fn source_error(e: &io::Error, what: &str) -> QfoError {
+    let code = match classify_io(e) {
+        IoClass::Permission => ErrorCode::E107,
+        _ => ErrorCode::E101,
+    };
+    QfoError::new(code, format!("{what}: {e}"))
+}
+
+impl TransferEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Runs (or resumes) `plan`. Only one transfer runs per engine at a time;
+    /// a second call while one is running fails with `QFO-E110`.
+    pub fn run(
+        &self,
+        plan: &Plan,
+        fs: &dyn DestFs,
+        opts: &TransferOptions,
+        control: &TransferControl,
+        sink: &dyn EventSink,
+    ) -> Result<TransferReport, QfoError> {
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(QfoError::new(
+                ErrorCode::E110,
+                "a transfer is already running",
+            ));
+        }
+        let _guard = RunningGuard(Arc::clone(&self.running));
+        let result = Run {
+            plan,
+            fs,
+            opts,
+            control,
+            sink,
+        }
+        .go();
+        if let Err(e) = &result {
+            sink.emit(Event::TransferFailed {
+                code: e.code,
+                message: e.message.clone(),
+            });
+        }
+        result
+    }
+}
+
+struct Run<'a> {
+    plan: &'a Plan,
+    fs: &'a dyn DestFs,
+    opts: &'a TransferOptions,
+    control: &'a TransferControl,
+    sink: &'a dyn EventSink,
+}
+
+impl Run<'_> {
+    fn save(&self, journal: &Journal) -> Result<(), QfoError> {
+        journal.save(&self.opts.journal_dir).map_err(|e| {
+            QfoError::new(
+                ErrorCode::E113,
+                format!("cannot save the resume journal: {e}"),
+            )
+        })
+    }
+
+    /// Loads a matching unfinished journal, or starts a new one. Leftover
+    /// partial files recorded in any old journal for this folder are removed.
+    fn open_journal(&self, manifest: &mut Manifest) -> Result<(Journal, Option<String>), QfoError> {
+        let plan = self.plan;
+        let id = plan.id();
+        // A damaged journal is not silently dropped (finding R-L8): it is
+        // kept as `<journal>.bak` for inspection, the problem is reported,
+        // and the transfer starts afresh (files already there are detected).
+        let mut problem = None;
+        let old = match Journal::load_for(&self.opts.journal_dir, &plan.dest_dir) {
+            Ok(j) => j,
+            Err(e) => {
+                let path = Journal::path_for(&self.opts.journal_dir, &plan.dest_dir);
+                let mut bak = path.clone().into_os_string();
+                bak.push(".bak");
+                let bak = PathBuf::from(bak);
+                let backup = std::fs::rename(&path, &bak)
+                    .ok()
+                    .and_then(|_| bak.file_name())
+                    .map(|n| n.to_string_lossy().into_owned());
+                self.sink.emit(Event::JournalDamaged {
+                    message: e.message.clone(),
+                    backup: backup.clone(),
+                });
+                problem = Some(match backup {
+                    Some(b) => format!("{} (kept as {b})", e.message),
+                    None => e.message,
+                });
+                None
+            }
+        };
+        let mut journal = match old {
+            Some(j) if j.plan_id == id && !j.completed && j.entries.len() == plan.files.len() => j,
+            other => {
+                if let Some(o) = other {
+                    if o.dest_dir == plan.dest_dir {
+                        self.clean_parts(&o);
+                        // What the old transfer wrote stays known.
+                        manifest.record_journal(&o);
+                        let _ = manifest.save(&self.opts.journal_dir);
+                    }
+                }
+                let now = self.opts.now.unwrap_or_else(SystemTime::now);
+                let base = timestamp_base(now, plan.files.len(), plan.time_step());
+                Journal::new(plan, secs(base))
+            }
+        };
+        self.clean_parts(&journal);
+        // Files an earlier run finished must still be there, whole: a file
+        // deleted or truncated since is copied again (finding R-L9).
+        if journal
+            .entries
+            .iter()
+            .any(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+        {
+            let present: HashMap<String, u64> = self
+                .fs
+                .list(&plan.dest_dir)
+                .map_err(|e| dest_error(&e, self.fs, &plan.dest_dir, "listing the destination"))?
+                .into_iter()
+                .map(|f| (f.name.nfc().collect::<String>(), f.size))
+                .collect();
+            for e in &mut journal.entries {
+                let Some(name) = e.final_name.as_deref() else {
+                    continue;
+                };
+                let size = present.get(&name.nfc().collect::<String>()).copied();
+                let still_there = match e.status {
+                    EntryStatus::Done => size == Some(e.size),
+                    EntryStatus::Skipped => size.is_some(),
+                    _ => true,
+                };
+                if !still_there {
+                    e.status = EntryStatus::Pending;
+                    e.final_name = None;
+                    e.hash = None;
+                    e.read_back = None;
+                }
+            }
+        }
+        for e in &mut journal.entries {
+            if e.status == EntryStatus::InProgress {
+                e.status = EntryStatus::Pending;
+                e.part_name = None;
+                e.part_id = None;
+            }
+        }
+        Ok((journal, problem))
+    }
+
+    /// Removes `.qfo-part` files this journal says QFO created. Nothing else
+    /// is ever deleted, and only in this plan's destination folder: never in
+    /// a folder a (possibly tampered) journal names (finding L2).
+    fn clean_parts(&self, journal: &Journal) {
+        if journal.dest_dir != self.plan.dest_dir {
+            return;
+        }
+        for e in &journal.entries {
+            if let Some(part) = &e.part_name {
+                if !part.ends_with(PART_SUFFIX) {
+                    continue;
+                }
+                let p = self.plan.dest_dir.join(part);
+                // Only QFO's own file: the one whose identity was recorded
+                // when it was created. If QFO stopped between recording the
+                // name and recording the identity, it had written nothing
+                // yet, so only an empty file can be its own.
+                let ours = match (self.fs.file_info(&p), e.part_id) {
+                    (Ok((id, _)), Some(want)) => id == want,
+                    (Ok((_, len)), None) => len == 0,
+                    (Err(_), _) => false,
+                };
+                if ours && self.fs.remove_file(&p).is_ok() {
+                    self.sink.emit(Event::PartCleanedUp { name: part.clone() });
+                }
+            }
+        }
+    }
+
+    fn go(self) -> Result<TransferReport, QfoError> {
+        let plan = self.plan;
+        if let Some(e) = plan.errors().find(|i| i.code != ErrorCode::E104) {
+            return Err(QfoError::new(
+                ErrorCode::E115,
+                format!("the plan has problems: {}", e.message),
+            ));
+        }
+        if !self.fs.is_dir(&plan.dest_dir) {
+            return Err(QfoError::new(
+                ErrorCode::E103,
+                "the destination is not connected",
+            ));
+        }
+        // One transfer per destination and journal folder, across processes.
+        let _lock = JournalLock::try_acquire(&self.opts.journal_dir, &plan.dest_dir)
+            .map_err(|e| {
+                QfoError::new(
+                    ErrorCode::E113,
+                    format!("cannot lock the resume journal: {e}"),
+                )
+            })?
+            .ok_or_else(|| {
+                QfoError::new(
+                    ErrorCode::E110,
+                    "another transfer to this destination is already running",
+                )
+            })?;
+        let mut manifest = Manifest::load_for(&self.opts.journal_dir, &plan.dest_dir);
+        let (mut journal, journal_problem) = self.open_journal(&mut manifest)?;
+        let start = journal.first_unfinished().unwrap_or(journal.entries.len());
+
+        // Space for what is left, now (some files may already be there).
+        let remaining: u64 = journal.entries[start..]
+            .iter()
+            .filter(|e| e.status == EntryStatus::Pending)
+            .map(|e| e.size)
+            .sum();
+        if let Ok(free) = self.fs.free_bytes(&plan.dest_dir) {
+            let margin = (16 * 1024 * 1024u64).max(remaining / 100);
+            if remaining > 0 && remaining.saturating_add(margin) > free {
+                return Err(QfoError::new(
+                    ErrorCode::E104,
+                    format!("not enough free space: {remaining} bytes to copy, {free} free"),
+                ));
+            }
+        }
+        self.save(&journal)?;
+        self.sink.emit(Event::TransferStarted {
+            files: plan.files.len(),
+            total_bytes: plan.total_bytes,
+            resume_from: start,
+        });
+
+        let mut planned = NameSet::new();
+        for f in &plan.files {
+            planned.insert(&f.dest_name);
+        }
+        let base = UNIX_EPOCH + Duration::from_secs(journal.base_time_secs);
+        let step = Duration::from_secs(journal.step_secs.max(1));
+        let mut done_bytes: u64 = 0;
+        let started = Instant::now();
+        let mut buf = vec![0u8; self.opts.chunk_size.clamp(4096, 64 * 1024 * 1024)];
+
+        for i in start..journal.entries.len() {
+            if matches!(
+                journal.entries[i].status,
+                EntryStatus::Done | EntryStatus::Skipped
+            ) {
+                continue;
+            }
+            if !self.control.wait_while_paused(self.sink) {
+                self.save(&journal)?;
+                return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled").at(i));
+            }
+            let times = plan.method.sets_times().then(|| {
+                let t = timestamp_for(base, i, step);
+                Times {
+                    modified: t,
+                    accessed: t,
+                    created: Some(t),
+                }
+            });
+            match self.copy_one(
+                i,
+                &mut journal,
+                &manifest,
+                &planned,
+                times,
+                &mut buf,
+                &mut done_bytes,
+                started,
+            ) {
+                Ok(()) => {}
+                Err(e) => {
+                    let e = e.at(i);
+                    // Remove our partial file if the drive still lets us.
+                    if let Some(part) = journal.entries[i].part_name.clone() {
+                        let p = plan.dest_dir.join(&part);
+                        if self.fs.remove_file(&p).is_ok() || !self.fs.exists(&p).unwrap_or(true) {
+                            journal.entries[i].part_name = None;
+                            journal.entries[i].part_id = None;
+                            journal.entries[i].status = EntryStatus::Pending;
+                        }
+                    }
+                    self.save(&journal)?;
+                    return Err(e);
+                }
+            }
+        }
+
+        // FAT stores local time. Windows converts with the UTC offset in
+        // force when each time is set, so if daylight saving time starts or
+        // ends during a transfer, later files shift by an hour against
+        // earlier ones (and can sort before them). One final pass sets every
+        // time again with the same offset (finding R-L10).
+        if plan.method.sets_times() && matches!(plan.fs.kind, FsKind::Fat32 | FsKind::Other) {
+            for (i, e) in journal.entries.iter().enumerate() {
+                if !matches!(e.status, EntryStatus::Done | EntryStatus::Skipped) {
+                    continue;
+                }
+                let Some(name) = e.final_name.as_deref() else {
+                    continue;
+                };
+                let t = timestamp_for(base, i, step);
+                let times = Times {
+                    modified: t,
+                    accessed: t,
+                    created: Some(t),
+                };
+                let res = self.fs.set_times(&plan.dest_dir.join(name), &times);
+                // A skipped file that refuses new times was reported already.
+                if e.status == EntryStatus::Done {
+                    res.map_err(|e| {
+                        dest_error(&e, self.fs, &plan.dest_dir, "setting the file time").at(i)
+                    })?;
+                }
+            }
+        }
+
+        let playlist = match &plan.playlist_name {
+            Some(name) => Some(self.write_playlist(name, &journal)?),
+            None => None,
+        };
+        journal.completed = true;
+        self.save(&journal)?;
+
+        // Every new file is in place and verified: now, and only now, the
+        // earlier set may go. Then the manifest records the new set.
+        let removed_earlier = if self.opts.replace_earlier && self.opts.verify {
+            self.remove_earlier(&journal, playlist.as_ref(), &mut manifest, &mut buf)
+        } else {
+            Vec::new()
+        };
+        manifest.record_journal(&journal);
+        if let Some((name, size, hash)) = &playlist {
+            manifest.record(name, *size, hash);
+        }
+        let _ = manifest.save(&self.opts.journal_dir);
+        let playlist = playlist.map(|(name, _, _)| name);
+
+        let files: Vec<FileOutcome> = journal
+            .entries
+            .iter()
+            .map(|e| FileOutcome {
+                index: e.index,
+                name: e
+                    .final_name
+                    .clone()
+                    .unwrap_or_else(|| e.planned_name.clone()),
+                status: e.status,
+                hash: e.hash.clone(),
+                read_back: e.read_back,
+            })
+            .collect();
+        let copied = files
+            .iter()
+            .filter(|f| f.status == EntryStatus::Done)
+            .count();
+        let skipped = files
+            .iter()
+            .filter(|f| f.status == EntryStatus::Skipped)
+            .count();
+        self.sink.emit(Event::TransferFinished {
+            copied,
+            skipped,
+            bytes: done_bytes,
+        });
+        Ok(TransferReport {
+            copied,
+            skipped,
+            bytes_copied: done_bytes,
+            resumed_from: start,
+            files,
+            playlist,
+            removed_earlier,
+            journal_problem,
+            journal,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_one(
+        &self,
+        i: usize,
+        journal: &mut Journal,
+        manifest: &Manifest,
+        planned: &NameSet,
+        times: Option<Times>,
+        buf: &mut [u8],
+        done_bytes: &mut u64,
+        started: Instant,
+    ) -> Result<(), QfoError> {
+        let plan = self.plan;
+        let pf = &plan.files[i];
+        let dest = &plan.dest_dir;
+        let limit = plan.name_limit();
+
+        // The source is opened once, read-only, without following links or
+        // blocking on FIFOs, and must be the file that was scanned (M2).
+        let (mut src, _) = open_source(&pf.source, pf.source_id.as_ref())
+            .map_err(|e| source_open_error(e, "the source file is missing"))?;
+        let meta0 = src
+            .metadata()
+            .map_err(|e| source_error(&e, "cannot examine the source"))?;
+        // Only audio is ever copied (finding M3), whatever the queue says.
+        let audio = crate::audio::has_audio_extension(&pf.source)
+            && crate::audio::sniff_reader(&mut src)
+                .map_err(|e| source_error(&e, "reading the source failed"))?
+                .is_some();
+        if !audio {
+            return Err(QfoError::new(
+                ErrorCode::E101,
+                "the source is not an audio file",
+            ));
+        }
+        src.seek(SeekFrom::Start(0))
+            .map_err(|e| source_error(&e, "reading the source failed"))?;
+
+        // Conflicts.
+        let mut name = pf.dest_name.clone();
+        let exists = |n: &str| {
+            self.fs
+                .exists(&dest.join(n))
+                .map_err(|e| dest_error(&e, self.fs, dest, "checking the destination"))
+        };
+        if let Some(prev) = journal.entries[i].final_name.clone() {
+            // An earlier run may have renamed this file into place just before
+            // it stopped. If it matches the source, it is done.
+            if crate::naming::is_safe_name(&prev) && exists(&prev)? {
+                let src_hash = self.hash(&mut src, buf).map_err(|e| {
+                    self.or_cancelled(source_error(&e, "reading the source failed"))
+                })?;
+                src.seek(SeekFrom::Start(0))
+                    .map_err(|e| source_error(&e, "reading the source failed"))?;
+                let back = self.fs.open_verify(&dest.join(&prev)).and_then(|mut v| {
+                    self.hash(&mut v.reader, buf)
+                        .map(|h| (h == src_hash, v.read_back))
+                });
+                if self.control.is_cancelled() {
+                    return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+                }
+                if let Ok((true, read_back)) = back {
+                    if let Some(t) = &times {
+                        self.fs
+                            .set_times(&dest.join(&prev), t)
+                            .map_err(|e| dest_error(&e, self.fs, dest, "setting the file time"))?;
+                    }
+                    let e = &mut journal.entries[i];
+                    e.status = EntryStatus::Done;
+                    e.part_name = None;
+                    e.part_id = None;
+                    e.hash = Some(src_hash.to_hex().to_string());
+                    e.read_back = Some(read_back);
+                    self.save(journal)?;
+                    self.sink.emit(Event::FileDone {
+                        index: i,
+                        name: prev,
+                        verified: true,
+                        read_back: Some(read_back),
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        if exists(&name)? {
+            // A file an earlier QFO transfer wrote, unchanged since: with
+            // `replace_earlier` it is replaced (after verification).
+            let policy = if self.replaceable_earlier(&name, manifest, buf) {
+                ConflictPolicy::Replace
+            } else {
+                self.opts.conflict
+            };
+            match policy {
+                ConflictPolicy::Skip => {
+                    // The existing file takes this position in the order, so
+                    // under the timestamp methods it gets this position's
+                    // time (only its times change, never its contents);
+                    // otherwise its old time would break the order (R-M3).
+                    let mut reason = "a file with this name already exists".to_string();
+                    if let Some(t) = &times {
+                        if self.fs.set_times(&dest.join(&name), t).is_err() {
+                            reason.push_str(
+                                "; its time could not be changed, so players may show it out of order",
+                            );
+                        }
+                    }
+                    let e = &mut journal.entries[i];
+                    e.status = EntryStatus::Skipped;
+                    e.final_name = Some(name.clone());
+                    self.save(journal)?;
+                    self.sink.emit(Event::FileSkipped {
+                        index: i,
+                        name,
+                        reason,
+                    });
+                    return Ok(());
+                }
+                ConflictPolicy::KeepBoth => {
+                    let mut n = 2;
+                    loop {
+                        let candidate = with_counter(&pf.dest_name, n, limit);
+                        if !planned.contains(&candidate) && !exists(&candidate)? {
+                            name = candidate;
+                            break;
+                        }
+                        n += 1;
+                        if n > 10_000 {
+                            return Err(QfoError::new(ErrorCode::E106, "no free name found"));
+                        }
+                    }
+                }
+                ConflictPolicy::Replace => {}
+            }
+        }
+        let target = dest.join(&name);
+        if let (Ok(a), Ok(b)) = (
+            std::fs::canonicalize(&pf.source),
+            std::fs::canonicalize(&target),
+        ) {
+            if a == b {
+                return Err(QfoError::new(
+                    ErrorCode::E109,
+                    "the destination file is the source file",
+                ));
+            }
+        }
+
+        // Write the temporary file, recording it first so it can be cleaned up.
+        let part_name = format!("{name}{PART_SUFFIX}");
+        let part = dest.join(&part_name);
+        {
+            let e = &mut journal.entries[i];
+            e.status = EntryStatus::InProgress;
+            e.part_name = Some(part_name.clone());
+            e.part_id = None;
+            e.final_name = Some(name.clone());
+        }
+        self.save(journal)?;
+        self.sink.emit(Event::FileStarted {
+            index: i,
+            name: name.clone(),
+            size: meta0.len(),
+        });
+        let mut out = match self.fs.create_new(&part) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Not ours: never delete it.
+                journal.entries[i].part_name = None;
+                journal.entries[i].part_id = None;
+                return Err(QfoError::new(
+                    ErrorCode::E112,
+                    format!("a temporary file '{part_name}' is in the way"),
+                ));
+            }
+            Err(e) => {
+                journal.entries[i].part_name = None;
+                journal.entries[i].part_id = None;
+                return Err(dest_error(&e, self.fs, dest, "creating a file"));
+            }
+        };
+        // Record which file is ours before writing anything into it.
+        if let Ok((id, _)) = self.fs.file_info(&part) {
+            journal.entries[i].part_id = Some(id);
+            self.save(journal)?;
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut copied: u64 = 0;
+        loop {
+            if !self.control.wait_while_paused(self.sink) {
+                return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+            }
+            let n = match src.read(buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(source_error(&e, "reading the source failed")),
+            };
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])
+                .map_err(|e| dest_error(&e, self.fs, dest, "writing"))?;
+            copied += n as u64;
+            *done_bytes += n as u64;
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            self.sink.emit(Event::Progress {
+                index: i,
+                file_bytes: copied,
+                file_size: meta0.len(),
+                bytes_done: *done_bytes,
+                bytes_total: plan.total_bytes,
+                bytes_per_sec: (*done_bytes as f64 / elapsed) as u64,
+            });
+        }
+        out.flush()
+            .and_then(|_| out.sync_all())
+            .map_err(|e| dest_error(&e, self.fs, dest, "saving"))?;
+        drop(out);
+
+        // The source must not have changed while it was read (checked on
+        // the open handle, so a swapped path cannot fool it).
+        let changed = match src.metadata() {
+            Ok(m) => m.len() != meta0.len() || m.modified().ok() != meta0.modified().ok(),
+            Err(e) => return Err(source_error(&e, "the source file disappeared")),
+        };
+        if changed || copied != meta0.len() {
+            return Err(QfoError::new(
+                ErrorCode::E102,
+                "the source file changed while it was being copied",
+            ));
+        }
+        let hash = hasher.finalize();
+
+        // Read back from the device, not the OS cache, where possible (R-H2).
+        let mut read_back = None;
+        if self.opts.verify {
+            let mut v = self
+                .fs
+                .open_verify(&part)
+                .map_err(|e| dest_error(&e, self.fs, dest, "reading back"))?;
+            let back = self
+                .hash(&mut v.reader, buf)
+                .map_err(|e| self.or_cancelled(dest_error(&e, self.fs, dest, "reading back")))?;
+            if back != hash {
+                return Err(QfoError::new(
+                    ErrorCode::E108,
+                    "the copy does not match the original",
+                ));
+            }
+            read_back = Some(v.read_back);
+        }
+        if let Some(t) = &times {
+            self.fs
+                .set_times(&part, t)
+                .map_err(|e| dest_error(&e, self.fs, dest, "setting the file time"))?;
+        }
+        self.fs
+            .rename(&part, &target)
+            .map_err(|e| dest_error(&e, self.fs, dest, "renaming"))?;
+        self.fs
+            .sync_dir(dest)
+            .map_err(|e| dest_error(&e, self.fs, dest, "saving the folder"))?;
+
+        let e = &mut journal.entries[i];
+        e.status = EntryStatus::Done;
+        e.part_name = None;
+        e.part_id = None;
+        e.hash = Some(hash.to_hex().to_string());
+        e.size = copied;
+        e.read_back = read_back;
+        self.save(journal)?;
+        self.sink.emit(Event::FileDone {
+            index: i,
+            name,
+            verified: self.opts.verify,
+            read_back,
+        });
+        Ok(())
+    }
+
+    /// BLAKE3 of `r`, giving up once the transfer is cancelled.
+    fn hash(&self, r: &mut dyn Read, buf: &mut [u8]) -> io::Result<blake3::Hash> {
+        hash_reader_until(r, buf, &|| self.control.is_cancelled())
+    }
+
+    /// `err`, or "cancelled" if the transfer was cancelled meanwhile (the
+    /// error then only says that reading stopped).
+    fn or_cancelled(&self, err: QfoError) -> QfoError {
+        if self.control.is_cancelled() {
+            QfoError::new(ErrorCode::E111, "the transfer was cancelled")
+        } else {
+            err
+        }
+    }
+
+    /// Whether `name` in the destination is a file an earlier QFO transfer
+    /// wrote, unchanged since (same BLAKE3 as recorded), and the user asked
+    /// to replace the earlier set.
+    fn replaceable_earlier(&self, name: &str, manifest: &Manifest, buf: &mut [u8]) -> bool {
+        if !self.opts.replace_earlier || !self.opts.verify {
+            return false;
+        }
+        let Some(entry) = manifest
+            .by_name()
+            .get(&fold_key(name))
+            .map(|e| (*e).clone())
+        else {
+            return false;
+        };
+        matches!(
+            self.earlier_unchanged(&entry, &self.plan.dest_dir.join(name), buf),
+            Ok(true)
+        )
+    }
+
+    /// Whether the destination file at `path` is still exactly the earlier
+    /// QFO file `entry` describes, so it may be deleted (finding N1). Only
+    /// kinds of file QFO writes are ever considered: an audio file or an
+    /// `.m3u8` playlist. The file must be a regular file (never a link,
+    /// folder, FIFO or device), opened without following links, of the
+    /// recorded size and with the recorded BLAKE3. `Ok(false)` means "not
+    /// QFO's (any more)"; an error means "could not tell".
+    fn earlier_unchanged(
+        &self,
+        entry: &ManifestEntry,
+        path: &Path,
+        buf: &mut [u8],
+    ) -> io::Result<bool> {
+        if !is_qfo_written_kind(&entry.name) {
+            return Ok(false);
+        }
+        let (_, len) = self.fs.file_info(path)?;
+        if len != entry.size {
+            return Ok(false);
+        }
+        let mut v = self.fs.open_verify(path)?;
+        let h = self.hash(&mut v.reader, buf)?;
+        Ok(h.to_hex().as_str() == entry.hash)
+    }
+
+    /// Removes the earlier QFO files that are not part of this transfer and
+    /// still match their recorded hash. Files that changed are forgotten
+    /// (never touched again); files that cannot be removed stay listed.
+    fn remove_earlier(
+        &self,
+        journal: &Journal,
+        playlist: Option<&(String, u64, String)>,
+        manifest: &mut Manifest,
+        buf: &mut [u8],
+    ) -> Vec<String> {
+        let dest = &self.plan.dest_dir;
+        let mut current: HashSet<String> = journal
+            .entries
+            .iter()
+            .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+            .map(|e| fold_key(e.final_name.as_deref().unwrap_or(&e.planned_name)))
+            .collect();
+        if let Some((name, _, _)) = playlist {
+            current.insert(fold_key(name));
+        }
+        let mut removed = Vec::new();
+        for entry in manifest.files.clone() {
+            if self.control.is_cancelled() {
+                break;
+            }
+            if current.contains(&fold_key(&entry.name)) {
+                continue;
+            }
+            let path = dest.join(&entry.name);
+            if !self.fs.exists(&path).unwrap_or(true) {
+                manifest.forget(&entry.name);
+                continue;
+            }
+            match self.earlier_unchanged(&entry, &path, buf) {
+                Ok(true) => {
+                    if self.fs.remove_file(&path).is_ok() {
+                        manifest.forget(&entry.name);
+                        self.sink.emit(Event::EarlierFileRemoved {
+                            name: entry.name.clone(),
+                        });
+                        removed.push(entry.name);
+                    }
+                }
+                // Changed since QFO wrote it: not QFO's any more.
+                Ok(false) => manifest.forget(&entry.name),
+                Err(_) => {}
+            }
+        }
+        if !removed.is_empty() {
+            let _ = self.fs.sync_dir(dest);
+        }
+        removed
+    }
+
+    /// Writes the playlist; returns its name, size and BLAKE3 hash.
+    fn write_playlist(
+        &self,
+        name: &str,
+        journal: &Journal,
+    ) -> Result<(String, u64, String), QfoError> {
+        let dest = &self.plan.dest_dir;
+        let entries: Vec<PlaylistEntry<'_>> = journal
+            .entries
+            .iter()
+            .zip(&self.plan.files)
+            .filter(|(e, _)| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+            .map(|(e, f)| PlaylistEntry {
+                name: e.final_name.as_deref().unwrap_or(&e.planned_name),
+                display: &f.display,
+                duration_secs: f.duration_secs,
+            })
+            .collect();
+        let text = m3u8(&entries);
+        let part = dest.join(format!("{name}{PART_SUFFIX}"));
+        let err = |e: io::Error| dest_error(&e, self.fs, dest, "writing the playlist");
+        if self.fs.exists(&part).unwrap_or(false) {
+            return Err(QfoError::new(
+                ErrorCode::E112,
+                format!("a temporary file '{name}{PART_SUFFIX}' is in the way"),
+            ));
+        }
+        let mut f = self.fs.create_new(&part).map_err(err)?;
+        let res = f
+            .write_all(text.as_bytes())
+            .and_then(|_| f.flush())
+            .and_then(|_| f.sync_all());
+        drop(f);
+        if let Err(e) = res {
+            let _ = self.fs.remove_file(&part);
+            return Err(err(e));
+        }
+        if let Err(e) = self.fs.rename(&part, &dest.join(name)) {
+            let _ = self.fs.remove_file(&part);
+            return Err(err(e));
+        }
+        let _ = self.fs.sync_dir(dest);
+        self.sink.emit(Event::PlaylistWritten {
+            name: name.to_string(),
+        });
+        Ok((
+            name.to_string(),
+            text.len() as u64,
+            blake3::hash(text.as_bytes()).to_hex().to_string(),
+        ))
+    }
+}
+
+/// Whether `name` is a kind of file QFO writes into a destination: an audio
+/// file or an `.m3u8` playlist. Only such files are ever replaced or removed
+/// as "earlier QFO files", whatever a manifest says (finding N1).
+pub fn is_qfo_written_kind(name: &str) -> bool {
+    let p = Path::new(name);
+    has_audio_extension(p)
+        || p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
+}
+
+/// BLAKE3 of everything `r` yields.
+pub fn hash_reader(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<blake3::Hash> {
+    hash_reader_until(r, buf, &|| false)
+}
+
+/// Like [`hash_reader`], but checks `stop` before every read and gives up
+/// (with an error) once it returns true, so a cancelled transfer never waits
+/// for a whole large file to be read (finding N3).
+pub fn hash_reader_until(
+    r: &mut dyn Read,
+    buf: &mut [u8],
+    stop: &dyn Fn() -> bool,
+) -> io::Result<blake3::Hash> {
+    let mut h = blake3::Hasher::new();
+    loop {
+        if stop() {
+            return Err(io::Error::other("cancelled"));
+        }
+        match r.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                h.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(h.finalize())
+}
