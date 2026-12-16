@@ -694,6 +694,92 @@ fn id3_compressed_frame_bomb_is_not_inflated() {
     assert_eq!(report.files.len(), 1);
 }
 
+/// An Ogg Vorbis file whose comment packet is `comment_len` bytes long,
+/// spread over full pages (CRCs left at zero, as in the pen test).
+fn ogg_big_comment(comment_len: usize) -> Vec<u8> {
+    fn page(out: &mut Vec<u8>, seq: u32, flags: u8, lacing: &[u8], data: &[u8]) {
+        out.extend_from_slice(b"OggS\0");
+        out.push(flags);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.push(lacing.len() as u8);
+        out.extend_from_slice(lacing);
+        out.extend_from_slice(data);
+    }
+    let mut id = b"\x01vorbis".to_vec();
+    id.extend_from_slice(&0u32.to_le_bytes());
+    id.push(2);
+    id.extend_from_slice(&44_100u32.to_le_bytes());
+    id.extend_from_slice(&[0; 4]);
+    id.extend_from_slice(&128_000u32.to_le_bytes());
+    id.extend_from_slice(&[0; 4]);
+    id.extend_from_slice(&[0xB8, 0x01]);
+    let mut out = Vec::new();
+    page(&mut out, 0, 2, &[id.len() as u8], &id);
+    let mut com = b"\x03vorbis".to_vec();
+    com.extend_from_slice(&3u32.to_le_bytes());
+    com.extend_from_slice(b"qfo");
+    com.extend_from_slice(&1u32.to_le_bytes());
+    let field = comment_len - com.len() - 4;
+    com.extend_from_slice(&(field as u32).to_le_bytes());
+    com.extend_from_slice(b"TITLE=");
+    com.resize(comment_len, b'A');
+    let per_page = 255 * 255;
+    for (i, chunk) in com.chunks(per_page).enumerate() {
+        let seq = i as u32 + 1;
+        let mut lacing = vec![255u8; chunk.len() / 255];
+        if chunk.len() < per_page {
+            lacing.push((chunk.len() % 255) as u8);
+        }
+        page(&mut out, seq, if i == 0 { 0 } else { 1 }, &lacing, chunk);
+    }
+    out
+}
+
+/// M1: an ID3v2 tag or an Ogg comment packet declared larger than
+/// MAX_TAG_BYTES is not read at all (lofty would read it into memory whole:
+/// 256 MB used 499 MB and a 1 GB packet 957 MB in the pen test). Here 24 MiB
+/// each; the file-name fallback is used.
+#[test]
+fn oversized_tags_are_not_read() {
+    const BIG: usize = 24 * 1024 * 1024;
+    let mut title = vec![3u8];
+    title.resize(BIG, b'T');
+    let files = [
+        ("big-comment.ogg", ogg_big_comment(BIG)),
+        ("big-id3.mp3", id3_tag(&[id3_frame(b"TIT2", &title)], None)),
+    ];
+    let t = tempfile::tempdir().unwrap();
+    for (name, bytes) in &files {
+        let ((tags, err), peak) = peak_heap(|| read_tags_from_bytes(bytes, name));
+        assert!(
+            peak < BIG / 4,
+            "{name} in memory: used {peak} bytes of heap"
+        );
+        assert!(err.unwrap().contains("larger than"), "{name}");
+        assert!(tags.from_file_name, "{name}");
+        let path = t.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        let ((tags, _), peak) = peak_heap(|| read_tags(&path));
+        assert!(peak < BIG / 4, "{name} on disk: used {peak} bytes of heap");
+        assert!(tags.from_file_name, "{name}");
+    }
+    // Normal files are unaffected.
+    for ext in ["mp3", "ogg", "opus", "flac"] {
+        let dir = t.path().join("ok");
+        let p = write_track(
+            &dir,
+            &format!("x.{ext}"),
+            &spec("A", "B", None, Some(3), "T"),
+        );
+        let (tags, err) = read_tags(&p);
+        assert!(err.is_none(), "{ext}: {err:?}");
+        assert_eq!(tags.title.as_deref(), Some("T"), "{ext}");
+    }
+}
+
 #[test]
 fn random_bytes_into_the_tag_reader() {
     let mut r = Rng(0xF00D);

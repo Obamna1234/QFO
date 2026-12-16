@@ -3,6 +3,11 @@
 //! Tags come from untrusted files, so reading is bounded:
 //! - cover art and other pictures are never loaded or decoded;
 //! - lofty's per-item allocation limit is lowered to [`TAG_ALLOCATION_LIMIT`];
+//! - lofty reads a whole ID3v2 tag or Ogg comment packet into memory before
+//!   that limit applies, so their declared sizes are checked first and tags
+//!   larger than [`MAX_TAG_BYTES`] are not read (finding M1);
+//! - compressed ID3v2 frames are never inflated (lofty's
+//!   `id3v2_compression_support` feature is off; finding H1);
 //! - every text field is cleaned of control characters and capped at
 //!   [`MAX_TEXT_CHARS`] characters;
 //! - a file that cannot be parsed (or that makes the parser panic) falls back
@@ -23,6 +28,11 @@ pub const MAX_TEXT_CHARS: usize = 1024;
 
 /// The most memory lofty may allocate for any one tag item.
 pub const TAG_ALLOCATION_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The largest ID3v2 tag or Ogg comment packet QFO reads. Bigger ones (in
+/// practice only huge embedded pictures, or hostile files) fall back to the
+/// file name.
+pub const MAX_TAG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Track and disc numbers above this are treated as missing.
 const MAX_NUMBER: u32 = 9999;
@@ -164,7 +174,100 @@ pub fn tags_from_file_name(file_name: &str) -> TrackTags {
     }
 }
 
-fn read_with<R: Read + Seek>(reader: R) -> Result<TrackTags, String> {
+/// Reads exactly `buf.len()` bytes, or returns false at the end of the data.
+fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => return Ok(false),
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// The size of the ID3v2 tag at the start of the data, if there is a valid one.
+fn id3v2_size(head: &[u8; 10]) -> Option<u64> {
+    if &head[..3] != b"ID3" || head[6..10].iter().any(|b| b & 0x80 != 0) {
+        return None;
+    }
+    let body = head[6..10]
+        .iter()
+        .fold(0u64, |acc, &b| (acc << 7) | u64::from(b));
+    let footer = if head[5] & 0x10 != 0 { 10 } else { 0 };
+    Some(10 + body + footer)
+}
+
+/// The length of the second packet (the comment header) of the first
+/// logical Ogg stream, summed from page headers without reading page data.
+/// Stops as soon as it exceeds [`MAX_TAG_BYTES`]. `None` if the data is not
+/// Ogg or ends first.
+fn ogg_comment_len<R: Read + Seek>(r: &mut R) -> std::io::Result<Option<u64>> {
+    const MAX_PAGES: usize = 100_000;
+    let mut serial = None;
+    let mut packet = 0usize;
+    let mut len = 0u64;
+    for _ in 0..MAX_PAGES {
+        let mut h = [0u8; 27];
+        if !read_full(r, &mut h)? || &h[..4] != b"OggS" {
+            return Ok(None);
+        }
+        let s = u32::from_le_bytes([h[14], h[15], h[16], h[17]]);
+        let mut lacing = vec![0u8; usize::from(h[26])];
+        if !read_full(r, &mut lacing)? {
+            return Ok(None);
+        }
+        let data: u64 = lacing.iter().map(|&l| u64::from(l)).sum();
+        if *serial.get_or_insert(s) == s {
+            for &l in &lacing {
+                if packet == 1 {
+                    len += u64::from(l);
+                    if len > MAX_TAG_BYTES {
+                        return Ok(Some(len));
+                    }
+                }
+                if l < 255 {
+                    if packet == 1 {
+                        return Ok(Some(len));
+                    }
+                    packet += 1;
+                }
+            }
+        }
+        r.seek(std::io::SeekFrom::Current(data as i64))?;
+    }
+    Ok(None)
+}
+
+/// Refuses tags whose declared size is over [`MAX_TAG_BYTES`], before lofty
+/// would read them into memory whole. Leaves the reader at the start.
+fn check_tag_sizes<R: Read + Seek>(r: &mut R) -> Result<(), String> {
+    let too_big = || format!("the tags are larger than {MAX_TAG_BYTES} bytes and were not read");
+    let io = |e: std::io::Error| e.to_string();
+    r.seek(std::io::SeekFrom::Start(0)).map_err(io)?;
+    let mut head = [0u8; 10];
+    if read_full(r, &mut head).map_err(io)? {
+        if id3v2_size(&head).is_some_and(|n| n > MAX_TAG_BYTES) {
+            return Err(too_big());
+        }
+        if &head[..4] == b"OggS" {
+            r.seek(std::io::SeekFrom::Start(0)).map_err(io)?;
+            if ogg_comment_len(r)
+                .map_err(io)?
+                .is_some_and(|n| n > MAX_TAG_BYTES)
+            {
+                return Err(too_big());
+            }
+        }
+    }
+    r.seek(std::io::SeekFrom::Start(0)).map_err(io)?;
+    Ok(())
+}
+
+fn read_with<R: Read + Seek>(mut reader: R) -> Result<TrackTags, String> {
+    check_tag_sizes(&mut reader)?;
     apply_limits();
     let tagged = Probe::new(reader)
         .options(parse_options())
