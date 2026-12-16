@@ -24,8 +24,12 @@ pub const QUEUE_FILE_VERSION: u32 = 1;
 /// The largest track id: 2^53 - 1, so ids survive JavaScript numbers in
 /// the interface. Queue files with larger ids are refused (finding L3).
 pub const MAX_TRACK_ID: u64 = (1 << 53) - 1;
-/// The largest queue file QFO will load.
-pub const MAX_QUEUE_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// The largest queue file QFO will load. Queue files are compact JSON
+/// without empty fields: a typical track takes 300-500 bytes, so this holds
+/// the scan limit of 200,000 tracks with paths and tags of about 650 bytes
+/// on average (finding L4: a 100,000-file scan wrote a 55 MB pretty file
+/// that the old 50 MiB limit refused).
+pub const MAX_QUEUE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// A track's stable identity within a queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -367,7 +371,7 @@ impl Queue {
             next_id: self.next_id,
             tracks: self.tracks.clone(),
         };
-        serde_json::to_string_pretty(&file).unwrap_or_default()
+        serde_json::to_string(&file).unwrap_or_default()
     }
 
     /// Loads a queue from JSON, checking its version, size and contents.

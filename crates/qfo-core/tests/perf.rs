@@ -112,3 +112,62 @@ fn hundred_thousand_tracks() {
     );
     println!("total: {:?}", start.elapsed());
 }
+
+/// L4: queue files are compact and leave out empty fields, so a queue of
+/// the scan limit (200,000 tracks) with long, realistic paths and full
+/// tags stays well inside the size QFO will load back.
+#[test]
+fn queue_file_of_the_scan_limit_loads() {
+    use qfo_core::queue::MAX_QUEUE_FILE_BYTES;
+    use qfo_core::scan::ScanOptions;
+    use qfo_core::srcfile::SourceId;
+    const SAMPLE: usize = 2_000;
+    let root = if cfg!(windows) {
+        "C:\\Users\\someone\\Music"
+    } else {
+        "/home/someone/Music"
+    };
+    let tracks = (0..SAMPLE)
+        .map(|i| NewTrack {
+            path: PathBuf::from(format!(
+                "{root}/Some Artist Name {i}/An Album Title (Deluxe Edition) {i}/{:02} - A Fairly Long Song Title (feat. Someone Else) {i}.flac",
+                i % 20 + 1
+            )),
+            size: 40_000_000 + i as u64,
+            tags: TrackTags {
+                title: Some(format!("A Fairly Long Song Title (feat. Someone Else) {i}")),
+                artist: Some(format!("Some Artist Name {i} & Friends")),
+                album_artist: Some(format!("Some Artist Name {i}")),
+                album: Some(format!("An Album Title (Deluxe Edition) {i}")),
+                disc: Some(1),
+                disc_total: Some(2),
+                track: Some(i as u32 % 20 + 1),
+                track_total: Some(20),
+                duration_ms: Some(245_000),
+                year: Some(2024),
+                ..TrackTags::default()
+            },
+            source_id: Some(SourceId {
+                dev: 2049,
+                ino: 1_000_000_000 + i as u64,
+            }),
+        })
+        .collect();
+    let mut q = Queue::new();
+    q.push(tracks);
+    let json = q.to_json();
+    assert!(
+        !json.contains("null") && !json.contains("\n  "),
+        "compact, no nulls"
+    );
+    let per_track = json.len() / SAMPLE + 1;
+    let at_limit = per_track as u64 * ScanOptions::default().max_files as u64;
+    assert!(
+        at_limit < MAX_QUEUE_FILE_BYTES,
+        "{per_track} bytes per track: {at_limit} bytes at the scan limit"
+    );
+    assert_eq!(
+        Queue::from_json(json.as_bytes()).unwrap().tracks(),
+        q.tracks()
+    );
+}

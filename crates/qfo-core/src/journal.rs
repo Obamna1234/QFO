@@ -20,8 +20,9 @@ pub const JOURNAL_PREFIX: &str = "qfo-transfer-";
 pub const JOURNAL_SUFFIX: &str = ".json";
 /// The current journal format.
 pub const JOURNAL_VERSION: u32 = 1;
-/// The largest journal QFO will load.
-pub const MAX_JOURNAL_BYTES: u64 = 50 * 1024 * 1024;
+/// The largest journal QFO will load (compact JSON, about 200 bytes per
+/// file: room for the scan limit of 200,000 files).
+pub const MAX_JOURNAL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Where one file of the transfer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,12 +44,15 @@ pub struct JournalEntry {
     pub index: usize,
     pub planned_name: String,
     /// The name actually written (differs with the keep-both policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_name: Option<String>,
     /// The temporary file QFO created for this entry, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_name: Option<String>,
     pub status: EntryStatus,
     pub size: u64,
     /// BLAKE3 of the source, hex, once copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     /// Where the verifying read-back came from (absent if not verified).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,7 +232,7 @@ impl Journal {
     /// Saves to `dir` atomically.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)?;
-        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
         write_atomic(&Self::path_for(dir, &self.dest_dir), &json)
     }
 

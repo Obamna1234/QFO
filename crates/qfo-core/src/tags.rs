@@ -38,22 +38,39 @@ pub const MAX_TAG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_NUMBER: u32 = 9999;
 
 /// The metadata QFO uses for sorting and display.
+/// Missing values are left out when saved (finding L4: smaller queue files).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrackTags {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub album_artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disc: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disc_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub track: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub track_total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub year: Option<u16>,
+    #[serde(skip_serializing_if = "is_false")]
     pub compilation: bool,
     /// True when the tags could not be read and the title came from the file name.
+    #[serde(skip_serializing_if = "is_false")]
     pub from_file_name: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Cleans a text field: drops control characters, trims, caps the length.

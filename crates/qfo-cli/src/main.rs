@@ -108,13 +108,15 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
 
 /// What a command produced: printed as JSON or as text.
 enum Output {
-    Done(String, serde_json::Value),
+    Done(String, String),
     /// The command ran but found problems (exit code 1).
-    Problems(String, serde_json::Value),
+    Problems(String, String),
 }
 
-fn to_json<T: Serialize>(v: &T) -> serde_json::Value {
-    serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
+/// JSON text for `v`, serialised directly (building a `serde_json::Value`
+/// tree first used ~5 KB per scanned file: 505 MB for 100,000; finding L4).
+fn to_json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_else(|_| "null".into())
 }
 
 fn error_json(e: &QfoError) -> serde_json::Value {
@@ -356,10 +358,9 @@ fn run(raw: &[String]) -> ExitCode {
     }
 }
 
-fn print_out(json: bool, text: &str, value: &serde_json::Value) {
+fn print_out(json: bool, text: &str, value: &str) {
     if json {
-        let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
-        out(&format!("{}\n", json_shown(&text)));
+        out(&format!("{}\n", json_shown(value)));
     } else {
         out(text);
     }
