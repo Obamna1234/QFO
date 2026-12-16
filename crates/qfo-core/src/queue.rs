@@ -437,11 +437,15 @@ fn clean_tags(t: &mut TrackTags) {
 
 /// Removes tracks at ascending `positions`; returns them with their positions.
 fn remove_positions(tracks: &mut Vec<Track>, positions: &[usize]) -> Vec<(usize, Track)> {
-    let set: HashSet<usize> = positions.iter().copied().collect();
     let mut removed = Vec::with_capacity(positions.len());
-    let mut kept = Vec::with_capacity(tracks.len() - positions.len());
+    let mut kept = Vec::with_capacity(tracks.len().saturating_sub(positions.len()));
+    let mut next = positions.iter().peekable();
     for (i, t) in std::mem::take(tracks).into_iter().enumerate() {
-        if set.contains(&i) {
+        while next.peek().is_some_and(|&&p| p < i) {
+            next.next();
+        }
+        if next.peek() == Some(&&i) {
+            next.next();
             removed.push((i, t));
         } else {
             kept.push(t);

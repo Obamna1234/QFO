@@ -14,7 +14,7 @@
 //! - Unicode-normalised to NFC, and truncated to the destination's length limit
 //!   on a character boundary, keeping the file extension.
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 /// How a file system measures the length of a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -132,22 +132,48 @@ pub fn is_reserved_name(name: &str) -> bool {
 }
 
 /// Cleans every character and fixes the ends, without truncating.
+/// When characters were removed, it repeats until nothing changes, so the
+/// result is stable (removing a character can let Unicode normalisation
+/// combine its neighbours).
 fn clean(input: &str) -> String {
-    let nfc: String = input.nfc().collect();
-    let mut out = String::with_capacity(nfc.len());
-    for c in nfc.chars() {
+    let (mut cur, mut removed) = clean_once(input);
+    let mut rounds = 0;
+    while removed && rounds < 4 {
+        let (next, r) = clean_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+        removed = r;
+        rounds += 1;
+    }
+    cur
+}
+
+/// One cleaning pass; also says whether any character was dropped.
+fn clean_once(input: &str) -> (String, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut removed = false;
+    for c in input.chars() {
         if c.is_whitespace() {
             // Tabs, line breaks, no-break and ideographic spaces become plain spaces.
             out.push(' ');
         } else if is_control(c) || is_deceptive_char(c) {
-            continue;
+            removed = true;
         } else if FORBIDDEN.contains(&c) {
             out.push('_');
         } else {
             out.push(c);
         }
     }
-    fix_ends(&out)
+    let nfc = if is_nfc_quick(out.chars()) == IsNormalized::Yes {
+        out
+    } else {
+        out.nfc().collect()
+    };
+    let fixed = fix_ends(&nfc);
+    removed |= fixed.len() < nfc.len();
+    (fixed, removed)
 }
 
 /// Removes leading spaces, trailing spaces and dots; replaces leading dots;

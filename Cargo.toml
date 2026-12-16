@@ -22,3 +22,16 @@ lto = true
 codegen-units = 1
 strip = true
 opt-level = 3
+
+# Tests run in the dev profile. Unicode normalisation code is generic, so it
+# is compiled inside qfo-core; optimising qfo-core keeps the 20,000-name
+# hostile test and the 100,000-track queue test fast (about 6x). Debug info
+# and debug assertions stay on.
+[profile.dev.package.qfo-core]
+opt-level = 2
+
+[profile.dev.package.unicode-normalization]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
