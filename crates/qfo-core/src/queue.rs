@@ -498,6 +498,11 @@ fn validate_path(p: &Path) -> Result<(), QfoError> {
     if s.contains('\0') {
         return Err(queue_error("the queue file contains an invalid path"));
     }
+    if !crate::fsinfo::is_local_path(p) {
+        return Err(queue_error(
+            "the queue file lists a network or device path; QFO only reads files on this computer",
+        ));
+    }
     if p.components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {

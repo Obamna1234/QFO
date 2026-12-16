@@ -189,6 +189,14 @@ impl Walker<'_> {
             }
         };
         let is_link = lmeta.file_type().is_symlink();
+        if is_link && link_leaves_computer(path) {
+            self.issue(
+                ScanIssueKind::NotLocal,
+                path,
+                Some("the link leads to a network or device path".into()),
+            );
+            return;
+        }
         let canonical = match (is_link, parent_canonical, path.file_name()) {
             (false, Some(parent), Some(name)) => parent.join(name),
             _ => match fs::canonicalize(path) {
@@ -292,6 +300,16 @@ pub fn scan(roots: &[PathBuf], opts: &ScanOptions, sink: &dyn EventSink) -> Scan
     };
     let mut canon_roots = Vec::new();
     for r in roots {
+        // Checked before touching the path: a network path would connect
+        // to another computer.
+        if !crate::fsinfo::is_local_path(r) {
+            w.issue(
+                ScanIssueKind::NotLocal,
+                r,
+                Some("network and device paths are not supported".into()),
+            );
+            continue;
+        }
         match fs::canonicalize(r) {
             Ok(c) => canon_roots.push((r.clone(), c)),
             Err(e) => w.issue(ScanIssueKind::Missing, r, Some(e.to_string())),
@@ -330,4 +348,26 @@ pub fn scan(roots: &[PathBuf], opts: &ScanOptions, sink: &dyn EventSink) -> Scan
         issues: w.report.issues.len(),
     });
     w.report
+}
+/// Whether the link at `path`, or a link it leads to, points to a network
+/// or device path (see [`crate::fsinfo::is_local_path`]). Checked before
+/// the link is followed, so a planted link never connects to another
+/// computer.
+fn link_leaves_computer(path: &Path) -> bool {
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::read_link(&cur) {
+            Ok(target) => {
+                if !crate::fsinfo::is_local_path(&target) {
+                    return true;
+                }
+                cur = match cur.parent() {
+                    Some(parent) if !target.is_absolute() => parent.join(target),
+                    _ => target,
+                };
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }

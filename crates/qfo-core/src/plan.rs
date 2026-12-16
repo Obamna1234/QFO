@@ -224,6 +224,14 @@ pub fn plan(
     opts: &PlanOptions,
     fs: &dyn DestFs,
 ) -> Result<Plan, QfoError> {
+    // Checked before touching the path: a network path would connect to
+    // another computer.
+    if !fsinfo::is_local_path(dest_dir) {
+        return Err(QfoError::new(
+            ErrorCode::E116,
+            "the destination is a network or device path; QFO only copies to drives on this computer",
+        ));
+    }
     if !fs.is_dir(dest_dir) {
         return Err(QfoError::new(
             ErrorCode::E116,

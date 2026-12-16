@@ -29,6 +29,8 @@ pub enum ScanIssueKind {
     TooManyFiles,
     /// A chosen path does not exist.
     Missing,
+    /// A chosen path is a network or device path (Windows), never opened.
+    NotLocal,
     /// Tags could not be read; the file name was used instead.
     TagsUnreadable,
 }

@@ -270,6 +270,12 @@ fn cmd_verify(a: &Args) -> Result<Output, Failure> {
     let dir = need(&a.journal_dir, "--journal-dir").map_err(Failure::Usage)?;
     let loaded = match &a.dest {
         Some(dest) => {
+            if !qfo_core::fsinfo::is_local_path(dest) {
+                return Err(Failure::Io(
+                    "the destination is a network or device path; QFO only works with drives on this computer"
+                        .into(),
+                ));
+            }
             let dest = std::fs::canonicalize(dest)
                 .map_err(|e| Failure::Io(format!("cannot open the destination: {e}")))?;
             Journal::load_for(&dir, &dest)

@@ -1065,6 +1065,51 @@ fn hashing_stops_when_cancelled() {
     assert_eq!(calls.get(), 4);
 }
 
+/// UNC: on Windows, network and device paths are refused as queue
+/// entries, scan roots, destinations and journal/manifest destinations,
+/// before anything is opened (a `\\host\share` path would connect to that
+/// host and send the user's NTLM credentials).
+#[cfg(windows)]
+#[test]
+fn network_and_device_paths_are_refused_on_windows() {
+    for bad in [
+        r"\\host\share\x.mp3",
+        "//host/share/x.mp3",
+        r"\\?\UNC\host\share\x.mp3",
+        r"\\.\pipe\x.mp3",
+        r"\\?\GLOBALROOT\Device\Mup\host\share\x.mp3",
+    ] {
+        let json = serde_json::json!({
+            "version": 1, "next_id": 1, "tracks": [{"id": 1, "path": bad}]
+        })
+        .to_string();
+        let e = Queue::from_json(json.as_bytes()).unwrap_err();
+        assert!(e.message.contains("network"), "{bad}: {e}");
+
+        let root = Path::new(bad).parent().unwrap().to_path_buf();
+        let report = scan(&[root], &ScanOptions::default(), &NullSink);
+        assert!(report.files.is_empty(), "{bad}");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.kind == ScanIssueKind::NotLocal),
+            "{bad}: {:?}",
+            report.issues
+        );
+
+        let dest = Path::new(bad).parent().unwrap();
+        let e = plan(&[], dest, &PlanOptions::new(OrderMethod::Both), &StdFs).unwrap_err();
+        assert_eq!(e.code, qfo_core::ErrorCode::E116, "{bad}: {e}");
+        assert!(e.message.contains("network"), "{bad}: {e}");
+    }
+    // A verbatim path to a drive letter (what canonicalising gives) is fine.
+    let t = tempfile::tempdir().unwrap();
+    let canon = fs::canonicalize(t.path()).unwrap();
+    assert!(canon.to_string_lossy().starts_with(r"\\?\"));
+    assert!(plan(&[], &canon, &PlanOptions::new(OrderMethod::Both), &StdFs).is_ok());
+}
+
 /// M2: a link swapped in after the scan is never followed (the pen test
 /// copied ~/.ssh/id_rsa this way), even without a recorded identity.
 #[cfg(unix)]

@@ -119,6 +119,41 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
     platform::free_bytes(path)
 }
 
+/// Whether `path` names something on this computer. On Windows, network
+/// paths (`\\host\share`, `//host/share`, `\\?\UNC\...`) make the system
+/// connect to another computer (and send the user's NTLM credentials to
+/// it), and device paths (`\\.\`, `\\?\GLOBALROOT`, `\??\`) reach
+/// devices and pipes, so QFO refuses them as queue entries, scan roots and
+/// destinations; QFO sends nothing over the network. Elsewhere every path
+/// is local (a leading `//` is the root folder on Linux and macOS).
+pub fn is_local_path(path: &Path) -> bool {
+    !cfg!(windows) || windows_path_is_local(&path.as_os_str().to_string_lossy())
+}
+
+/// The Windows rule of [`is_local_path`], on a path's text, so it can be
+/// tested on every platform. Accepted: anything not starting with two
+/// separators or `\??\`, and `\\?\X:\...` (what canonicalising a path on
+/// a drive letter gives).
+pub fn windows_path_is_local(path: &str) -> bool {
+    let p: Vec<char> = path
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
+    if p.starts_with(&['\\', '?', '?', '\\']) {
+        return false;
+    }
+    if !p.starts_with(&['\\', '\\']) {
+        return true;
+    }
+    // Only a verbatim path to a drive letter: \\?\C:\ or \\?\C:
+    p.len() >= 6
+        && p[2] == '?'
+        && p[3] == '\\'
+        && p[4].is_ascii_alphabetic()
+        && p[5] == ':'
+        && (p.len() == 6 || p[6] == '\\')
+}
+
 #[cfg(unix)]
 mod platform {
     use std::ffi::CString;
@@ -287,6 +322,50 @@ mod platform {
         }
         let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
         Ok(String::from_utf16_lossy(&name[..end]))
+    }
+}
+
+#[cfg(test)]
+mod local_path_tests {
+    use super::*;
+
+    /// UNC: network and device paths are never local on Windows; the rule
+    /// itself is checked on every platform.
+    #[test]
+    fn network_and_device_paths_are_refused() {
+        for bad in [
+            r"\\host\share\x.mp3",
+            "//host/share/x.mp3",
+            r"\/host\share",
+            r"\\?\UNC\host\share\x.mp3",
+            r"\\?\unc\host\share",
+            r"\\.\pipe\x",
+            r"\\.\C:\x.mp3",
+            r"\\?\GLOBALROOT\Device\Mup\host\share\x.mp3",
+            r"\\?\Volume{0}\x.mp3",
+            r"\??\UNC\host\share\x.mp3",
+            r"\??\C:\x.mp3",
+            r"\\?\",
+            r"\\?\CC:\x.mp3",
+            r"\\",
+        ] {
+            assert!(!windows_path_is_local(bad), "{bad}");
+        }
+        for good in [
+            r"C:\Music\x.mp3",
+            "C:/Music/x.mp3",
+            r"\\?\C:\Music\x.mp3",
+            r"\\?\d:",
+            r"\Music\x.mp3",
+            "relative.mp3",
+        ] {
+            assert!(windows_path_is_local(good), "{good}");
+        }
+        assert_eq!(
+            is_local_path(Path::new(r"\\host\share\x.mp3")),
+            !cfg!(windows)
+        );
+        assert!(is_local_path(Path::new("/music/x.mp3")));
     }
 }
 

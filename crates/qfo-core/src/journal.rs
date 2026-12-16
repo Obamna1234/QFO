@@ -218,6 +218,11 @@ impl Journal {
         if !j.dest_dir.is_absolute() {
             return Err(bad("the resume journal has a relative destination".into()));
         }
+        if !crate::fsinfo::is_local_path(&j.dest_dir) {
+            return Err(bad(
+                "the resume journal names a network or device path as its destination".into(),
+            ));
+        }
         // Names in the journal are joined to the destination folder, so they
         // must be single, safe components.
         for e in &j.entries {
