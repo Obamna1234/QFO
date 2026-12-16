@@ -24,7 +24,16 @@ case "$(uname -s)" in
     dir="${RUNNER_TEMP:-/tmp}/msedgedriver"
     mkdir -p "$dir"
     curl -sSfL --retry 3 -o "$dir/edgedriver.zip" "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip"
-    unzip -q -o "$dir/edgedriver.zip" -d "$dir"
+    # Git Bash on windows-latest has no unzip, and its tar is GNU tar (no zip
+    # support), so let PowerShell's Expand-Archive unpack it. Paths go through
+    # the environment, never into the PowerShell command text.
+    # shellcheck disable=SC2016 # PowerShell expands these, not bash
+    QFO_ZIP="$(cygpath -w "$dir/edgedriver.zip")" QFO_DIR="$(cygpath -w "$dir")" powershell -NoProfile -NonInteractive -Command \
+      '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:QFO_ZIP -DestinationPath $env:QFO_DIR -Force'
+    if [ ! -f "$dir/msedgedriver.exe" ]; then
+      echo "::error title=e2e tools::msedgedriver.exe missing after unpacking the download"
+      exit 1
+    fi
     # Microsoft publishes no checksums for these downloads, so check the
     # driver's Authenticode signature instead: it must be valid and Microsoft's
     # before it runs. (The job holds no secrets; this guards the test result.)
