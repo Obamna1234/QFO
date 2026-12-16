@@ -147,10 +147,7 @@ fn queue_file_of_the_scan_limit_loads() {
                 year: Some(2024),
                 ..TrackTags::default()
             },
-            source_id: Some(SourceId {
-                dev: 2049,
-                ino: 1_000_000_000 + i as u64,
-            }),
+            source_id: Some(SourceId::new(2049, 1_000_000_000 + i as u64)),
         })
         .collect();
     let mut q = Queue::new();

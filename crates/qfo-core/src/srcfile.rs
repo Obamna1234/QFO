@@ -29,11 +29,67 @@ use std::path::Path;
 
 /// Which file a path pointed to when it was scanned: device and inode on
 /// Unix, volume serial number and file index on Windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// On Unix the device number of a removable drive can change when it is
+/// plugged in again (finding N5), so the file's size and modification time
+/// at the scan are kept too ([`SourceStamp`]): a file whose device number
+/// changed is still accepted as the same file if its inode, size and
+/// modification time are all unchanged. Equality and hashing look at
+/// `dev` and `ino` only.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceId {
     pub dev: u64,
     pub ino: u64,
+    /// Size and modification time when the identity was taken (Unix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<SourceStamp>,
+}
+
+impl SourceId {
+    /// An identity without a stamp.
+    pub fn new(dev: u64, ino: u64) -> SourceId {
+        SourceId {
+            dev,
+            ino,
+            stamp: None,
+        }
+    }
+
+    /// Whether `now` (the identity of the file opened now) is the file this
+    /// identity was taken from: same device and inode, or, on Unix, the
+    /// same inode, size and modification time on a device whose number
+    /// changed (a drive plugged in again). Windows volume serial numbers do
+    /// not change, so there both must match.
+    pub fn same_file(&self, now: &SourceId) -> bool {
+        if self == now {
+            return true;
+        }
+        cfg!(unix) && self.ino == now.ino && self.stamp.is_some() && self.stamp == now.stamp
+    }
+}
+
+impl PartialEq for SourceId {
+    fn eq(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+impl Eq for SourceId {}
+
+impl std::hash::Hash for SourceId {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.dev.hash(h);
+        self.ino.hash(h);
+    }
+}
+
+/// A file's size and modification time (nanoseconds since 1970).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceStamp {
+    pub size: u64,
+    pub mtime_ns: i64,
 }
 
 /// Why a source file was refused.
@@ -77,7 +133,7 @@ pub fn open_source(
 ) -> Result<(File, SourceId), SourceError> {
     let (file, id) = platform::open(path)?;
     if let Some(want) = expected {
-        if *want != id {
+        if !want.same_file(&id) {
             return Err(SourceError::Replaced);
         }
     }
@@ -99,7 +155,7 @@ pub(crate) fn handle_id(file: &File) -> io::Result<(SourceId, bool)> {
 
 #[cfg(unix)]
 mod platform {
-    use super::{SourceError, SourceId};
+    use super::{SourceError, SourceId, SourceStamp};
     use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -145,6 +201,14 @@ mod platform {
         let id = SourceId {
             dev: meta.dev() as u64,
             ino: meta.ino() as u64,
+            stamp: meta
+                .mtime()
+                .checked_mul(1_000_000_000)
+                .and_then(|s| s.checked_add(meta.mtime_nsec()))
+                .map(|mtime_ns| SourceStamp {
+                    size: meta.len(),
+                    mtime_ns,
+                }),
         };
         Ok((file, id))
     }
@@ -176,10 +240,10 @@ mod platform {
     }
 
     pub(super) fn id_of(i: &BY_HANDLE_FILE_INFORMATION) -> SourceId {
-        SourceId {
-            dev: u64::from(i.dwVolumeSerialNumber),
-            ino: (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow),
-        }
+        SourceId::new(
+            u64::from(i.dwVolumeSerialNumber),
+            (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow),
+        )
     }
 
     pub fn open(path: &Path) -> Result<(File, SourceId), SourceError> {
@@ -233,7 +297,7 @@ mod platform {
         if !file.metadata()?.is_file() {
             return Err(SourceError::NotRegular);
         }
-        Ok((file, SourceId { dev: 0, ino: 0 }))
+        Ok((file, SourceId::new(0, 0)))
     }
 }
 
@@ -265,9 +329,71 @@ mod tests {
         // Editing in place keeps it.
         std::fs::write(&a, b"edited").unwrap();
         assert!(open_source(&a, Some(&idb)).is_ok());
+        // Identities without a stamp (older queue files) still load.
+        let old: SourceId = serde_json::from_str(r#"{"dev":1,"ino":2}"#).unwrap();
+        assert_eq!(old, SourceId::new(1, 2));
+        assert!(old.stamp.is_none());
         assert!(matches!(
             open_source(t.path(), None),
             Err(SourceError::NotRegular | SourceError::Io(_))
         ));
+    }
+}
+
+/// N5: a drive plugged in again may get a new device number. The same
+/// inode with the same size and modification time is accepted as the same
+/// file on Unix; on Windows (stable volume serial numbers) it is not.
+#[cfg(test)]
+mod replug_tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_device_number_alone_is_accepted_on_unix() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a.mp3");
+        std::fs::write(&a, b"a").unwrap();
+        let (_, now) = open_source(&a, None).unwrap();
+        let replugged = SourceId {
+            dev: now.dev.wrapping_add(1),
+            ..now
+        };
+        assert_eq!(open_source(&a, Some(&replugged)).is_ok(), cfg!(unix));
+        assert_eq!(replugged.same_file(&now), cfg!(unix));
+        // A different inode, size or time on another device is refused.
+        if let Some(st) = now.stamp {
+            for other in [
+                SourceId {
+                    ino: now.ino.wrapping_add(1),
+                    ..replugged
+                },
+                SourceId {
+                    stamp: Some(SourceStamp {
+                        size: st.size + 1,
+                        ..st
+                    }),
+                    ..replugged
+                },
+                SourceId {
+                    stamp: Some(SourceStamp {
+                        mtime_ns: st.mtime_ns + 1,
+                        ..st
+                    }),
+                    ..replugged
+                },
+                SourceId {
+                    stamp: None,
+                    ..replugged
+                },
+            ] {
+                assert!(!other.same_file(&now), "{other:?}");
+                assert!(matches!(
+                    open_source(&a, Some(&other)),
+                    Err(SourceError::Replaced)
+                ));
+            }
+        }
+        // The same device: edits in place are fine whatever the stamp.
+        std::fs::write(&a, b"edited").unwrap();
+        assert!(open_source(&a, Some(&now)).is_ok());
     }
 }
