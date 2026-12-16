@@ -134,7 +134,10 @@ fn sources() -> Vec<(String, String)> {
         if skip.contains(&rel.as_str()) || rel.ends_with("_tests.rs") || rel.contains("/tests/") {
             continue;
         }
-        let text = fs::read_to_string(&f).expect("read source");
+        // Windows checkouts may use CRLF line endings.
+        let text = fs::read_to_string(&f)
+            .expect("read source")
+            .replace("\r\n", "\n");
         // Unit tests at the end of a file are not shipped.
         let shipped = match text.find("#[cfg(test)]\nmod tests") {
             Some(i) => text[..i].to_string(),

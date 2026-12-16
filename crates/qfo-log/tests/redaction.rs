@@ -394,8 +394,8 @@ fn only_known_extensions_are_kept() {
         ]
     );
     let text = log.export(ExportOptions::default()).text;
-    for secret in ["Vincent", "Sarah", "zq7user", "JaneDoe"] {
-        assert!(!text.contains(secret), "{secret}");
+    for canary in ["Vincent", "Sarah", "zq7user", "JaneDoe"] {
+        assert!(!text.contains(canary), "{canary}");
     }
 }
 
