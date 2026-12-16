@@ -333,6 +333,13 @@ mod tests {
             gate.contains("contents/.github/workflows/release.yml?ref=main"),
             "the gate compares release.yml with main's"
         );
+        // P-L1: the latest push-to-main run of CI and e2e must be green.
+        assert!(gate.contains("&event=push&branch=main&per_page=1"));
+        assert!(gate.contains("\"completed success\""));
+        assert!(
+            !gate.contains("status=success"),
+            "any green run is not enough"
+        );
         let sign = &release[release.find("\n  sign:").expect("sign job")..];
         assert!(sign.contains("environment: release"));
         let docs = include_str!("../../docs/RELEASING.md");

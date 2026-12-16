@@ -92,12 +92,15 @@ jobs:
           if [ "$MAIN_BLOB" != "$TAG_BLOB" ]; then
             echo "::error title=Release::release.yml in $TAG differs from main's. Tag a commit whose release.yml is main's own."; exit 1
           fi
+          # The newest run of each workflow for this commit, from a push to main, must have passed: not
+          # any run of any event, and not an older success when a later run failed (finding P-L1).
           for wf in ci.yml e2e.yml; do
-            ok=$(gh api "repos/$REPO/actions/workflows/$wf/runs?head_sha=$SHA&status=success&per_page=1" --jq '.total_count')
-            if [ "${ok:-0}" -lt 1 ]; then
-              echo "::error title=Release::$wf has no green run on $SHA. Run it on this commit and wait for it to pass."; exit 1
+            latest=$(gh api "repos/$REPO/actions/workflows/$wf/runs?head_sha=$SHA&event=push&branch=main&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')
+            if [ "$latest" != "completed success" ]; then
+              echo "::error title=Release::the latest $wf run for a push of $SHA to main is '${latest:-none}', not a completed success. Run it on this commit and wait for it to pass."; exit 1
             fi
-            echo "$wf passed on $SHA"
+            echo "$wf passed on $SHA (latest push run)"
           done
           if gh api "repos/$REPO/releases/tags/$TAG" --jq '.draft' > "$RUNNER_TEMP/draft" 2>/dev/null && [ "$(cat "$RUNNER_TEMP/draft")" = "false" ]; then
             echo "::error title=Release::$TAG is already published; a published release is never replaced"; exit 1
