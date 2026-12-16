@@ -1113,6 +1113,54 @@ fn only_our_own_partial_files_are_cleaned_up() {
     }
 }
 
+/// R-L8: a damaged journal is reported and kept as `.bak`, not silently
+/// dropped; the transfer starts afresh.
+#[test]
+fn damaged_journal_is_reported_and_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 2);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    let jdir = t.path().join("j");
+    fs::create_dir(&jdir).unwrap();
+    let jpath = Journal::path_for(&jdir, &p.dest_dir);
+    fs::write(&jpath, b"{ this is not a journal").unwrap();
+    let sink = VecSink::new();
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &opts(&jdir), &TransferControl::default(), &sink)
+        .unwrap();
+    assert_eq!(r.copied, 2);
+    let problem = r.journal_problem.expect("reported");
+    assert!(
+        problem.contains("damaged") && problem.contains(".bak"),
+        "{problem}"
+    );
+    assert!(sink.events().iter().any(|e| matches!(
+        e,
+        Event::JournalDamaged {
+            backup: Some(_),
+            ..
+        }
+    )));
+    let mut bak = jpath.into_os_string();
+    bak.push(".bak");
+    assert_eq!(fs::read(bak).unwrap(), b"{ this is not a journal");
+    // The new journal is good again.
+    assert!(
+        Journal::load_for(&jdir, &p.dest_dir)
+            .unwrap()
+            .unwrap()
+            .completed
+    );
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();

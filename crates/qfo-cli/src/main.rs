@@ -248,7 +248,7 @@ fn cmd_transfer(a: &Args) -> Result<Output, Failure> {
     let report = TransferEngine::new()
         .run(&p, &StdFs, &o, &TransferControl::default(), sink)
         .map_err(Failure::Qfo)?;
-    let text = format!(
+    let mut text = format!(
         "{} copied, {} skipped, {} earlier file(s) removed, {} bytes{}\n",
         report.copied,
         report.skipped,
@@ -260,6 +260,9 @@ fn cmd_transfer(a: &Args) -> Result<Output, Failure> {
             String::new()
         }
     );
+    if let Some(problem) = &report.journal_problem {
+        text.push_str(&format!("  ! {}\n", shown(problem)));
+    }
     Ok(Output::Done(text, to_json(&report)))
 }
 

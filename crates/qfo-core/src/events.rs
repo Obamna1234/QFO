@@ -56,6 +56,12 @@ pub enum Event {
     PartCleanedUp {
         name: String,
     },
+    /// The resume journal could not be used; it was set aside as `backup`
+    /// (a file name in the journal folder) and the transfer starts afresh.
+    JournalDamaged {
+        message: String,
+        backup: Option<String>,
+    },
     FileStarted {
         index: usize,
         name: String,

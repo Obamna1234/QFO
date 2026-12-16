@@ -172,6 +172,8 @@ pub struct TransferReport {
     pub playlist: Option<String>,
     /// Earlier QFO files removed (with `replace_earlier`).
     pub removed_earlier: Vec<String>,
+    /// Set when the resume journal was damaged and set aside (R-L8).
+    pub journal_problem: Option<String>,
     pub journal: Journal,
 }
 
@@ -299,10 +301,35 @@ impl Run<'_> {
 
     /// Loads a matching unfinished journal, or starts a new one. Leftover
     /// partial files recorded in any old journal for this folder are removed.
-    fn open_journal(&self, manifest: &mut Manifest) -> Result<Journal, QfoError> {
+    fn open_journal(&self, manifest: &mut Manifest) -> Result<(Journal, Option<String>), QfoError> {
         let plan = self.plan;
         let id = plan.id();
-        let old = Journal::load_for(&self.opts.journal_dir, &plan.dest_dir).unwrap_or(None);
+        // A damaged journal is not silently dropped (finding R-L8): it is
+        // kept as `<journal>.bak` for inspection, the problem is reported,
+        // and the transfer starts afresh (files already there are detected).
+        let mut problem = None;
+        let old = match Journal::load_for(&self.opts.journal_dir, &plan.dest_dir) {
+            Ok(j) => j,
+            Err(e) => {
+                let path = Journal::path_for(&self.opts.journal_dir, &plan.dest_dir);
+                let mut bak = path.clone().into_os_string();
+                bak.push(".bak");
+                let bak = PathBuf::from(bak);
+                let backup = std::fs::rename(&path, &bak)
+                    .ok()
+                    .and_then(|_| bak.file_name())
+                    .map(|n| n.to_string_lossy().into_owned());
+                self.sink.emit(Event::JournalDamaged {
+                    message: e.message.clone(),
+                    backup: backup.clone(),
+                });
+                problem = Some(match backup {
+                    Some(b) => format!("{} (kept as {b})", e.message),
+                    None => e.message,
+                });
+                None
+            }
+        };
         let mut journal = match old {
             Some(j) if j.plan_id == id && !j.completed && j.entries.len() == plan.files.len() => j,
             other => {
@@ -327,7 +354,7 @@ impl Run<'_> {
                 e.part_id = None;
             }
         }
-        Ok(journal)
+        Ok((journal, problem))
     }
 
     /// Removes `.qfo-part` files this journal says QFO created. Nothing else
@@ -388,7 +415,7 @@ impl Run<'_> {
                 )
             })?;
         let mut manifest = Manifest::load_for(&self.opts.journal_dir, &plan.dest_dir);
-        let mut journal = self.open_journal(&mut manifest)?;
+        let (mut journal, journal_problem) = self.open_journal(&mut manifest)?;
         let start = journal.first_unfinished().unwrap_or(journal.entries.len());
 
         // Space for what is left, now (some files may already be there).
@@ -523,6 +550,7 @@ impl Run<'_> {
             files,
             playlist,
             removed_earlier,
+            journal_problem,
             journal,
         })
     }
