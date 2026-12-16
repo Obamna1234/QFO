@@ -5,7 +5,7 @@
 
 use crate::audio::{has_audio_extension, sniff_reader};
 use crate::destfs::DestFs;
-use crate::error::{ErrorCode, QfoError};
+use crate::error::{ErrorCode, Msg, QfoError};
 use crate::fsinfo::{self, FsInfo, FsKind};
 use crate::journal::{EntryStatus, Journal};
 use crate::manifest::Manifest;
@@ -81,18 +81,16 @@ pub struct PlanIssue {
     pub code: ErrorCode,
     /// Queue position (0-based), if about one file.
     pub index: Option<usize>,
-    pub message: String,
+    pub message: Msg,
     /// A fix for this finding, where the code's general one would mislead.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fix: Option<String>,
+    pub fix: Option<&'static str>,
 }
 
 impl PlanIssue {
     /// What the user can do about it.
-    pub fn fix(&self) -> &str {
-        self.fix
-            .as_deref()
-            .unwrap_or_else(|| self.code.suggested_fix())
+    pub fn fix(&self) -> &'static str {
+        self.fix.unwrap_or_else(|| self.code.suggested_fix())
     }
 }
 
@@ -245,14 +243,24 @@ fn plan_id(dest_dir: &Path, method: OrderMethod, files: &[PlannedFile]) -> Strin
     h.finalize().to_hex()[..32].to_string()
 }
 
-fn issue(severity: Severity, code: ErrorCode, index: Option<usize>, message: String) -> PlanIssue {
+fn issue(
+    severity: Severity,
+    code: ErrorCode,
+    index: Option<usize>,
+    message: impl Into<Msg>,
+) -> PlanIssue {
     PlanIssue {
         severity,
         code,
         index,
-        message,
+        message: message.into(),
         fix: None,
     }
+}
+
+/// `'name` as the start of a message about one file.
+fn quoted(name: &str) -> Msg {
+    Msg::new().t("'").file(name)
 }
 
 /// Longest whole path (destination folder + name) that is safe everywhere on
@@ -324,8 +332,14 @@ fn checked_dest(dest_dir: &Path, fs: &dyn DestFs) -> Result<PathBuf, QfoError> {
             "the destination is not a folder or is not connected",
         ));
     }
-    let dest_dir = std::fs::canonicalize(dest_dir)
-        .map_err(|e| QfoError::new(ErrorCode::E116, format!("cannot open the destination: {e}")))?;
+    let dest_dir = std::fs::canonicalize(dest_dir).map_err(|e| {
+        QfoError::new(
+            ErrorCode::E116,
+            crate::error::Msg::new()
+                .t("cannot open the destination: ")
+                .io(&e),
+        )
+    })?;
     places.check(&dest_dir, "The destination")?;
     Ok(dest_dir)
 }
@@ -396,7 +410,7 @@ pub fn plan_from(
                     Severity::Error,
                     ErrorCode::E101,
                     Some(i),
-                    format!("'{original}' is not an audio file"),
+                    quoted(&original).t("' is not an audio file"),
                 ));
                 len
             }
@@ -405,18 +419,16 @@ pub fn plan_from(
                     Severity::Error,
                     ErrorCode::E101,
                     Some(i),
-                    format!("'{original}' cannot be found"),
+                    quoted(&original).t("' cannot be found"),
                 ));
                 t.size
             }
             Err(e) => {
-                let fix = e.fix().map(|f| format!(". {f}")).unwrap_or_default();
-                issues.push(issue(
-                    Severity::Error,
-                    ErrorCode::E101,
-                    Some(i),
-                    format!("'{original}' cannot be used: {e}{fix}"),
-                ));
+                let mut m = quoted(&original).t("' cannot be used: ").then(e.message());
+                if let Some(f) = e.fix() {
+                    m = m.t(". ").t(f);
+                }
+                issues.push(issue(Severity::Error, ErrorCode::E101, Some(i), m));
                 t.size
             }
         };
@@ -428,7 +440,7 @@ pub fn plan_from(
                     Severity::Error,
                     ErrorCode::E105,
                     Some(i),
-                    format!("'{original}' is larger than 4 GB, which FAT32 cannot store"),
+                    quoted(&original).t("' is larger than 4 GB, which FAT32 cannot store"),
                 ));
             }
         } else if let Some(max) = caps.max_file_size {
@@ -437,10 +449,9 @@ pub fn plan_from(
                     Severity::Error,
                     ErrorCode::E105,
                     Some(i),
-                    format!("'{original}' is too large to send to this device"),
+                    quoted(&original).t("' is too large to send to this device"),
                 );
-                it.fix =
-                    Some("Leave this file out, or copy it with the phone maker's own tool.".into());
+                it.fix = Some("Leave this file out, or copy it with the phone maker's own tool.");
                 issues.push(it);
             }
         }
@@ -450,7 +461,12 @@ pub fn plan_from(
                     sev,
                     ErrorCode::E106,
                     Some(i),
-                    format!("the full path of '{name}' is {len} characters long"),
+                    Msg::new()
+                        .t("the full path of '")
+                        .file(name.clone())
+                        .t("' is ")
+                        .n(len)
+                        .t(" characters long"),
                 ));
             }
         }
@@ -477,7 +493,7 @@ pub fn plan_from(
                 Severity::Error,
                 ErrorCode::E109,
                 Some(i),
-                format!("'{original}' would be copied onto itself"),
+                quoted(&original).t("' would be copied onto itself"),
             ));
         }
         if dest_phone.is_some() && same_phone(&t.path, dest_phone.as_deref()) {
@@ -487,10 +503,10 @@ pub fn plan_from(
                 Severity::Error,
                 ErrorCode::E109,
                 Some(i),
-                format!("'{original}' is on the phone it would be copied to"),
+                quoted(&original).t("' is on the phone it would be copied to"),
             );
             it.fix = Some(
-                "A phone cannot send and receive a file at the same time. Copy the music to this computer first, then from there to the phone.".into(),
+                "A phone cannot send and receive a file at the same time. Copy the music to this computer first, then from there to the phone.",
             );
             issues.push(it);
         }
@@ -525,18 +541,19 @@ pub fn plan_from(
                 Severity::Warning,
                 ErrorCode::E122,
                 None,
-                format!(
-                    "this device does not keep the file dates QFO sets; the numbered names keep the order, and QFO writes the files one at a time, {step} s apart, so their dates follow it too"
-                ),
+                Msg::new()
+                    .t("this device does not keep the file dates QFO sets; the numbered names keep the order, and QFO writes the files one at a time, ")
+                    .n(step)
+                    .t(" s apart, so their dates follow it too"),
             );
-            it.fix = Some("Nothing to do: the numbered names keep the order.".into());
+            it.fix = Some("Nothing to do: the numbered names keep the order.");
             issues.push(it);
         } else {
             issues.push(issue(
                 Severity::Error,
                 ErrorCode::E122,
                 None,
-                "this device does not keep the file dates QFO sets, so sequential timestamps alone cannot keep the order".to_string(),
+                "this device does not keep the file dates QFO sets, so sequential timestamps alone cannot keep the order",
             ));
         }
     }
@@ -545,9 +562,9 @@ pub fn plan_from(
             Severity::Warning,
             ErrorCode::E106,
             None,
-            format!(
-                "{renamed_for_safety} file name(s) will be changed to be safe on the destination"
-            ),
+            Msg::new()
+                .n(renamed_for_safety)
+                .t(" file name(s) will be changed to be safe on the destination"),
         ));
     }
     // QFO's own files are not "already there" (finding Q4): those an
@@ -604,15 +621,14 @@ pub fn plan_from(
             Severity::Warning,
             ErrorCode::E106,
             None,
-            format!(
-                "{existing} file(s) with the same name already exist in the destination folder"
-            ),
+            Msg::new()
+                .n(existing)
+                .t(" file(s) with the same name already exist in the destination folder"),
         );
         i.fix = Some(if caps.rename {
             "Choose below whether to keep both, skip or replace them, or pick an empty folder."
-                .into()
         } else {
-            "This device cannot rename files, so QFO never replaces one there: Replace keeps both (the new file gets a number). Choose keep both or skip, or pick an empty folder.".into()
+            "This device cannot rename files, so QFO never replaces one there: Replace keeps both (the new file gets a number). Choose keep both or skip, or pick an empty folder."
         });
         issues.push(i);
     }
@@ -648,7 +664,12 @@ pub fn plan_from(
                 Severity::Error,
                 ErrorCode::E104,
                 None,
-                format!("not enough free space: {needed} needed (with margin), {free} free"),
+                Msg::new()
+                    .t("not enough free space: ")
+                    .n(needed)
+                    .t(" needed (with margin), ")
+                    .n(free)
+                    .t(" free"),
             ));
         }
     }
@@ -680,10 +701,9 @@ pub fn plan_from(
             Severity::Warning,
             ErrorCode::E117,
             None,
-            format!(
-                "{} file(s) from an earlier QFO transfer are in this folder",
-                earlier_files.len()
-            ),
+            Msg::new()
+                .n(earlier_files.len())
+                .t(" file(s) from an earlier QFO transfer are in this folder"),
         ));
     }
     if foreign_numbered > 0 && opts.method.renames() {
@@ -691,8 +711,8 @@ pub fn plan_from(
             Severity::Warning,
             ErrorCode::E117,
             None,
-            format!(
-                "{foreign_numbered} other numbered file(s) are in this folder; players may mix them into the order"
+            Msg::new().n(foreign_numbered).t(
+                " other numbered file(s) are in this folder; players may mix them into the order",
             ),
         ));
     }

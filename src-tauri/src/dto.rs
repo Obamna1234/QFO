@@ -4,24 +4,27 @@
 use qfo_core::plan::{OrderMethod, Severity};
 use qfo_core::sort::SortBy;
 use qfo_core::transfer::ConflictPolicy;
-use qfo_core::QfoError;
+use qfo_core::{Msg, QfoError};
 use qfo_devices::VolumeKind;
 use serde::{Deserialize, Serialize};
 
-/// An error shown to the user: a short code, a message and a fix.
+/// An error shown to the user: a short code, a message and a fix. The
+/// message is typed ([`Msg`]): the interface gets it as plain text, the
+/// activity log as QFO's words with names and paths as fields. The fix is
+/// always QFO's own text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CmdError {
     pub code: String,
-    pub message: String,
-    pub fix: String,
+    pub message: Msg,
+    pub fix: &'static str,
 }
 
 impl CmdError {
-    pub fn new(code: &str, message: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub fn new(code: &str, message: impl Into<Msg>, fix: &'static str) -> Self {
         CmdError {
             code: code.to_string(),
             message: message.into(),
-            fix: fix.into(),
+            fix,
         }
     }
 
@@ -48,7 +51,7 @@ impl From<QfoError> for CmdError {
         CmdError {
             code: e.code.to_string(),
             message: e.message,
-            fix: e.fix.to_string(),
+            fix: e.fix,
         }
     }
 }
@@ -289,4 +292,11 @@ pub struct PhoneEntryDto {
     pub size: u64,
     /// A file QFO can add (by its extension).
     pub audio: bool,
+}
+
+/// A log copied to the clipboard or saved to a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedLog {
+    pub lines: usize,
+    pub bytes: usize,
 }

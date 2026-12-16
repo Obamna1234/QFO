@@ -59,6 +59,39 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Every code, in order.
+    pub const ALL: [ErrorCode; 24] = [
+        ErrorCode::E101,
+        ErrorCode::E102,
+        ErrorCode::E103,
+        ErrorCode::E104,
+        ErrorCode::E105,
+        ErrorCode::E106,
+        ErrorCode::E107,
+        ErrorCode::E108,
+        ErrorCode::E109,
+        ErrorCode::E110,
+        ErrorCode::E111,
+        ErrorCode::E112,
+        ErrorCode::E113,
+        ErrorCode::E114,
+        ErrorCode::E115,
+        ErrorCode::E116,
+        ErrorCode::E117,
+        ErrorCode::E118,
+        ErrorCode::E119,
+        ErrorCode::E120,
+        ErrorCode::E121,
+        ErrorCode::E122,
+        ErrorCode::E123,
+        ErrorCode::E199,
+    ];
+
+    /// The code with this display form (`"QFO-E104"`).
+    pub fn parse(s: &str) -> Option<ErrorCode> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
     /// `"QFO-E101"` etc.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -132,18 +165,175 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// One piece of a [`Msg`], typed so the activity log knows what it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Detail {
+    /// QFO's own words.
+    Lit(&'static str),
+    /// A number.
+    Count(u64),
+    /// A file name.
+    File(String),
+    /// A folder name.
+    Folder(String),
+    /// A path whose last part is a file.
+    FilePath(String),
+    /// A path to a folder.
+    FolderPath(String),
+    /// Text from the system or a device (an OS error message), which QFO
+    /// does not control: the activity log scrubs it conservatively.
+    System(String),
+}
+
+/// A message for the user: QFO's own words with names, paths and system
+/// text as typed pieces. The interface shows it as plain text (names and
+/// all); the activity log keeps the pieces, so names never reach it as
+/// free text. Serialised as the plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Msg {
+    parts: Vec<Detail>,
+}
+
+impl Msg {
+    pub fn new() -> Self {
+        Msg::default()
+    }
+
+    /// Text from the system or a device (see [`Detail::System`]).
+    pub fn system(s: impl fmt::Display) -> Self {
+        Msg::new().sys(s)
+    }
+
+    pub fn parts(&self) -> &[Detail] {
+        &self.parts
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    fn push(mut self, d: Detail) -> Self {
+        self.parts.push(d);
+        self
+    }
+
+    /// QFO's own words.
+    pub fn t(self, s: &'static str) -> Self {
+        self.push(Detail::Lit(s))
+    }
+    pub fn n(self, n: impl TryInto<u64>) -> Self {
+        self.push(Detail::Count(n.try_into().unwrap_or(u64::MAX)))
+    }
+    pub fn file(self, s: impl Into<String>) -> Self {
+        self.push(Detail::File(s.into()))
+    }
+    pub fn folder(self, s: impl Into<String>) -> Self {
+        self.push(Detail::Folder(s.into()))
+    }
+    pub fn file_path(self, p: impl AsRef<std::path::Path>) -> Self {
+        self.push(Detail::FilePath(p.as_ref().to_string_lossy().into_owned()))
+    }
+    pub fn folder_path(self, p: impl AsRef<std::path::Path>) -> Self {
+        self.push(Detail::FolderPath(
+            p.as_ref().to_string_lossy().into_owned(),
+        ))
+    }
+    /// Text from the system or a device, such as an I/O error.
+    pub fn sys(self, s: impl fmt::Display) -> Self {
+        self.push(Detail::System(s.to_string()))
+    }
+    /// An I/O error: its typed message if QFO made it ([`io_error`]),
+    /// otherwise its text, as system text.
+    pub fn io(self, e: &io::Error) -> Self {
+        match e.get_ref().and_then(|i| i.downcast_ref::<MsgError>()) {
+            Some(m) => self.then(m.0.clone()),
+            None => self.sys(e),
+        }
+    }
+
+    /// Whether the message, as shown, contains `pat`.
+    pub fn contains(&self, pat: &str) -> bool {
+        self.to_string().contains(pat)
+    }
+
+    /// This message, then `other`.
+    pub fn then(mut self, other: Msg) -> Self {
+        self.parts.extend(other.parts);
+        self
+    }
+}
+
+impl From<&'static str> for Msg {
+    fn from(s: &'static str) -> Self {
+        Msg::new().t(s)
+    }
+}
+
+impl fmt::Display for Msg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for p in &self.parts {
+            match p {
+                Detail::Lit(s) => f.write_str(s)?,
+                Detail::Count(n) => write!(f, "{n}")?,
+                Detail::File(s)
+                | Detail::Folder(s)
+                | Detail::FilePath(s)
+                | Detail::FolderPath(s)
+                | Detail::System(s) => f.write_str(s)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq<str> for Msg {
+    fn eq(&self, other: &str) -> bool {
+        self.to_string().as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Msg {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
+impl Serialize for Msg {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+/// The inner error of an I/O error QFO makes itself, so its message stays
+/// typed (see [`Msg::io`]).
+#[derive(Debug)]
+pub struct MsgError(pub Msg);
+
+impl fmt::Display for MsgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for MsgError {}
+
+/// An I/O error with a typed message, for errors that name a file.
+pub fn io_error(kind: io::ErrorKind, m: Msg) -> io::Error {
+    io::Error::new(kind, MsgError(m))
+}
+
 /// An error from QFO's core, with its code, a message and a suggested fix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QfoError {
     pub code: ErrorCode,
-    pub message: String,
+    pub message: Msg,
     pub fix: &'static str,
     /// The queue position (0-based) of the file involved, if any.
     pub file_index: Option<usize>,
 }
 
 impl QfoError {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub fn new(code: ErrorCode, message: impl Into<Msg>) -> Self {
         QfoError {
             code,
             message: message.into(),
@@ -282,6 +472,39 @@ mod tests {
             assert!(c.as_str().starts_with("QFO-E1"));
             assert!(!c.suggested_fix().is_empty());
         }
+        // ALL lists every code once, and parse reads them back.
+        assert_eq!(ErrorCode::ALL, all);
+        for c in all {
+            assert_eq!(ErrorCode::parse(c.as_str()), Some(c));
+        }
+        assert_eq!(ErrorCode::parse("QFO-E999"), None);
+    }
+
+    #[test]
+    fn messages_keep_names_typed() {
+        let m = Msg::new()
+            .t("'")
+            .file("Rock 'n' Roll.mp3")
+            .t("' is larger than ")
+            .n(4)
+            .t(" GB");
+        assert_eq!(m.to_string(), "'Rock 'n' Roll.mp3' is larger than 4 GB");
+        assert_eq!(m, "'Rock 'n' Roll.mp3' is larger than 4 GB");
+        assert_eq!(
+            serde_json::to_string(&m).unwrap(),
+            "\"'Rock 'n' Roll.mp3' is larger than 4 GB\""
+        );
+        // An I/O error QFO made keeps its typed message; another one is
+        // the system's text.
+        let e = io_error(
+            io::ErrorKind::AlreadyExists,
+            Msg::new().t("a file '").file("x.mp3").t("' is in the way"),
+        );
+        let m = Msg::new().t("renaming: ").io(&e);
+        assert_eq!(m.to_string(), "renaming: a file 'x.mp3' is in the way");
+        assert!(matches!(&m.parts()[2], Detail::File(f) if f == "x.mp3"));
+        let m = Msg::new().io(&io::Error::other("boom"));
+        assert_eq!(m.parts(), [Detail::System("boom".into())]);
     }
 
     #[test]

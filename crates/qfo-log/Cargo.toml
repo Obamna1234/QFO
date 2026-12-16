@@ -10,3 +10,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+qfo-core = { path = "../qfo-core" }
+regex = "1.12"
+serde = { version = "1.0.230", features = ["derive"] }
+unicode-normalization = "0.1.26"

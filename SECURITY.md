@@ -21,9 +21,21 @@ commit you tested.
   allows Tauri's internal IPC (`connect-src ipc: http://ipc.localhost`).
 - **Least-privilege desktop app.** The window can only use Tauri's core
   defaults and a native "open" dialog. No shell, opener, HTTP or updater plugins.
-- **Clipboard** (planned). QFO will never read the clipboard and will only
-  write to it when you press a Copy button. No clipboard permission is granted
-  yet.
+- **Clipboard.** QFO never reads the clipboard. It writes to it in one place
+  only: **Copy to clipboard** in the troubleshooting log's preview, which puts
+  exactly the scrubbed text you were shown on the clipboard. The window is
+  granted no clipboard permission; the app writes the text itself.
+
+  *Trust note:* the app cannot tell a real button press from a call made by
+  code running in its own window. If that window were ever compromised (for
+  example through a bug in the web engine), the code could ask for previews
+  and copy them, writing the log to the clipboard without a press. To limit
+  this, the app copies only the latest preview, each preview at most once,
+  only as it was shown (with or without file names, as the switch shows), and
+  at most once a second. The copied text is always the scrubbed log: home
+  folders, user names, the computer's name, devices, serials and tags are
+  hidden even with "Include full file names" on, and nothing is ever sent
+  anywhere.
 - **Guard tests.** `crates/qfo-core/tests/privacy_guard.rs` reads the repo's own
   configuration and fails the build if a permission outside the allow-list, a
   clipboard read permission, a remote capability, a networking crate or network

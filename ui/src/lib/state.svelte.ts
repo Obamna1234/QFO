@@ -20,6 +20,7 @@ import * as sel from "./selection";
 import { stepTarget } from "./reorder";
 import { plural } from "./format";
 import { isActive, type Phase } from "./transfer";
+import { ALL_CHIPS, type Chips } from "./logview";
 
 export type View = "arrange" | "transfers" | "settings";
 export type SettingsSection = "general" | "appearance" | "transfers" | "troubleshooting" | "about";
@@ -154,10 +155,23 @@ export class AppState {
   closeAsk = $state(false);
   /** QFO's phone browser, when open: adding from a phone, or choosing a folder on it. */
   phoneBrowser = $state.raw<PhoneBrowserState | null>(null);
+  /** Troubleshooting: "Include full file names" (off by default, never saved). */
+  logIncludeNames = $state(false);
+  /** Troubleshooting: the severity filter chips. */
+  logChips = $state<Chips>({ ...ALL_CHIPS });
+  /** The "Preview before copying" window is open. */
+  copyPreview = $state(false);
   queue = new QueueStore();
 
   fail(e: unknown): void {
     this.error = asError(e);
+  }
+
+  /** Opens Settings > Troubleshooting (from an error toast). */
+  openTroubleshooting(): void {
+    this.view = "settings";
+    this.settings = "troubleshooting";
+    this.error = null;
   }
 
   announce(text: string): void {

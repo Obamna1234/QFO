@@ -203,7 +203,9 @@ impl Journal {
         let files = Self::list(dir).map_err(|e| {
             QfoError::new(
                 ErrorCode::E113,
-                format!("cannot read the journal folder: {e}"),
+                crate::error::Msg::new()
+                    .t("cannot read the journal folder: ")
+                    .io(&e),
             )
         })?;
         match files.as_slice() {
@@ -224,7 +226,9 @@ impl Journal {
             Err(e) => {
                 return Err(QfoError::new(
                     ErrorCode::E113,
-                    format!("cannot read the resume journal: {e}"),
+                    crate::error::Msg::new()
+                        .t("cannot read the resume journal: ")
+                        .io(&e),
                 ))
             }
         };
@@ -234,7 +238,9 @@ impl Journal {
             .map_err(|e| {
                 QfoError::new(
                     ErrorCode::E113,
-                    format!("cannot read the resume journal: {e}"),
+                    crate::error::Msg::new()
+                        .t("cannot read the resume journal: ")
+                        .io(&e),
                 )
             })?;
         let mut j = Self::from_json(&bytes)?;
@@ -247,7 +253,9 @@ impl Journal {
                         .map_err(|e| {
                             QfoError::new(
                                 ErrorCode::E113,
-                                format!("cannot read the resume journal: {e}"),
+                                crate::error::Msg::new()
+                                    .t("cannot read the resume journal: ")
+                                    .io(&e),
                             )
                         })?;
                     j.replay(&log)?;
@@ -256,7 +264,9 @@ impl Journal {
                 Err(e) => {
                     return Err(QfoError::new(
                         ErrorCode::E113,
-                        format!("cannot read the resume journal: {e}"),
+                        crate::error::Msg::new()
+                            .t("cannot read the resume journal: ")
+                            .io(&e),
                     ))
                 }
             }
@@ -267,10 +277,12 @@ impl Journal {
     /// Applies the changes in `log` (the bytes of a journal log) to this
     /// snapshot. A log that belongs to another snapshot changes nothing.
     pub fn replay(&mut self, log: &[u8]) -> Result<(), QfoError> {
-        let bad = |m: &str| {
+        let bad = |m: &'static str| {
             QfoError::new(
                 ErrorCode::E113,
-                format!("the resume journal is damaged: {m}"),
+                crate::error::Msg::new()
+                    .t("the resume journal is damaged: ")
+                    .t(m),
             )
         };
         if log.len() as u64 > MAX_JOURNAL_BYTES {
@@ -304,14 +316,19 @@ impl Journal {
 
     /// Parses and checks a journal.
     pub fn from_json(bytes: &[u8]) -> Result<Journal, QfoError> {
-        let bad = |m: String| QfoError::new(ErrorCode::E113, m);
+        let bad = |m: crate::error::Msg| QfoError::new(ErrorCode::E113, m);
         if bytes.len() as u64 > MAX_JOURNAL_BYTES {
             return Err(bad("the resume journal is too large".into()));
         }
-        let j: Journal = serde_json::from_slice(bytes)
-            .map_err(|e| bad(format!("the resume journal is damaged: {e}")))?;
+        let j: Journal = serde_json::from_slice(bytes).map_err(|e| {
+            bad(crate::error::Msg::new()
+                .t("the resume journal is damaged: ")
+                .sys(e))
+        })?;
         if !(1..=JOURNAL_VERSION).contains(&j.version) {
-            return Err(bad(format!("unsupported journal format {}", j.version)));
+            return Err(bad(crate::error::Msg::new()
+                .t("unsupported journal format ")
+                .n(j.version)));
         }
         j.check()?;
         Ok(j)
@@ -319,7 +336,7 @@ impl Journal {
 
     /// The checks every loaded journal must pass.
     fn check(&self) -> Result<(), QfoError> {
-        let bad = |m: String| QfoError::new(ErrorCode::E113, m);
+        let bad = |m: crate::error::Msg| QfoError::new(ErrorCode::E113, m);
         let j = self;
         if j.entries.iter().enumerate().any(|(i, e)| e.index != i) {
             return Err(bad(

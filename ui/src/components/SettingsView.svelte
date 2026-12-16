@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import TroubleshootingPanel from "./TroubleshootingPanel.svelte";
   import { app, type ThemeChoice } from "../lib/state.svelte";
   import { applyTheme, saveTheme } from "../lib/theme";
 
@@ -7,7 +8,7 @@
     general: ["General", "How QFO behaves."],
     appearance: ["Appearance", "Light or dark, or follow this computer."],
     transfers: ["Transfers", "Defaults for new transfers."],
-    troubleshooting: ["Troubleshooting", "A live record of what QFO is doing, to help when something goes wrong."],
+    troubleshooting: ["Troubleshooting", "A live record of what QFO is doing. Copy it into a chat or issue when you need help."],
     about: ["About", "QFO, the Quick File Organiser."],
   } as const;
 
@@ -37,7 +38,7 @@
   const title = $derived(TITLES[app.settings]);
 </script>
 
-<main class="main" aria-labelledby="page-title">
+<main class="main" class:fill={app.settings === "troubleshooting"} aria-labelledby="page-title">
   <div class="page-head">
     <div>
       <div class="crumbs">Settings <Icon name="chev-right" size={14} /> {title[0]}</div>
@@ -45,6 +46,9 @@
       <p>{title[1]}</p>
     </div>
   </div>
+  {#if app.settings === "troubleshooting"}
+    <TroubleshootingPanel />
+  {:else}
   <div class="body">
     {#if app.settings === "appearance"}
       <section class="card row">
@@ -78,14 +82,6 @@
           <small>The order method, playlist, verify and conflict options are picked in the Transfer dialog every time.</small>
         </div>
       </section>
-    {:else if app.settings === "troubleshooting"}
-      <section class="privacy">
-        <Icon name="lock" size={20} />
-        <span
-          ><b>Coming soon.</b> The activity log, with Copy log and Save log to file, arrives in a later version. It will stay
-          on this computer and be scrubbed of names and paths before you copy it.</span
-        >
-      </section>
     {:else}
       <section class="card about">
         <dl>
@@ -97,6 +93,7 @@
       </section>
     {/if}
   </div>
+  {/if}
 </main>
 
 <style>
@@ -106,6 +103,9 @@
     display: flex;
     flex-direction: column;
     overflow-y: auto;
+  }
+  .main.fill {
+    overflow: hidden;
   }
   .body {
     padding: 0 32px 24px;
@@ -132,23 +132,6 @@
   }
   .seg:focus {
     outline: none;
-  }
-  .privacy {
-    display: flex;
-    gap: 12px;
-    align-items: center;
-    padding: 14px 16px;
-    border-radius: 12px;
-    border: 1px solid var(--accent-line);
-    background: var(--accent-soft);
-    color: var(--text-2);
-  }
-  .privacy :global(svg) {
-    color: var(--accent-text);
-  }
-  .privacy b {
-    display: inline;
-    color: var(--text);
   }
   .about {
     padding: 4px 16px;
