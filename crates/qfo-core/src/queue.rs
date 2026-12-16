@@ -21,6 +21,9 @@ pub const HISTORY_STEPS: usize = 200;
 pub const HISTORY_WEIGHT: usize = 4_000_000;
 /// The current queue file format version.
 pub const QUEUE_FILE_VERSION: u32 = 1;
+/// The largest track id: 2^53 - 1, so ids survive JavaScript numbers in
+/// the interface. Queue files with larger ids are refused (finding L3).
+pub const MAX_TRACK_ID: u64 = (1 << 53) - 1;
 /// The largest queue file QFO will load.
 pub const MAX_QUEUE_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -188,8 +191,14 @@ impl Queue {
     }
 
     /// Inserts tracks at `index` (clamped to the end). Returns their new ids.
+    /// Ids are never reused; if the id space ([`MAX_TRACK_ID`]) would run
+    /// out, nothing is inserted and no ids are returned.
     pub fn insert(&mut self, index: usize, new: Vec<NewTrack>) -> Vec<TrackId> {
-        if new.is_empty() {
+        let fits = u64::try_from(new.len())
+            .ok()
+            .and_then(|n| self.next_id.checked_add(n))
+            .is_some_and(|last| last <= MAX_TRACK_ID);
+        if new.is_empty() || !fits {
             return Vec::new();
         }
         let index = index.min(self.tracks.len());
@@ -380,12 +389,18 @@ impl Queue {
             n => return Err(queue_error(format!("unknown queue file format {n}"))),
         };
         let mut ids = HashSet::with_capacity(file.tracks.len());
+        if file.next_id > MAX_TRACK_ID {
+            return Err(queue_error("the queue file has an invalid next id"));
+        }
         let mut max_id = 0;
         let mut tracks = file.tracks;
         for t in &mut tracks {
             validate_path(&t.path)?;
             if !ids.insert(t.id) {
                 return Err(queue_error("the queue file lists the same track twice"));
+            }
+            if t.id.0 == 0 || t.id.0 > MAX_TRACK_ID {
+                return Err(queue_error("the queue file has an invalid track id"));
             }
             max_id = max_id.max(t.id.0);
             clean_tags(&mut t.tags);
@@ -731,6 +746,32 @@ mod tests {
             let e = Queue::from_json(b).expect_err(std::str::from_utf8(b).unwrap());
             assert_eq!(e.code, ErrorCode::E114);
         }
+        // L3: ids that would overflow (or lose precision in JavaScript).
+        for json in [
+            format!(r#"{{"version":1,"next_id":{},"tracks":[]}}"#, u64::MAX),
+            format!(
+                r#"{{"version":1,"next_id":{},"tracks":[]}}"#,
+                MAX_TRACK_ID + 1
+            ),
+            format!(
+                r#"{{"version":1,"next_id":0,"tracks":[{{"id":{},"path":"/a.mp3"}}]}}"#,
+                u64::MAX
+            ),
+        ] {
+            assert!(Queue::from_json(json.as_bytes()).is_err(), "{json}");
+        }
+        let path = if cfg!(windows) {
+            r"C:\\a.mp3"
+        } else {
+            "/a.mp3"
+        };
+        let at_limit = format!(
+            r#"{{"version":1,"next_id":{MAX_TRACK_ID},"tracks":[{{"id":{MAX_TRACK_ID},"path":"{path}"}}]}}"#
+        );
+        let mut q = Queue::from_json(at_limit.as_bytes()).unwrap();
+        // The id space is used up: nothing is added, nothing wraps around.
+        assert!(q.push(vec![nt("z")]).is_empty());
+        assert_eq!(q.len(), 1);
         let big = vec![b' '; MAX_QUEUE_FILE_BYTES as usize + 1];
         assert!(Queue::from_json(&big).is_err());
     }
