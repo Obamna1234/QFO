@@ -189,9 +189,11 @@ pub fn parse_response(b: &[u8]) -> Result<Response, DecodeError> {
     let len = (h.length as usize).min(b.len());
     let body = &b[HEADER_LEN..len];
     let params = body
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take(5)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     Ok(Response {
         code: h.code,
@@ -280,8 +282,10 @@ impl<'a> Reader<'a> {
         let n = usize::from(self.u8()?);
         let raw = self.take(n * 2)?;
         let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .take_while(|&u| u != 0)
             .collect();
         Ok(String::from_utf16_lossy(&units))

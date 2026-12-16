@@ -496,8 +496,10 @@ impl Phone {
                     let c: Vec<u8> = self.out.drain(..len).collect();
                     if h.kind == ptp::CT_COMMAND {
                         let params = c[ptp::HEADER_LEN..]
-                            .chunks_exact(4)
-                            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| u32::from_le_bytes(*b))
                             .collect();
                         self.command(h.code, h.transaction, params);
                     } else {
