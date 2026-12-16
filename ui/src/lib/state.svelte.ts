@@ -1,0 +1,360 @@
+// App state. The backend owns the queue; this keeps the order, a cache of
+// display rows by id, the selection and the transfer's progress.
+
+import {
+  api,
+  asError,
+  type CmdError,
+  type Destination,
+  type QueueState,
+  type Row,
+  type SortKey,
+  type StartInfo,
+  type TransferEnd,
+  type TransferEvent,
+  type TransferRequest,
+  type Volume,
+} from "./api";
+import * as sel from "./selection";
+import { plural } from "./format";
+
+export type View = "arrange" | "transfers" | "settings";
+export type SettingsSection = "general" | "appearance" | "transfers" | "troubleshooting" | "about";
+export type ThemeChoice = "system" | "light" | "dark";
+
+const ROW_CHUNK = 20_000;
+
+export class QueueStore {
+  name = $state("New queue");
+  order = $state.raw<number[]>([]);
+  canUndo = $state(false);
+  canRedo = $state(false);
+  totalBytes = $state(0);
+  totalMs = $state(0);
+  /** Bumped when rows arrive, so views re-read the (non-reactive) cache. */
+  rowsVersion = $state(0);
+  rows = new Map<number, Row>();
+  selection = $state.raw<sel.Selection>(sel.empty());
+  /** The focused row, as an index into `shown`. */
+  focus = $state(0);
+  query = $state("");
+  filtered = $state.raw<number[] | null>(null);
+  busy = $state(false);
+  sortKey = $state<SortKey>("auto");
+
+  shown = $derived(this.filtered ?? this.order);
+  filtering = $derived(this.filtered !== null);
+
+  async apply(s: QueueState): Promise<void> {
+    this.name = s.name;
+    this.order = s.order;
+    this.canUndo = s.can_undo;
+    this.canRedo = s.can_redo;
+    this.totalBytes = s.total_bytes;
+    this.totalMs = s.total_ms;
+    const present = new Set(s.order);
+    this.selection = sel.prune(this.selection, present);
+    const missing = s.order.filter((id) => !this.rows.has(id));
+    for (let i = 0; i < missing.length; i += ROW_CHUNK) {
+      const rows = await api.queueRows(missing.slice(i, i + ROW_CHUNK));
+      for (const r of rows) this.rows.set(r.id, r);
+      this.rowsVersion++;
+    }
+    if (this.query.trim()) await this.search(this.query);
+    this.focus = Math.max(0, Math.min(this.focus, this.shown.length - 1));
+  }
+
+  async search(q: string): Promise<void> {
+    this.query = q;
+    if (!q.trim()) {
+      this.filtered = null;
+      return;
+    }
+    const ids = await api.queueSearch(q);
+    // A newer search may have started meanwhile.
+    if (this.query === q) this.filtered = ids;
+  }
+
+  selectedInOrder(): number[] {
+    return sel.inOrder(this.selection.ids, this.order);
+  }
+}
+
+export interface ProgressState {
+  phase: "idle" | "running" | "paused" | "finished" | "failed" | "cancelled";
+  request: TransferRequest | null;
+  index: number;
+  fileBytes: number;
+  fileSize: number;
+  bytesDone: number;
+  bytesTotal: number;
+  speed: number;
+  copied: number;
+  verified: number;
+  skipped: number;
+  playlistDone: boolean;
+  readBack: "wait" | "run" | "done" | "fail";
+  end: TransferEnd | null;
+  queueName: string;
+}
+
+function idleProgress(): ProgressState {
+  return {
+    phase: "idle",
+    request: null,
+    index: -1,
+    fileBytes: 0,
+    fileSize: 0,
+    bytesDone: 0,
+    bytesTotal: 0,
+    speed: 0,
+    copied: 0,
+    verified: 0,
+    skipped: 0,
+    playlistDone: false,
+    readBack: "wait",
+    end: null,
+    queueName: "",
+  };
+}
+
+export class AppState {
+  view = $state<View>("arrange");
+  settings = $state<SettingsSection>("appearance");
+  theme = $state<ThemeChoice>("system");
+  volumes = $state.raw<Volume[]>([]);
+  destination = $state.raw<Destination | null>(null);
+  dropHover = $state(false);
+  dialogOpen = $state(false);
+  error = $state.raw<CmdError | null>(null);
+  /** Polite status messages for everyone, including screen readers. */
+  status = $state("");
+  progress = $state<ProgressState>(idleProgress());
+  /** The started transfer's file list (kept raw: it can be 100,000 long). */
+  transferInfo = $state.raw<StartInfo | null>(null);
+  queue = new QueueStore();
+
+  fail(e: unknown): void {
+    this.error = asError(e);
+  }
+
+  announce(text: string): void {
+    // Re-setting the same text must still be announced.
+    this.status = "";
+    queueMicrotask(() => (this.status = text));
+  }
+
+  async run<T>(f: () => Promise<T>): Promise<T | undefined> {
+    try {
+      this.error = null;
+      return await f();
+    } catch (e) {
+      this.fail(e);
+      return undefined;
+    }
+  }
+
+  // ---------------------------------------------------------------- queue
+
+  async addFiles(volumeId: string | null = null): Promise<void> {
+    await this.adding(() => api.addFiles(volumeId));
+  }
+
+  async addFolder(volumeId: string | null = null): Promise<void> {
+    await this.adding(() => api.addFolder(volumeId));
+  }
+
+  private async adding(f: () => Promise<{ state: QueueState; added: number; skipped: number } | null>) {
+    this.queue.busy = true;
+    try {
+      const r = await this.run(f);
+      if (r) {
+        await this.queue.apply(r.state);
+        this.announce(this.addedText(r.added, r.skipped));
+        this.view = "arrange";
+      }
+    } finally {
+      this.queue.busy = false;
+    }
+  }
+
+  addedText(added: number, skipped: number): string {
+    const s = `Added ${plural(added, "track")}`;
+    return skipped ? `${s}, ${plural(skipped, "file")} skipped` : s;
+  }
+
+  async op(f: () => Promise<QueueState>): Promise<void> {
+    const s = await this.run(f);
+    if (s) await this.queue.apply(s);
+  }
+
+  undo = () => this.op(api.queueUndo);
+  redo = () => this.op(api.queueRedo);
+
+  async sort(key: SortKey = this.queue.sortKey): Promise<void> {
+    this.queue.sortKey = key;
+    await this.op(() => api.queueSort(key, false));
+    this.announce("Sorted");
+  }
+
+  async removeSelected(): Promise<void> {
+    const ids = this.queue.selectedInOrder();
+    if (!ids.length) return;
+    await this.op(() => api.queueRemove(ids));
+    this.announce(`Removed ${plural(ids.length, "track")}. Press ${modKey()}+Z to undo.`);
+  }
+
+  async move(ids: number[], to: number): Promise<void> {
+    if (!ids.length) return;
+    await this.op(() => api.queueMove(ids, to));
+  }
+
+  async saveQueue(): Promise<void> {
+    const s = await this.run(api.saveQueue);
+    if (s) {
+      await this.queue.apply(s);
+      this.announce("Queue saved");
+    }
+  }
+
+  async loadQueue(): Promise<void> {
+    const s = await this.run(api.loadQueue);
+    if (s) {
+      this.queue.rows.clear();
+      this.queue.selection = sel.empty();
+      await this.queue.apply(s);
+      this.announce(`Opened ${s.name}: ${plural(s.order.length, "track")}`);
+    }
+  }
+
+  // ---------------------------------------------------- drives and destination
+
+  async chooseDestination(volumeId: string | null = null): Promise<boolean> {
+    const d = await this.run(() => api.chooseDestination(volumeId));
+    if (d) {
+      this.destination = d;
+      this.volumes = (await this.run(api.listVolumes)) ?? this.volumes;
+      return true;
+    }
+    return false;
+  }
+
+  // --------------------------------------------------------------- transfer
+
+  async startTransfer(req: TransferRequest): Promise<boolean> {
+    const info = await this.run(() => api.startTransfer(req));
+    if (!info) return false;
+    this.beginProgress(info, req);
+    return true;
+  }
+
+  async retryTransfer(): Promise<void> {
+    const req = this.progress.request;
+    const info = await this.run(api.retryTransfer);
+    if (info && req) this.beginProgress(info, req);
+  }
+
+  private beginProgress(info: StartInfo, req: TransferRequest) {
+    this.transferInfo = info;
+    this.progress = {
+      ...idleProgress(),
+      phase: "running",
+      request: req,
+      bytesTotal: info.total_bytes,
+      queueName: this.queue.name,
+    };
+    this.view = "transfers";
+    this.announce(`Transfer started: ${plural(info.files.length, "track")}`);
+  }
+
+  async pause(): Promise<void> {
+    await this.run(api.pauseTransfer);
+    this.progress.phase = "paused";
+    this.announce("Paused");
+  }
+
+  async resume(): Promise<void> {
+    await this.run(api.resumeTransfer);
+    this.progress.phase = "running";
+    this.announce("Resumed");
+  }
+
+  async cancel(): Promise<void> {
+    await this.run(api.cancelTransfer);
+  }
+
+  dismissTransfer(): void {
+    this.progress = idleProgress();
+    this.transferInfo = null;
+  }
+
+  onTransferEvent(e: TransferEvent): void {
+    const p = this.progress;
+    switch (e.event) {
+      case "transfer_started":
+        p.bytesTotal = e.total_bytes;
+        p.copied = e.resume_from;
+        p.verified = p.request?.verify ? e.resume_from : 0;
+        break;
+      case "file_started":
+        p.index = e.index;
+        p.fileBytes = 0;
+        p.fileSize = e.size;
+        break;
+      case "progress":
+        p.index = e.index;
+        p.fileBytes = e.file_bytes;
+        p.fileSize = e.file_size;
+        p.bytesDone = e.bytes_done;
+        p.bytesTotal = e.bytes_total;
+        p.speed = e.bytes_per_sec;
+        break;
+      case "file_done":
+        p.copied = Math.max(p.copied, e.index + 1);
+        if (e.verified) p.verified = Math.max(p.verified, e.index + 1);
+        break;
+      case "file_skipped":
+        p.skipped++;
+        p.copied = Math.max(p.copied, e.index + 1);
+        break;
+      case "paused":
+        p.phase = "paused";
+        break;
+      case "resumed":
+        p.phase = "running";
+        break;
+      case "playlist_written":
+        p.playlistDone = true;
+        break;
+      case "read_back_started":
+        p.readBack = "run";
+        break;
+    }
+  }
+
+  onTransferEnd(e: TransferEnd): void {
+    const p = this.progress;
+    p.end = e;
+    p.phase = e.outcome;
+    if (e.outcome === "finished") {
+      p.copied = this.transferInfo?.files.length ?? p.copied;
+      p.bytesDone = p.bytesTotal;
+      p.readBack = e.verify ? (e.verify.ok ? "done" : "fail") : "wait";
+      this.announce(
+        e.verify?.ok
+          ? `Done. ${plural(p.copied, "track")} copied and verified in order.`
+          : `Done. ${plural(p.copied, "track")} copied.`,
+      );
+    } else if (e.outcome === "failed") {
+      this.announce(`Transfer stopped: ${e.error?.message ?? "an error"}`);
+    } else {
+      this.announce("Transfer cancelled");
+    }
+  }
+}
+
+export function modKey(): string {
+  return /mac/i.test(navigator.platform) ? "Cmd" : "Ctrl";
+}
+
+export const app = new AppState();

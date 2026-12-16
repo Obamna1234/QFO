@@ -1,0 +1,201 @@
+// The bridge to the Rust backend. The interface only ever sends track ids,
+// volume ids and options: every path comes from a dialog or a drop that the
+// backend handles itself.
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type VolumeKind = "home" | "internal" | "removable";
+export type Role = "ready" | "source" | "destination";
+export type OrderMethod = "numbered_prefix" | "sequential_timestamps" | "both";
+export type Conflict = "skip" | "keep_both" | "replace";
+export type SortKey = "auto" | "title" | "artist" | "file_name";
+
+export interface CmdError {
+  code: string;
+  message: string;
+  fix: string;
+}
+
+export interface Row {
+  id: number;
+  title: string;
+  artist: string;
+  album: string;
+  disc: number | null;
+  track: number | null;
+  duration_ms: number | null;
+  size: number;
+  file: string;
+  source: string | null;
+  source_kind: VolumeKind | null;
+}
+
+export interface QueueState {
+  name: string;
+  order: number[];
+  can_undo: boolean;
+  can_redo: boolean;
+  total_bytes: number;
+  total_ms: number;
+}
+
+export interface AddResult {
+  state: QueueState;
+  added: number;
+  skipped: number;
+}
+
+export interface Volume {
+  id: string;
+  name: string;
+  kind: VolumeKind;
+  fs: string;
+  total_bytes: number;
+  free_bytes: number;
+  role: Role;
+}
+
+export interface Destination {
+  volume_id: string | null;
+  volume_name: string;
+  volume_kind: VolumeKind | null;
+  folder: string;
+}
+
+export interface TransferRequest {
+  method: OrderMethod;
+  playlist: boolean;
+  verify: boolean;
+  conflict: Conflict;
+  replace_earlier: boolean;
+}
+
+export interface Issue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  fix: string;
+}
+
+export interface PlanSummary {
+  tracks: number;
+  total_bytes: number;
+  destination: Destination;
+  fs_name: string;
+  fat32: boolean;
+  free_bytes: number | null;
+  fits: boolean;
+  too_large: number;
+  earlier_files: number;
+  recommended: OrderMethod;
+  playlist_name: string | null;
+  examples: string[];
+  step_secs: number;
+  blocked: boolean;
+  issues: Issue[];
+}
+
+export interface PlannedRow {
+  name: string;
+  size: number;
+  source: string | null;
+}
+
+export interface StartInfo {
+  files: PlannedRow[];
+  total_bytes: number;
+  destination: Destination;
+  method: OrderMethod;
+  verify: boolean;
+  playlist_name: string | null;
+}
+
+export interface VerifyResult {
+  ok: boolean;
+  checked: number;
+  hashes_matched: number;
+  problems: number;
+}
+
+export interface TransferEnd {
+  outcome: "finished" | "failed" | "cancelled";
+  error: CmdError | null;
+  copied: number;
+  skipped: number;
+  bytes: number;
+  verify: VerifyResult | null;
+}
+
+/** Core events (qfo-core `Event`, tagged by `event`). */
+export type TransferEvent =
+  | { event: "transfer_started"; files: number; total_bytes: number; resume_from: number }
+  | { event: "file_started"; index: number; name: string; size: number }
+  | {
+      event: "progress";
+      index: number;
+      file_bytes: number;
+      file_size: number;
+      bytes_done: number;
+      bytes_total: number;
+      bytes_per_sec: number;
+    }
+  | { event: "file_done"; index: number; name: string; verified: boolean }
+  | { event: "file_skipped"; index: number; name: string; reason: string }
+  | { event: "paused" }
+  | { event: "resumed" }
+  | { event: "playlist_written"; name: string }
+  | { event: "transfer_failed"; code: string; message: string }
+  | { event: "transfer_finished"; copied: number; skipped: number; bytes: number }
+  | { event: "read_back_started" }
+  | { event: "part_cleaned_up" | "journal_damaged" | "earlier_file_removed" };
+
+export type DropEvent =
+  | { state: "enter" | "leave" | "busy" }
+  | { state: "done"; added: number; skipped: number }
+  | { state: "error"; error: CmdError };
+
+export const api = {
+  queueState: () => invoke<QueueState>("queue_state"),
+  queueRows: (ids: number[]) => invoke<Row[]>("queue_rows", { ids }),
+  queueMove: (ids: number[], to: number) => invoke<QueueState>("queue_move", { ids, to }),
+  queueRemove: (ids: number[]) => invoke<QueueState>("queue_remove", { ids }),
+  queueUndo: () => invoke<QueueState>("queue_undo"),
+  queueRedo: () => invoke<QueueState>("queue_redo"),
+  queueSort: (key: SortKey, ignoreThe: boolean) => invoke<QueueState>("queue_sort", { key, ignoreThe }),
+  queueSearch: (query: string) => invoke<number[]>("queue_search", { query }),
+  addFiles: (volumeId: string | null = null) => invoke<AddResult | null>("add_files", { volumeId }),
+  addFolder: (volumeId: string | null = null) => invoke<AddResult | null>("add_folder", { volumeId }),
+  saveQueue: () => invoke<QueueState | null>("save_queue"),
+  loadQueue: () => invoke<QueueState | null>("load_queue"),
+  chooseDestination: (volumeId: string | null = null) =>
+    invoke<Destination | null>("choose_destination", { volumeId }),
+  destination: () => invoke<Destination | null>("destination"),
+  listVolumes: () => invoke<Volume[]>("list_volumes"),
+  planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
+  startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
+  retryTransfer: () => invoke<StartInfo>("retry_transfer"),
+  pauseTransfer: () => invoke<void>("pause_transfer"),
+  resumeTransfer: () => invoke<void>("resume_transfer"),
+  cancelTransfer: () => invoke<void>("cancel_transfer"),
+  verifyTransfer: () => invoke<VerifyResult>("verify_transfer"),
+};
+
+export const events = {
+  queue: (f: (s: QueueState) => void): Promise<UnlistenFn> => listen<QueueState>("qfo://queue", (e) => f(e.payload)),
+  volumes: (f: (v: Volume[]) => void): Promise<UnlistenFn> => listen<Volume[]>("qfo://volumes", (e) => f(e.payload)),
+  transfer: (f: (e: TransferEvent) => void): Promise<UnlistenFn> =>
+    listen<TransferEvent>("qfo://transfer", (e) => f(e.payload)),
+  transferEnd: (f: (e: TransferEnd) => void): Promise<UnlistenFn> =>
+    listen<TransferEnd>("qfo://transfer-end", (e) => f(e.payload)),
+  drop: (f: (e: DropEvent) => void): Promise<UnlistenFn> => listen<DropEvent>("qfo://drop", (e) => f(e.payload)),
+};
+
+/** A CmdError from whatever a failed invoke threw. */
+export function asError(e: unknown): CmdError {
+  if (e && typeof e === "object" && "code" in e && "message" in e) {
+    const o = e as Partial<CmdError>;
+    return { code: String(o.code), message: String(o.message), fix: String(o.fix ?? "") };
+  }
+  return { code: "QFO-E199", message: String(e), fix: "Try again." };
+}
