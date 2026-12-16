@@ -18,6 +18,7 @@ import {
 } from "./api";
 import * as sel from "./selection";
 import { plural } from "./format";
+import { isActive, type Phase } from "./transfer";
 
 export type View = "arrange" | "transfers" | "settings";
 export type SettingsSection = "general" | "appearance" | "transfers" | "troubleshooting" | "about";
@@ -87,7 +88,7 @@ export class QueueStore {
 }
 
 export interface ProgressState {
-  phase: "idle" | "running" | "paused" | "finished" | "failed" | "cancelled";
+  phase: Phase;
   request: TransferRequest | null;
   index: number;
   fileBytes: number;
@@ -298,6 +299,11 @@ export class AppState {
     // Until the backend says how much is in place, keep what was shown:
     // a resumed transfer never jumps back to 0 (finding Q8).
     if (info && req) this.beginProgress(info, req, before);
+  }
+
+  /** A transfer is running or paused: Transfer stays disabled (finding Q9). */
+  get transferActive(): boolean {
+    return isActive(this.progress.phase);
   }
 
   private beginProgress(info: StartInfo, req: TransferRequest, before?: ProgressState) {

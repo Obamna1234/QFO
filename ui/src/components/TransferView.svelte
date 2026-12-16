@@ -1,8 +1,9 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
-  import { bytes, eta, playlistFile, plural } from "../lib/format";
+  import { bytes, playlistFile, plural } from "../lib/format";
   import type { OrderMethod } from "../lib/api";
+  import { isActive, timeLeftText, transferTitle } from "../lib/transfer";
 
   const p = $derived(app.progress);
   const info = $derived(app.transferInfo);
@@ -15,7 +16,7 @@
   const left = $derived(p.speed > 0 ? (p.bytesTotal - p.bytesDone) / p.speed : NaN);
   const dest = $derived(info?.destination);
   const destName = $derived(dest?.volume_name ?? "the destination");
-  const active = $derived(p.phase === "running" || p.phase === "paused");
+  const active = $derived(isActive(p.phase));
   const err = $derived(p.end?.error ?? null);
   const disconnected = $derived(err?.code === "QFO-E103");
   const full = $derived(err?.code === "QFO-E104");
@@ -105,7 +106,7 @@
       <div>
         <div class="crumbs">Transfers <Icon name="chev-right" size={14} /> {p.queueName}</div>
         <h1 id="page-title">
-          {finished ? `Sent to ${destName}` : p.phase === "paused" ? `Paused: sending to ${destName}` : `Sending to ${destName}`}
+          {transferTitle(p.phase, destName)}
         </h1>
         <p>
           {dest?.folder || destName} · {METHOD_TEXT[info.method]} · Verify {info.verify ? "on" : "off"}
@@ -136,7 +137,7 @@
           <div class="metrics">
             <div class="metric"><span>Speed</span><b>{active && p.speed ? `${bytes(p.speed)}/s` : "—"}</b></div>
             <div class="metric">
-              <span>Time left</span><b>{finished ? "Done" : p.phase === "paused" ? "Paused" : eta(left)}</b>
+              <span>Time left</span><b>{timeLeftText(p.phase, left)}</b>
             </div>
             <div class="metric"><span>Verified</span><b>{info.verify ? plural(p.verified, "file") : "Off"}</b></div>
             <div class="metric">
@@ -145,7 +146,7 @@
           </div>
         </section>
 
-        {#if current && !finished}
+        {#if current && active}
           <section class="card current" aria-label="Current file">
             <span class="ficon"><Icon name="music" /></span>
             <div class="meta">
@@ -156,7 +157,7 @@
           </section>
         {/if}
 
-        {#if upNext.length && !finished}
+        {#if upNext.length && active}
           <section class="card upnext" aria-labelledby="upnext-title">
             <h2 class="h3" id="upnext-title">Up next</h2>
             <ul>

@@ -11,6 +11,7 @@ import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
 import { bytes, discTrack, eta, playTime, playlistFile, splitPrefix, trackTime, transferSeconds } from "../format";
+import { isActive, timeLeftText, transferTitle } from "../transfer";
 import { fsLabel, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
@@ -261,5 +262,21 @@ describe("playlist file (Q6)", () => {
     expect(playlistFile("run1.m3u8")).toBe("run1.m3u8");
     expect(playlistFile("Road Trip (2).m3u8")).toBe("Road Trip (2).m3u8");
     expect(playlistFile(null)).toMatch(/\.m3u8\)$/);
+  });
+});
+
+describe("transfer wording (Q7)", () => {
+  it("never says Sending once the transfer stopped", () => {
+    expect(transferTitle("running", "SD")).toBe("Sending to SD");
+    expect(transferTitle("paused", "SD")).toBe("Paused: sending to SD");
+    expect(transferTitle("finished", "SD")).toBe("Sent to SD");
+    for (const ph of ["failed", "cancelled"] as const) {
+      expect(transferTitle(ph, "SD")).not.toMatch(/sending/i);
+      expect(timeLeftText(ph, 30)).toBe("—");
+      expect(isActive(ph)).toBe(false);
+    }
+    expect(timeLeftText("running", 30)).toBe("About 30 s");
+    expect(timeLeftText("paused", 30)).toBe("Paused");
+    expect(isActive("paused")).toBe(true);
   });
 });

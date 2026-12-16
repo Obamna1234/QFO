@@ -183,7 +183,7 @@
         </button>
       {/snippet}
     </Menu>
-    <button type="button" class="btn primary lg" disabled={empty || app.progress.phase === "running"} onclick={onTransfer}>
+    <button type="button" class="btn primary lg" disabled={empty || app.transferActive} onclick={onTransfer}>
       <Icon name="transfer" />Transfer
     </button>
   </div>

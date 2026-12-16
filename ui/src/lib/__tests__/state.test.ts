@@ -98,7 +98,7 @@ describe("search and selection (R1)", () => {
   });
 });
 
-describe("transfer phase (R8, Q8)", () => {
+describe("transfer phase (R8, Q9, Q8)", () => {
   async function running() {
     const app = new AppState();
     replies.startTransfer = () => info(3);
@@ -126,6 +126,15 @@ describe("transfer phase (R8, Q8)", () => {
     await app.resume();
     app.onTransferEvent({ event: "resumed" });
     expect(app.progress.phase).toBe("cancelled");
+  });
+
+  it("keeps Transfer disabled while a transfer is running or paused", async () => {
+    const app = await running();
+    expect(app.transferActive).toBe(true);
+    app.onTransferEvent({ event: "paused" });
+    expect(app.transferActive).toBe(true);
+    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 10, error: null, verify: null });
+    expect(app.transferActive).toBe(false);
   });
 
   it("continues the overall progress after a resume instead of starting at 0", async () => {
