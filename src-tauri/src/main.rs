@@ -49,6 +49,9 @@ fn main() {
                 let _ = handle.emit(name, payload);
             });
             let session_dir = app.path().app_data_dir()?.join("session");
+            // Phone keys are salted per installation (before any phone is
+            // seen).
+            qfo_core::phonepath::set_install_salt(app::install_salt(&app.path().app_data_dir()?));
             let asker = app.handle().clone();
             let mut state = App::new(journal_dir, emit)
                 .with_session_dir(session_dir)

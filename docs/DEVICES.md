@@ -191,8 +191,17 @@ The same engine and checks as for drives (`crates/qfo-core/src/transfer.rs`,
 - **Verify.** Each file is read back from the phone and its BLAKE3 hash is
   compared. The order check reads the folder again at the end.
 - **Resume.** The journal is keyed by the phone's device key and storage id.
-  The device key is a BLAKE3 hash of maker, model and serial number. The raw
-  serial number is never stored, logged or sent to the interface. Phones
+  The device key is 128 bits of BLAKE3 over maker, model and serial number,
+  keyed with a random salt made once per installation (the file
+  `phone-key-salt` in the app's data folder), so the same phone has another
+  key on another computer. The raw serial number is never stored, logged or
+  sent to the interface. Keys from before this change (16 hex digits) are
+  no longer recognised: an older unfinished transfer to a phone can't be
+  resumed and starts again.
+- **Phone reconnected.** A maker, model and serial number can be faked, so
+  a destination phone that was unplugged (or locked), or that comes from
+  the last session, is not written to until the user agrees again in a
+  system dialog naming the phone and the folder. Phones
   renumber their objects on every connection, so QFO finds files by name, not
   by id.
 - **Numbered names** work as on a drive.

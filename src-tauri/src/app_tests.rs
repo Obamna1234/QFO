@@ -7,6 +7,7 @@ use qfo_core::plan::OrderMethod;
 use qfo_core::transfer::ConflictPolicy;
 use qfo_devices::{Volume, VolumeKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -871,11 +872,12 @@ fn a_phone_destination_survives_a_restart_and_its_transfer_resumes() {
     }
     phone.reconnect(&key);
     phone.set_faults(&key, Default::default());
+    let (confirm, asked) = asking(|_| true);
     let app = Arc::new(
         App::new(journal, emit)
             .with_session_dir(session)
             .with_phones(Arc::clone(&backend))
-            .with_confirm(yes()),
+            .with_confirm(confirm),
     );
     app.set_phones(backend.devices());
     let s = app.restore_session().unwrap();
@@ -888,6 +890,12 @@ fn a_phone_destination_survives_a_restart_and_its_transfer_resumes() {
         "{unfinished:?}"
     );
     app.resume_session().unwrap();
+    // R-L4: a phone destination from the last session is agreed again.
+    {
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].message.contains("Galaxy S24: Music"), "{asked:?}");
+    }
     let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
     assert_eq!(end["verify"]["ok"], true, "{end}");
@@ -1023,4 +1031,100 @@ fn replacing_files_on_a_phone_is_confirmed() {
     let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
     assert_eq!(asked.lock().unwrap().len(), n);
+}
+
+/// S-L3: the salt for phone keys is random, kept in the app's data folder
+/// and the same on every start.
+#[test]
+fn the_phone_key_salt_is_random_and_kept() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("data");
+    let a = install_salt(&dir);
+    assert_ne!(a, [0; 32]);
+    assert_eq!(std::fs::read(dir.join("phone-key-salt")).unwrap(), a);
+    assert_eq!(install_salt(&dir), a);
+    // Another installation: another salt.
+    assert_ne!(install_salt(&t.path().join("other")), a);
+    // A damaged salt file is replaced.
+    std::fs::write(dir.join("phone-key-salt"), b"short").unwrap();
+    let b = install_salt(&dir);
+    assert_ne!(b, a);
+    assert_eq!(install_salt(&dir), b);
+}
+
+/// R-L4 / S-L3: a phone that comes back with the same key (perhaps
+/// another device made to look like it) is not sent to until the user
+/// agrees again, in a dialog of the system naming the phone.
+#[test]
+fn a_reconnected_phone_destination_is_confirmed_again() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let phone = MockPhone::new();
+    let key = phone.add_galaxy();
+    let backend: Arc<dyn PhoneBackend> = Arc::new(phone.clone());
+    let say_yes = Arc::new(AtomicBool::new(true));
+    let asked: Asked = Arc::default();
+    let confirm: Confirm = {
+        let (say_yes, asked) = (Arc::clone(&say_yes), Arc::clone(&asked));
+        Arc::new(move |q: &Confirmation| {
+            asked.lock().unwrap().push(q.clone());
+            say_yes.load(Ordering::SeqCst)
+        })
+    };
+    let app = Arc::new(
+        App::new(journal, emit)
+            .with_phones(Arc::clone(&backend))
+            .with_confirm(confirm),
+    );
+    app.set_phones(backend.devices());
+    let src = music(t.path(), "src", &["one"]);
+    app.grant(std::slice::from_ref(&src));
+    app.add_paths(&[src]).unwrap();
+    let top = app.phone_browse(&format!("phone:{key}"), None).unwrap();
+    app.phone_set_destination(top.folder.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 1);
+
+    // Unplugged, and something with the same key is plugged in.
+    phone.unplug(&key);
+    app.set_phones(backend.devices());
+    assert_eq!(phone.add_galaxy(), key);
+    app.set_phones(backend.devices());
+    say_yes.store(false, Ordering::SeqCst);
+    let mut req = request();
+    req.playlist = false;
+    let e = app.start(req).unwrap_err();
+    assert_eq!(e.code, "QFO-E111");
+    {
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[1].message.contains("Galaxy S24"), "{asked:?}");
+        assert!(asked[1].message.contains("connected again"), "{asked:?}");
+    }
+    assert!(phone
+        .files(&key, STORAGE, "")
+        .iter()
+        .all(|f| f.name != "one.mp3"));
+    assert_eq!(phone.uploaded(&key), 0);
+
+    // Agreed: sent, and not asked again while it stays connected.
+    say_yes.store(true, Ordering::SeqCst);
+    app.start(req).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    req.conflict = ConflictPolicy::KeepBoth;
+    app.start(req).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(asked.lock().unwrap().len(), 3);
 }

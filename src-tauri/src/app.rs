@@ -96,6 +96,34 @@ struct Inner {
     last_request: Option<TransferRequest>,
 }
 
+/// The file in the app's data folder holding this installation's salt for
+/// phone device keys.
+const SALT_FILE: &str = "phone-key-salt";
+
+/// This installation's random salt for phone device keys (S-L3), from
+/// `dir`, made the first time. Phone keys then differ between computers,
+/// so a key in a journal or session says nothing about the phone elsewhere.
+pub fn install_salt(dir: &Path) -> [u8; 32] {
+    let path = dir.join(SALT_FILE);
+    if let Ok(b) = std::fs::read(&path) {
+        if let Ok(salt) = <[u8; 32]>::try_from(b.as_slice()) {
+            return salt;
+        }
+    }
+    let mut salt = [0u8; 32];
+    if getrandom::fill(&mut salt).is_err() {
+        for (i, c) in salt.chunks_mut(16).enumerate() {
+            let t = random_token();
+            for (j, b) in c.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&t[j * 2..j * 2 + 2], 16).unwrap_or(i as u8);
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, salt);
+    salt
+}
+
 /// 128 random bits from the operating system, in hex.
 fn random_token() -> String {
     let mut b = [0u8; 16];
@@ -172,6 +200,11 @@ pub struct App {
     phone_adding: Mutex<Option<Arc<AtomicBool>>>,
     /// Asks the user (a native dialog); by default nothing is agreed.
     confirm: Confirm,
+    /// The user agreed, since the phone destination was last connected,
+    /// to send to it. A phone destination restored from the last session,
+    /// or one unplugged and plugged in again (perhaps another device
+    /// claiming its name), is asked about again before a transfer (S-L3).
+    phone_dest_confirmed: AtomicBool,
 }
 
 /// Where a transfer reads from and writes to.
@@ -294,6 +327,7 @@ impl App {
             phones: None,
             phone_adding: Mutex::new(None),
             confirm: Arc::new(|_| false),
+            phone_dest_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -689,7 +723,18 @@ impl App {
 
     /// The phones the phone watcher sees now.
     pub fn set_phones(&self, phones: Vec<PhoneInfo>) {
-        self.lock().phones = phones;
+        let mut inner = self.lock();
+        if let Some(p) = inner.dest.as_deref().and_then(PhonePath::parse) {
+            if !phones
+                .iter()
+                .any(|ph| ph.key == p.device && ph.state == PhoneState::Ready)
+            {
+                // Gone (or locked): agreed again once it is back.
+                self.phone_dest_confirmed.store(false, Ordering::SeqCst);
+            }
+        }
+        inner.phones = phones;
+        drop(inner);
         self.emit_volumes();
     }
 
@@ -1118,7 +1163,41 @@ impl App {
             return Ok(None);
         }
         self.lock().grants.grant_phone(&p.to_path());
-        self.set_destination(&p.to_path()).map(Some)
+        let d = self.set_destination(&p.to_path())?;
+        self.phone_dest_confirmed.store(true, Ordering::SeqCst);
+        Ok(Some(d))
+    }
+
+    /// Before a transfer to a phone the user has not agreed to in this
+    /// connection: asks, naming the phone and the folder.
+    fn confirm_phone_destination(&self) -> Result<(), CmdError> {
+        let place = {
+            let inner = self.lock();
+            let Some(p) = inner.dest.as_deref().and_then(PhonePath::parse) else {
+                return Ok(());
+            };
+            if self.phone_dest_confirmed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            Self::phone_place(&inner, &p)
+        };
+        let agreed = self.ask(
+            "Send music to the phone?",
+            format!(
+                "QFO will copy the queue into:\n\n{place}\n\nThis phone was connected again since it was chosen. Check that it is yours."
+            ),
+            "Send here",
+        );
+        if agreed {
+            self.phone_dest_confirmed.store(true, Ordering::SeqCst);
+            Ok(())
+        } else {
+            Err(CmdError::new(
+                "QFO-E111",
+                "sending to the phone was not confirmed",
+                "Choose the phone folder again with Send here.",
+            ))
+        }
     }
 
     // ---------------------------------------------------------- plan
@@ -1329,6 +1408,7 @@ impl App {
             return Err(already_running());
         }
         let guard = Busy(&self.busy);
+        self.confirm_phone_destination()?;
         let (p, destination, io) = self.make_plan(&req)?;
         if only_resume && p.resume.is_none() {
             return Err(CmdError::new(

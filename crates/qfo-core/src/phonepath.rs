@@ -8,9 +8,10 @@
 //! qfo-phone:/<device>/<storage>/<folder>/<folder>/<name>
 //! ```
 //!
-//! - `<device>` is 16 lower-case hex digits: a hash of the phone's USB
-//!   serial number, model and maker ([`device_key`]). The serial number
-//!   itself is never stored or logged.
+//! - `<device>` is 32 lower-case hex digits: a keyed hash of the phone's
+//!   USB serial number, model and maker, keyed with a random salt of this
+//!   installation ([`device_key`]), so the same phone has another key on
+//!   another computer. The serial number itself is never stored or logged.
 //! - `<storage>` names one storage of the phone (internal storage, SD card):
 //!   1 to 32 ASCII letters and digits, as the phone backend gives it.
 //! - each further part is one object name as the phone reports it. Names
@@ -45,9 +46,9 @@ pub struct PhonePath {
     pub parts: Vec<String>,
 }
 
-/// Whether `s` can be a device key: 16 lower-case hex digits.
+/// Whether `s` can be a device key: 32 lower-case hex digits.
 pub fn is_device_key(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Whether `s` can be a storage key: 1 to 32 ASCII letters and digits.
@@ -64,16 +65,37 @@ pub fn is_path_part(s: &str) -> bool {
         && !s.contains(['/', '\\', '\0'])
 }
 
-/// A stable, non-reversible key for a phone: the first 64 bits of the
-/// BLAKE3 hash of its maker, model and serial number.
+static INSTALL_SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+/// Sets this installation's random salt for device keys (once, before any
+/// phone is seen; later calls are ignored). Without one, keys are salted
+/// with zeros (tests and the command-line tool).
+pub fn set_install_salt(salt: [u8; 32]) {
+    let _ = INSTALL_SALT.set(salt);
+}
+
+/// A stable, non-reversible key for a phone on this installation: 128
+/// bits of BLAKE3 keyed with the installation's salt
+/// ([`set_install_salt`]) over its maker, model and serial number. The
+/// same phone has another key on another installation (S-L3).
 pub fn device_key(manufacturer: &str, model: &str, serial: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(b"qfo-phone-key-v1\0");
+    device_key_with(
+        INSTALL_SALT.get().unwrap_or(&[0; 32]),
+        manufacturer,
+        model,
+        serial,
+    )
+}
+
+/// [`device_key`] with a given salt.
+pub fn device_key_with(salt: &[u8; 32], manufacturer: &str, model: &str, serial: &str) -> String {
+    let mut h = blake3::Hasher::new_keyed(salt);
+    h.update(b"qfo-phone-key-v2\0");
     for s in [manufacturer, model, serial] {
         h.update(&(s.len() as u64).to_le_bytes());
         h.update(s.as_bytes());
     }
-    h.finalize().to_hex()[..16].to_string()
+    h.finalize().to_hex()[..32].to_string()
 }
 
 impl PhonePath {
@@ -216,7 +238,7 @@ pub fn same_location(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
 
-    const DEV: &str = "0123456789abcdef";
+    const DEV: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
     fn round_trips_and_joins() {
@@ -225,7 +247,7 @@ mod tests {
         let path = p.to_path();
         assert_eq!(
             path.to_str().unwrap(),
-            "qfo-phone:/0123456789abcdef/s10001/Music/Road Trip"
+            "qfo-phone:/0123456789abcdef0123456789abcdef/s10001/Music/Road Trip"
         );
         assert_eq!(PhonePath::parse(&path).unwrap(), p);
         // Path::join (with '\' on Windows) still parses.
@@ -237,7 +259,7 @@ mod tests {
         assert!(!root.starts_with(&f));
         assert_eq!(PhonePath::parse(&root.to_path()).unwrap(), root);
         assert!(root.parent().is_none());
-        let mixed = PathBuf::from("qfo-phone:/0123456789abcdef/s1\\Music\\x.mp3");
+        let mixed = PathBuf::from(format!("qfo-phone:/{DEV}/s1\\Music\\x.mp3"));
         assert_eq!(PhonePath::parse(&mixed).unwrap().parts, ["Music", "x.mp3"]);
     }
 
@@ -248,18 +270,19 @@ mod tests {
             "/music/x.mp3",
             "qfo-phone:",
             "qfo-phone:/",
-            "qfo-phone:0123456789abcdef/s1",
-            "qfo-phone:/0123456789ABCDEF/s1",
-            "qfo-phone:/0123456789abcde/s1",
-            "qfo-phone:/0123456789abcdef",
-            "qfo-phone:/0123456789abcdef/",
-            "qfo-phone:/0123456789abcdef/s-1",
-            "qfo-phone:/0123456789abcdef/s1/../etc",
-            "qfo-phone:/0123456789abcdef/s1/./x",
-            "qfo-phone:/0123456789abcdef/s1//x",
-            "qfo-phone:/0123456789abcdef/s1/x/",
-            "qfo-phone:/0123456789abcdef/s1/a\0b",
-            "QFO-PHONE:/0123456789abcdef/s1",
+            "qfo-phone:0123456789abcdef0123456789abcdef/s1",
+            "qfo-phone:/0123456789ABCDEF0123456789ABCDEF/s1",
+            "qfo-phone:/0123456789abcdef0123456789abcde/s1",
+            "qfo-phone:/0123456789abcdef/s1",
+            "qfo-phone:/0123456789abcdef0123456789abcdef",
+            "qfo-phone:/0123456789abcdef0123456789abcdef/",
+            "qfo-phone:/0123456789abcdef0123456789abcdef/s-1",
+            "qfo-phone:/0123456789abcdef0123456789abcdef/s1/../etc",
+            "qfo-phone:/0123456789abcdef0123456789abcdef/s1/./x",
+            "qfo-phone:/0123456789abcdef0123456789abcdef/s1//x",
+            "qfo-phone:/0123456789abcdef0123456789abcdef/s1/x/",
+            "qfo-phone:/0123456789abcdef0123456789abcdef/s1/a\0b",
+            "QFO-PHONE:/0123456789abcdef0123456789abcdef/s1",
         ] {
             assert!(PhonePath::parse(Path::new(bad)).is_none(), "{bad:?}");
         }
@@ -298,5 +321,12 @@ mod tests {
         assert!(!k.contains("1234567"));
         // Field boundaries matter.
         assert_ne!(device_key("ab", "c", ""), device_key("a", "bc", ""));
+        // Another installation (another salt): another key.
+        let a = device_key_with(&[1; 32], "samsung", "SM-S921B", "R5CW1234567");
+        let b = device_key_with(&[2; 32], "samsung", "SM-S921B", "R5CW1234567");
+        assert!(is_device_key(&a) && is_device_key(&b));
+        assert_ne!(a, b);
+        // 16 hex digits (the old, unsalted keys) are not keys any more.
+        assert!(!is_device_key("0123456789abcdef"));
     }
 }
