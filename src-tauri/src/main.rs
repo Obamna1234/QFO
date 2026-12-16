@@ -342,6 +342,10 @@ mod tests {
         );
         let sign = &release[release.find("\n  sign:").expect("sign job")..];
         assert!(sign.contains("environment: release"));
+        // P-L2: the tag still names the commit that was checked and built.
+        let create = &sign[sign.find("Create the draft release").expect("create step")..];
+        let check = create.find("\"$obj\" != \"$GATE_SHA\"").expect("tag check");
+        assert!(check < create.find("gh release create").expect("create"));
         let docs = include_str!("../../docs/RELEASING.md");
         for must in [
             "Required reviewers",

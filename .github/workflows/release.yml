@@ -241,8 +241,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.gate.outputs.tag }}
           PRERELEASE: ${{ needs.gate.outputs.prerelease }}
+          GATE_SHA: ${{ needs.gate.outputs.sha }}
         run: |
           set -euo pipefail
+          # The tag must still name the commit the gate checked and the builds used: a tag moved during
+          # the run would otherwise get these files (finding P-L2).
+          read -r type obj < <(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')
+          if [ "$type" = "tag" ]; then obj=$(gh api "repos/$GH_REPO/git/tags/$obj" --jq '.object.sha'); fi
+          if [ "$obj" != "$GATE_SHA" ]; then
+            echo "::error title=Release::$TAG now points to $obj, not $GATE_SHA, which was checked and built. Nothing was released."; exit 1
+          fi
           {
             echo "**Draft: not published.** The owner publishes it by hand after the release review."
             echo
