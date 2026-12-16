@@ -600,6 +600,18 @@ impl Run<'_> {
             };
             match policy {
                 ConflictPolicy::Skip => {
+                    // The existing file takes this position in the order, so
+                    // under the timestamp methods it gets this position's
+                    // time (only its times change, never its contents);
+                    // otherwise its old time would break the order (R-M3).
+                    let mut reason = "a file with this name already exists".to_string();
+                    if let Some(t) = &times {
+                        if self.fs.set_times(&dest.join(&name), t).is_err() {
+                            reason.push_str(
+                                "; its time could not be changed, so players may show it out of order",
+                            );
+                        }
+                    }
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Skipped;
                     e.final_name = Some(name.clone());
@@ -607,7 +619,7 @@ impl Run<'_> {
                     self.sink.emit(Event::FileSkipped {
                         index: i,
                         name,
-                        reason: "a file with this name already exists".into(),
+                        reason,
                     });
                     return Ok(());
                 }

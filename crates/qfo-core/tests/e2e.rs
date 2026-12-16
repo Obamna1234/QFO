@@ -618,6 +618,12 @@ fn conflict_skip() {
         fs::read(dest.join(&p.files[0].dest_name)).unwrap(),
         b"old file"
     );
+    // R-M3 / R-L12: the skipped file (written "now") gets its position's
+    // time, so the timestamp order still holds.
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.ok(), "{:?}", v.problems);
+    let time = |n: &str| fs::metadata(dest.join(n)).unwrap().modified().unwrap();
+    assert!(time(&p.files[0].dest_name) < time(&p.files[1].dest_name));
 }
 
 #[test]
