@@ -95,10 +95,10 @@ node "$root/e2e/check-dest.mjs" "$work/sorted.qfo.json" "$work/dest/$method" "$m
 
 # Hostile input: clean errors (exit 1 or 2), never a crash (101) or a hang.
 printf '{ not json' > "$work/bad.qfo.json"
-# A missing folder is reported as an issue of the scan (not an error of the command).
+# A missing folder is reported, and the scan fails with exit 1 (not 0: nothing was scanned).
 code=0
 with_timeout 60 "$qfo" scan "$work/does-not-exist" > "$logs/scan-missing.out" 2>&1 || code=$?
-if [ "$code" -le 2 ] && grep -q "Missing" "$logs/scan-missing.out"; then
+if [ "$code" -eq 1 ] && grep -q "Missing" "$logs/scan-missing.out"; then
   pass "scan of a missing folder reports it (exit $code)"
 else
   fail "scan of a missing folder: exit $code, $(head -c 200 "$logs/scan-missing.out")"

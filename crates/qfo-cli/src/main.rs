@@ -2,7 +2,7 @@
 //! scripting. It never uses the network and never runs other programs.
 
 use qfo_core::destfs::StdFs;
-use qfo_core::events::{Event, EventSink, NullSink};
+use qfo_core::events::{Event, EventSink, NullSink, ScanIssueKind};
 use qfo_core::journal::Journal;
 use qfo_core::plan::{plan, OrderMethod, Plan, PlanOptions};
 use qfo_core::queue::{NewTrack, Queue};
@@ -57,8 +57,56 @@ struct Args {
     json: bool,
 }
 
+/// The usage lines of one command, for its usage errors (the whole text
+/// buried the line that mattered).
+fn command_usage(command: &str) -> Option<String> {
+    let text = usage();
+    let start = text.find(&format!("  qfo {command} "))?;
+    let rest = &text[start..];
+    let end = rest[1..]
+        .find("\n  qfo ")
+        .map(|i| i + 1)
+        .unwrap_or_else(|| rest.find("\n\n").unwrap_or(rest.len()));
+    Some(rest[..end].trim_end().to_string())
+}
+
+/// A usage error: the problem, the command's own usage, and where to find
+/// the rest.
+fn usage_error(command: &str, problem: &str) -> String {
+    match command_usage(command) {
+        Some(u) => format!(
+            "qfo: {}
+
+Usage:
+{u}
+
+See 'qfo --help'.
+",
+            shown(problem)
+        ),
+        None => format!(
+            "qfo: {}
+
+{}
+",
+            shown(problem),
+            usage()
+        ),
+    }
+}
+
 fn parse_args(raw: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
+    // "--dest=folder" is the same as "--dest folder".
+    let raw: Vec<String> = raw
+        .iter()
+        .flat_map(|r| match r.split_once('=') {
+            Some((k, v)) if k.starts_with("--") && !k.contains(char::is_whitespace) => {
+                vec![k.to_string(), v.to_string()]
+            }
+            _ => vec![r.clone()],
+        })
+        .collect();
     let mut it = raw.iter();
     a.command = it.next().cloned().ok_or("no command given")?;
     while let Some(arg) = it.next() {
@@ -163,6 +211,19 @@ fn cmd_scan(a: &Args) -> Result<Output, Failure> {
     }
     if report.more_issues > 0 {
         text.push_str(&format!("  ! ...and {} more\n", report.more_issues));
+    }
+    // A file or folder that was asked for and is not there (or is a network
+    // path) is a failure, not a quiet empty result (finding C1 note).
+    let unusable = report
+        .issues
+        .iter()
+        .filter(|i| matches!(i.kind, ScanIssueKind::Missing | ScanIssueKind::NotLocal))
+        .count();
+    if unusable > 0 {
+        text.push_str(&format!(
+            "{unusable} of the given files or folders cannot be used (not found, or not on this computer)\n"
+        ));
+        return Ok(Output::Problems(text, to_json(&report)));
     }
     Ok(Output::Done(text, to_json(&report)))
 }
@@ -338,7 +399,10 @@ fn run(raw: &[String]) -> ExitCode {
     let a = match parse_args(raw) {
         Ok(a) => a,
         Err(e) => {
-            err(&format!("qfo: {}\n\n{}\n", shown(&e), usage()));
+            err(&usage_error(
+                raw.first().map(String::as_str).unwrap_or(""),
+                &e,
+            ));
             return ExitCode::from(2);
         }
     };
@@ -360,7 +424,7 @@ fn run(raw: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
         Err(Failure::Usage(e)) => {
-            err(&format!("qfo: {}\n\n{}\n", shown(&e), usage()));
+            err(&usage_error(&a.command, &e));
             ExitCode::from(2)
         }
         Err(Failure::Qfo(e)) => {
