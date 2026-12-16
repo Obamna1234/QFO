@@ -172,3 +172,21 @@ fn no_workflow_runs_pull_request_code_with_secrets() {
     }
     assert!(count > 3, "found only {count} workflows");
 }
+
+/// CodeQL leaves out only the e2e/ test harness (CI-3); anything more needs
+/// the owner's approval, and this test makes such a change visible.
+#[test]
+fn codeql_ignores_only_the_e2e_harness() {
+    let config = fs::read_to_string(repo_root().join(".github/codeql/codeql-config.yml"))
+        .expect("CodeQL config");
+    let code: Vec<&str> = yaml_code_lines(&config)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        code,
+        ["name: QFO CodeQL config", "paths-ignore:", "- e2e"],
+        "CodeQL config changed: only e2e/ may be left out"
+    );
+    assert!(workflow("codeql.yml").contains("config-file: ./.github/codeql/codeql-config.yml"));
+}

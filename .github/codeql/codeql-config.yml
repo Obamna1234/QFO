@@ -1,0 +1,19 @@
+# CodeQL configuration (used by .github/workflows/codeql.yml).
+#
+# e2e/ is the end-to-end test harness, not part of QFO: it drives the test
+# build through tauri-driver on 127.0.0.1 and writes a test report (step
+# details, console errors, screenshots) for CI to upload. CodeQL's
+# "Network data written to file" (js/http-to-file-access) treats every
+# WebDriver answer as untrusted network data, so the report itself is an
+# alert, and the query has no sanitizer to say otherwise.
+#
+# The harness was hardened first (CI-3): one mkdtemp work folder, files
+# created exclusively, open-then-fstat reads, screenshots decoded and
+# checked as bounded PNGs, report files with fixed checked names
+# (e2e/lib/files.mjs, tested in ui/src/lib/__tests__/e2e-files.test.mjs).
+# Only after that did the report-text alert remain; so e2e/ alone is left
+# out of the analysis. Do not add any other path here without the owner's
+# approval.
+name: QFO CodeQL config
+paths-ignore:
+  - e2e
