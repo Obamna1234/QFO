@@ -53,9 +53,11 @@ QFO uses its own client:
 **No network.** `nusb` can watch for hot-plug events, but on Linux that opens
 a netlink socket. QFO doesn't use it. It reads the USB device list every 2
 seconds instead. The privacy guard (`crates/qfo-core/tests/privacy_guard.rs`)
-fails the build if QFO's own code uses nusb's watcher, `nusb::hotplug`,
-`libc::socket` or `AF_NETLINK`. The existing ban on `std::net` and other
-socket types still applies.
+fails the build if QFO's own code uses nusb's watcher, `nusb::hotplug`, the
+`socket` function (called, imported or renamed, from any crate), any
+address or protocol family (`AF_*`, `PF_*`), `SOCK_*` socket types,
+`rustix::net` or `nix::sys::socket`, also when a path is split over lines.
+The existing ban on `std::net` and other socket types still applies.
 
 ## What the user sees
 
