@@ -1211,22 +1211,7 @@ pub(crate) const TEST_PANIC: &str = "\u{0}scrubber-test-panic";
 
 /// "212 MB": decimal units, three significant digits at most.
 pub fn format_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut i = 0;
-    while v >= 1000.0 && i < UNITS.len() - 1 {
-        v /= 1000.0;
-        i += 1;
-    }
-    if i == 0 {
-        return format!("{n} B");
-    }
-    let s = if v >= 100.0 {
-        format!("{v:.0}")
-    } else {
-        format!("{v:.1}")
-    };
-    format!("{} {}", s.trim_end_matches(".0"), UNITS[i])
+    qfo_core::error::format_bytes(n)
 }
 
 #[cfg(test)]

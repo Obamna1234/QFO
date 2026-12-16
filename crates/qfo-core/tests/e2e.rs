@@ -2251,3 +2251,32 @@ fn the_planned_first_date_is_the_real_one() {
         .as_secs();
     assert_eq!(mtime, p.first_date_secs(now));
 }
+
+/// C1-L9: "not enough space" says how much in MB/GB, not in raw bytes.
+#[test]
+fn not_enough_space_is_said_in_readable_sizes() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let small = FaultyFs::new(Faults {
+        free_bytes: Some(1_500_000),
+        ..Faults::default()
+    });
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &small,
+    )
+    .unwrap();
+    let e = p.errors().find(|i| i.code == ErrorCode::E104).unwrap();
+    let text = e.message.to_string();
+    assert!(
+        text.starts_with("not enough free space: 16.8 MB needed")
+            && text.ends_with(", 1.5 MB free"),
+        "{text}"
+    );
+    assert_eq!(qfo_core::error::format_bytes(218_114_229), "218 MB");
+    assert_eq!(qfo_core::error::format_bytes(512), "512 B");
+}

@@ -688,9 +688,9 @@ pub fn plan_from(
                 None,
                 Msg::new()
                     .t("not enough free space: ")
-                    .n(needed)
-                    .t(" needed (with margin), ")
-                    .n(free)
+                    .bytes(needed)
+                    .t(" needed (with a small margin), ")
+                    .bytes(free)
                     .t(" free"),
             ));
         }

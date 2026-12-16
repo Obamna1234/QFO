@@ -646,9 +646,9 @@ impl Run<'_> {
                     ErrorCode::E104,
                     Msg::new()
                         .t("not enough free space: ")
-                        .n(remaining)
-                        .t(" bytes to copy, ")
-                        .n(free)
+                        .bytes(remaining)
+                        .t(" to copy, ")
+                        .bytes(free)
                         .t(" free"),
                 ));
             }
