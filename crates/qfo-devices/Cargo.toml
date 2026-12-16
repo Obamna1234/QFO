@@ -10,10 +10,19 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+qfo-core = { path = "../qfo-core" }
+blake3 = "1.8.9"
 serde = { version = "1.0.230", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
+
+# Phones on macOS and Linux: QFO's own MTP client over nusb, a pure-Rust USB
+# library (MIT OR Apache-2.0; no libusb, no C code). Only its blocking API is
+# used, and never its hot-plug watcher (which opens a netlink socket on
+# Linux): phones are found by polling the USB device list.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nusb = "0.2.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -21,5 +30,20 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Diagnostics_Debug",
+  "Win32_System_Time",
   "Win32_UI_Shell",
 ] }
+# Phones on Windows: the Windows Portable Devices COM API (the same version
+# Tauri already uses).
+windows = { version = "0.62.2", features = [
+  "Win32_Devices_PortableDevices",
+  "Win32_Devices_Properties",
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

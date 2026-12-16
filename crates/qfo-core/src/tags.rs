@@ -384,6 +384,15 @@ pub fn read_tags_from_file(
     finish(result, file_name)
 }
 
+/// Reads tags through any seekable reader (a file on a phone, read in
+/// pieces). Never fails, like [`read_tags`].
+pub fn read_tags_from_reader<R: Read + Seek>(
+    reader: R,
+    file_name: &str,
+) -> (TrackTags, Option<String>) {
+    finish(guarded(reader), file_name)
+}
+
 /// Reads tags from bytes already in memory (used by tests and fuzzing).
 pub fn read_tags_from_bytes(bytes: &[u8], file_name: &str) -> (TrackTags, Option<String>) {
     finish(guarded(Cursor::new(bytes)), file_name)

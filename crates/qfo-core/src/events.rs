@@ -107,6 +107,12 @@ pub enum Event {
         code: ErrorCode,
         message: String,
     },
+    /// Something the user should know that does not stop the transfer
+    /// (for example: the phone did not keep a file date).
+    Notice {
+        code: ErrorCode,
+        message: String,
+    },
     TransferFinished {
         copied: usize,
         skipped: usize,

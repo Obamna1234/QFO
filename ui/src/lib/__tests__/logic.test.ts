@@ -12,7 +12,7 @@ import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
 import { bytes, discTrack, eta, playTime, playlistFile, splitPrefix, trackTime, transferSeconds } from "../format";
 import { isActive, timeLeftText, transferTitle } from "../transfer";
-import { fsLabel, isPlugged, kindLabel, usedPercent, volumeIcon, volumeMeta } from "../devices";
+import { fsLabel, isPhone, isPlugged, kindLabel, phoneReady, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
 const ROW = 40;
@@ -237,6 +237,7 @@ describe("formatting", () => {
       total_bytes: 32e9,
       free_bytes: 11.4e9,
       role: "source" as const,
+      problem: null,
     };
     expect(volumeMeta(v)).toBe("32 GB exFAT · 11.4 GB free");
     expect(volumeMeta({ ...v, fs: "fuseblk" })).toBe("32 GB · 11.4 GB free");
@@ -247,6 +248,32 @@ describe("formatting", () => {
     expect(volumeIcon("removable", 2e12)).toBe("hdd");
     expect(volumeIcon("removable", 32e9)).toBe("usb");
     expect(volumeIcon("home")).toBe("laptop");
+  });
+
+  it("describes phones, and why one cannot be used", () => {
+    const p = {
+      id: "phone:3f9a0c1d2e4b5a69",
+      name: "Galaxy S24",
+      kind: "phone" as const,
+      fs: "MTP",
+      total_bytes: 128e9,
+      free_bytes: 31.2e9,
+      role: "ready" as const,
+      problem: null,
+    };
+    expect(volumeMeta(p)).toBe("Phone (MTP) · 31.2 GB free");
+    expect(volumeIcon("phone", 128e9)).toBe("phone");
+    expect(kindLabel("phone")).toBe("Phone (MTP)");
+    expect(isPlugged("phone")).toBe(true);
+    expect(isPhone(p)).toBe(true);
+    expect(phoneReady(p)).toBe(true);
+    const locked = {
+      ...p,
+      problem: { code: "QFO-E121", message: "The phone is locked or not set to File transfer.", fix: "Unlock it." },
+    };
+    expect(phoneReady(locked)).toBe(false);
+    expect(volumeMeta(locked)).toBe("The phone is locked or not set to File transfer.");
+    expect(phoneReady({ ...p, kind: "removable" })).toBe(false);
   });
 
   it("follows the system theme unless overridden", () => {

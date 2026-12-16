@@ -3,11 +3,12 @@
 // It is loaded only when Vite's mode is "mock"; production builds drop it.
 //
 // URL parameters: ?scene=arrange|empty|options|progress|disconnect|removed|settings|scroll|resume|close
+//                         |phone-dest|phone-source|phone-locked|phone-options|phone-progress
 //                 &theme=dark|light  &rows=120 (up to 200000)
 
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { Destination, PlanSummary, QueueState, Row, StartInfo, Volume } from "../lib/api";
+import type { Destination, PhoneFolder, PlanSummary, QueueState, Row, StartInfo, Volume } from "../lib/api";
 
 const params = new URLSearchParams(location.search);
 const scene = params.get("scene") ?? "arrange";
@@ -59,15 +60,109 @@ const undo: number[][] = [];
 const redo: number[][] = [];
 
 const GB = 1e9;
+const phoneScene = scene.startsWith("phone-");
+const PHONE_ID = "phone:3f9a0c1d2e4b5a69";
 const volumes: Volume[] = [
-  { id: "home", name: "This computer", kind: "home", fs: "ext4", total_bytes: 982 * GB, free_bytes: 412 * GB, role: "source" },
-  { id: "usb", name: "SANDISK USB", kind: "removable", fs: "exfat", total_bytes: 32 * GB, free_bytes: 11.4 * GB, role: "source" },
-  { id: "sd", name: "SD CARD", kind: "removable", fs: "vfat", total_bytes: 64 * GB, free_bytes: 51.2 * GB, role: "destination" },
-  { id: "hdd", name: "Backup HDD", kind: "external", fs: "ntfs", total_bytes: 2000 * GB, free_bytes: 1200 * GB, role: "source" },
+  { id: "home", name: "This computer", kind: "home", fs: "ext4", total_bytes: 982 * GB, free_bytes: 412 * GB, role: "source", problem: null },
+  { id: "usb", name: "SANDISK USB", kind: "removable", fs: "exfat", total_bytes: 32 * GB, free_bytes: 11.4 * GB, role: "source", problem: null },
+  { id: "sd", name: "SD CARD", kind: "removable", fs: "vfat", total_bytes: 64 * GB, free_bytes: 51.2 * GB, role: phoneScene ? "ready" : "destination", problem: null },
+  { id: "hdd", name: "Backup HDD", kind: "external", fs: "ntfs", total_bytes: 2000 * GB, free_bytes: 1200 * GB, role: "source", problem: null },
+  {
+    id: PHONE_ID,
+    name: "Galaxy S24",
+    kind: "phone",
+    fs: "MTP",
+    total_bytes: scene === "phone-locked" ? 0 : 128 * GB,
+    free_bytes: scene === "phone-locked" ? 0 : 31.2 * GB,
+    role: scene === "phone-options" || scene === "phone-progress" ? "destination" : "ready",
+    problem:
+      scene === "phone-locked"
+        ? {
+            code: "QFO-E121",
+            message: "The phone is locked or not set to File transfer.",
+            fix: 'Unlock the phone, pull down its notifications, tap the USB notification and choose "File transfer".',
+          }
+        : null,
+  },
 ];
+if (scene === "phone-locked") {
+  volumes.push({
+    id: "phone:77c1e0aa9b3d4f12",
+    name: "iPhone",
+    kind: "phone",
+    fs: "MTP",
+    total_bytes: 0,
+    free_bytes: 0,
+    role: "ready",
+    problem: {
+      code: "QFO-E123",
+      message: "iPhone isn't supported.",
+      fix: "iPhones and iPads do not let other programs copy music onto them over USB: only Apple's Music app or Finder can.",
+    },
+  });
+}
 let destination: Destination | null =
-  scene === "empty" ? null : { volume_id: "sd", volume_name: "SD CARD", volume_kind: "removable", folder: "Music/Road Trip" };
+  scene === "empty" || scene === "phone-dest" || scene === "phone-source" || scene === "phone-locked"
+    ? null
+    : phoneScene
+      ? { volume_id: PHONE_ID, volume_name: "Galaxy S24", volume_kind: "phone", folder: "Music/Road Trip" }
+      : { volume_id: "sd", volume_name: "SD CARD", volume_kind: "removable", folder: "Music/Road Trip" };
 if (scene === "empty") for (const v of volumes) v.role = "ready";
+
+// A pretend phone for QFO's phone browser.
+interface PNode {
+  name: string;
+  folder: boolean;
+  size: number;
+  children?: PNode[];
+}
+const dir = (name: string, children: PNode[] = []): PNode => ({ name, folder: true, size: 0, children });
+const mp3 = (name: string, mb: number): PNode => ({ name, folder: false, size: Math.round(mb * 1e6), children: undefined });
+const PHONE: PNode = dir("Internal storage", [
+  dir("Alarms"),
+  dir("DCIM", [dir("Camera")]),
+  dir("Documents"),
+  dir("Download", [mp3("voice-note.m4a", 1.2), { name: "boarding-pass.pdf", folder: false, size: 210_000 }]),
+  dir("Music", [
+    dir("Coastline Radio", [
+      mp3("01 Neon Harbour.mp3", 6.7),
+      mp3("02 Slow Satellites.mp3", 7.4),
+      mp3("03 Harbour Lights.mp3", 6.1),
+      mp3("04 Low Tide.mp3", 8.2),
+      { name: "cover.jpg", folder: false, size: 412_000 },
+    ]),
+    dir("Open Roads", [mp3("03 Gravel and Gold.mp3", 5.9), mp3("07 Midnight Exit 14.mp3", 8.7)]),
+    dir("Podcasts"),
+    mp3("Weathervane.mp3", 6.2),
+    mp3("Static Bloom.flac", 24.1),
+  ]),
+  dir("Notifications"),
+  dir("Podcasts"),
+  dir("Ringtones"),
+]);
+const tokens = new Map<string, PNode[]>();
+let nextToken = 1;
+function tokenFor(chain: PNode[]): string {
+  const t = `t${nextToken++}`;
+  tokens.set(t, chain);
+  return t;
+}
+const AUDIO = /\.(mp3|flac|m4a|aac|ogg|opus|wav|wma|aiff?)$/i;
+function phoneFolder(chain: PNode[]): PhoneFolder {
+  const here = chain[chain.length - 1];
+  const crumbs: PhoneFolder["crumbs"] = [{ token: null, name: "Galaxy S24" }];
+  for (let i = 1; i < chain.length; i++) crumbs.push({ token: tokenFor(chain.slice(0, i + 1)), name: chain[i].name });
+  const kids = [...(here.children ?? [])].sort((a, b) => Number(b.folder) - Number(a.folder) || a.name.localeCompare(b.name));
+  return {
+    volume_id: PHONE_ID,
+    phone_name: "Galaxy S24",
+    folder: tokenFor(chain),
+    crumbs,
+    entries: kids.map((k) => ({ token: tokenFor([...chain, k]), name: k.name, folder: k.folder, size: k.size, audio: !k.folder && AUDIO.test(k.name) })),
+    can_create: true,
+    hidden: here.name === "Internal storage" ? 2 : 0,
+  };
+}
 
 function state(): QueueState {
   let bytes = 0;
@@ -93,16 +188,16 @@ function plan(): PlanSummary {
     tracks: order.length,
     total_bytes: total,
     destination: destination!,
-    fs_name: "vfat",
-    fat32: true,
-    free_bytes: 51.2 * GB,
+    fs_name: phoneScene ? "MTP" : "vfat",
+    fat32: !phoneScene,
+    free_bytes: phoneScene ? 31.2 * GB : 51.2 * GB,
     fits: true,
     too_large: 0,
     earlier_files: 0,
     recommended: "both",
     playlist_name: "Road Trip.m3u8",
     examples: order.slice(0, 2).map((id, i) => `${String(i + 1).padStart(w, "0")} - ${rows.get(id)!.file}`),
-    step_secs: 2,
+    step_secs: phoneScene ? 1 : 2,
     blocked: false,
     resume: scene === "resume" ? { done: 47, total: order.length, bytes: 47 * 7_400_000 } : null,
     issues: [],
@@ -187,6 +282,32 @@ function handle(cmd: string, a: Args): unknown {
       return restored ? destination : null;
     case "list_volumes":
       return volumes;
+    case "phone_browse": {
+      const chain = a.folder == null ? [PHONE] : tokens.get(a.folder as string);
+      if (!chain) throw { code: "QFO-E107", message: "not chosen", fix: "" };
+      return phoneFolder(chain);
+    }
+    case "phone_create_folder": {
+      const chain = tokens.get(a.folder as string)!;
+      const made = dir(String(a.name).trim());
+      chain[chain.length - 1].children!.push(made);
+      return phoneFolder([...chain, made]);
+    }
+    case "phone_add":
+      return { state: state(), added: 0, skipped: 0, stopped: false };
+    case "phone_add_stop":
+      return undefined;
+    case "phone_set_destination": {
+      const chain = tokens.get(a.folder as string)!;
+      destination = {
+        volume_id: PHONE_ID,
+        volume_name: "Galaxy S24",
+        volume_kind: "phone",
+        folder: chain.slice(1).map((n) => n.name).join("/"),
+      };
+      for (const v of volumes) v.role = v.id === PHONE_ID ? "destination" : v.role === "destination" ? "ready" : v.role;
+      return destination;
+    }
     case "plan_transfer":
       return plan();
     case "start_transfer":
@@ -261,8 +382,35 @@ async function scrollTest() {
   });
 }
 
+const byText = (t: string, sel = "button") =>
+  until(() => Array.from(document.querySelectorAll<HTMLElement>(sel)).find((b) => b.textContent?.trim() === t));
+
 async function playScene() {
   if (scene === "scroll") return scrollTest();
+  if (scene === "phone-dest") {
+    (await byText("Send here")).click();
+    (await byText("Music", ".phone button.entry")).click();
+    await until(() => document.querySelector(".phone .crumb.here")?.textContent === "Music" || null);
+    (await byText("New folder")).click();
+    const input = await until(() => document.querySelector<HTMLInputElement>(".phone .newf input"));
+    input.value = "Road Trip";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
+  if (scene === "phone-source") {
+    (await byText("Add music")).click();
+    (await byText("Music", ".phone button.entry")).click();
+    (await byText("Coastline Radio", ".phone button.entry")).click();
+    await until(() => document.querySelector(".phone .crumb.here")?.textContent === "Coastline Radio" || null);
+    const checks = await until(() => {
+      const c = document.querySelectorAll<HTMLButtonElement>(".phone button.check");
+      return c.length ? c : null;
+    });
+    checks[0].click();
+    checks[1].click();
+    checks[3].click();
+    return;
+  }
   if (scene === "settings") {
     const b = await until(() =>
       Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((x) => x.textContent?.trim() === "Settings"),
@@ -297,12 +445,22 @@ async function playScene() {
     await emit("qfo://close-requested", null);
     return;
   }
-  if (scene === "options" || scene === "progress" || scene === "disconnect" || scene === "removed") {
+  if (scene === "phone-options" || scene === "phone-progress") {
+    await until(() => document.querySelector('[data-index="0"]'));
+  }
+  if (
+    scene === "options" ||
+    scene === "progress" ||
+    scene === "disconnect" ||
+    scene === "removed" ||
+    scene === "phone-options" ||
+    scene === "phone-progress"
+  ) {
     const btn = await until(() =>
       Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.trim() === "Transfer"),
     );
     btn.click();
-    if (scene === "options") return;
+    if (scene === "options" || scene === "phone-options") return;
     const go = await until(() =>
       Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
         (b) => b.textContent?.trim() === "Start transfer" && !b.disabled,
@@ -312,7 +470,7 @@ async function playScene() {
     await wait(100);
     const info = startInfo();
     const total = info.total_bytes;
-    const done = scene === "progress" ? 58 : 47;
+    const done = scene === "progress" || scene === "phone-progress" ? 58 : 47;
     await emit("qfo://transfer", { event: "transfer_started", files: info.files.length, total_bytes: total, resume_from: 0, bytes_done: 0 });
     let bytes = 0;
     for (let i = 0; i < done; i++) {

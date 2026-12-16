@@ -9,6 +9,7 @@ const HDD_BYTES = 500e9;
 
 export function volumeIcon(kind: VolumeKind | null, total = 0): IconName {
   if (kind === "home") return "laptop";
+  if (kind === "phone") return "phone";
   if (kind === "internal" || total >= HDD_BYTES) return "hdd";
   if (kind === "removable" || kind === "external") return "usb";
   return "folder";
@@ -16,7 +17,7 @@ export function volumeIcon(kind: VolumeKind | null, total = 0): IconName {
 
 /** Plugged in over USB or a card reader (for time estimates), as far as QFO knows. */
 export function isPlugged(kind: VolumeKind | null): boolean {
-  return kind === "removable" || kind === "external";
+  return kind === "removable" || kind === "external" || kind === "phone";
 }
 
 /** What the drive is, in words: never "removable" without the system saying so. */
@@ -30,13 +31,25 @@ export function kindLabel(kind: VolumeKind): string {
       return "Removable drive";
     case "external":
       return "External drive";
+    case "phone":
+      return "Phone (MTP)";
   }
 }
 
-/** "Local disk · 412 GB free", "32 GB exFAT · 11.4 GB free". */
+export function isPhone(v: { kind: VolumeKind | null } | null | undefined): boolean {
+  return v?.kind === "phone";
+}
+
+/** A phone that can be browsed and written to now. */
+export function phoneReady(v: Volume): boolean {
+  return v.kind === "phone" && !v.problem;
+}
+
+/** "Local disk · 412 GB free", "32 GB exFAT · 11.4 GB free", "Phone (MTP) · 31.2 GB free". */
 export function volumeMeta(v: Volume): string {
   const free = `${bytes(v.free_bytes)} free`;
   if (v.kind === "home") return `Local disk · ${free}`;
+  if (v.kind === "phone") return v.problem ? v.problem.message : `Phone (MTP) · ${free}`;
   return `${bytes(v.total_bytes)} ${fsLabel(v.fs)} · ${free}`.replace(/\s+·/, " ·");
 }
 

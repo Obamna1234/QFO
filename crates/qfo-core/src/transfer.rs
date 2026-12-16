@@ -12,9 +12,22 @@
 //! The source is only ever opened for reading. A cancelled or failed transfer
 //! removes its partial file, keeps the journal, and resumes from the first
 //! unfinished file next time.
+//!
+//! # Phones
+//!
+//! A phone (MTP) cannot rename a file into place ([`DestCaps::rename`]), so
+//! there each file is written straight under its final name, only after
+//! every check has passed (the name is free, or the file it replaces has
+//! been dealt with), and the journal marks it as being written
+//! (`in_place`). If writing fails, the partial file is deleted; if QFO
+//! stops before that, the next run deletes it once it has made sure the
+//! file is QFO's own (the same rules as for `.qfo-part` files). Dates are
+//! sent with each file; a phone that does not keep them gets its files at
+//! least a time step apart instead, so its own dates follow the order
+//! ([`DestCaps::set_times`], [`DestCaps::arrival_order`]).
 
 use crate::audio::has_audio_extension;
-use crate::destfs::{DestFs, ReadBack, Times};
+use crate::destfs::{DestCaps, DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
 use crate::fsinfo::FsKind;
@@ -22,11 +35,11 @@ use crate::journal::{EntryStatus, Journal, JournalLock, JournalLog};
 use crate::manifest::{Manifest, ManifestEntry};
 use crate::naming::{fold_key, with_counter, NameSet};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
-use crate::srcfile::{open_source, SourceError};
+use crate::srcfile::{LocalSource, SourceError, SourceFs, SourceRead};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -261,11 +274,26 @@ impl TransferEngine {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Runs (or resumes) `plan`. Only one transfer runs per engine at a time;
-    /// a second call while one is running fails with `QFO-E110`.
+    /// Runs (or resumes) `plan` with sources on this computer's drives.
+    /// Only one transfer runs per engine at a time; a second call while one
+    /// is running fails with `QFO-E110`.
     pub fn run(
         &self,
         plan: &Plan,
+        fs: &dyn DestFs,
+        opts: &TransferOptions,
+        control: &TransferControl,
+        sink: &dyn EventSink,
+    ) -> Result<TransferReport, QfoError> {
+        self.run_from(plan, &LocalSource, fs, opts, control, sink)
+    }
+
+    /// [`TransferEngine::run`], reading the sources through `src` (which
+    /// may route phone paths to a phone).
+    pub fn run_from(
+        &self,
+        plan: &Plan,
+        src: &dyn SourceFs,
         fs: &dyn DestFs,
         opts: &TransferOptions,
         control: &TransferControl,
@@ -284,7 +312,11 @@ impl TransferEngine {
         let _guard = RunningGuard(Arc::clone(&self.running));
         let result = Run {
             plan,
+            src,
             fs,
+            caps: fs.caps(),
+            times_kept: std::cell::Cell::new(true),
+            last_done: std::cell::Cell::new(None),
             opts,
             control,
             sink,
@@ -305,7 +337,14 @@ impl TransferEngine {
 
 struct Run<'a> {
     plan: &'a Plan,
+    src: &'a dyn SourceFs,
     fs: &'a dyn DestFs,
+    caps: DestCaps,
+    /// Whether the destination still keeps the dates QFO sets (a phone may
+    /// turn out not to: then files are spaced in time instead).
+    times_kept: std::cell::Cell<bool>,
+    /// When the last file was finished (for spacing files on phones).
+    last_done: std::cell::Cell<Option<Instant>>,
     opts: &'a TransferOptions,
     control: &'a TransferControl,
     sink: &'a dyn EventSink,
@@ -462,6 +501,7 @@ impl Run<'_> {
                 e.status = EntryStatus::Pending;
                 e.part_name = None;
                 e.part_id = None;
+                e.in_place = false;
             }
         }
         Ok((journal, problem))
@@ -477,7 +517,10 @@ impl Run<'_> {
         let same_plan = journal.plan_id == self.plan.id();
         for e in &journal.entries {
             if let Some(part) = &e.part_name {
-                if !part.ends_with(PART_SUFFIX) {
+                // A `.qfo-part` file, or a file written in place (phones)
+                // that was never finished.
+                let in_place = e.in_place && e.status == EntryStatus::InProgress;
+                if !part.ends_with(PART_SUFFIX) && !in_place {
                     continue;
                 }
                 let p = self.plan.dest_dir.join(part);
@@ -520,7 +563,7 @@ impl Run<'_> {
         if len > file.size {
             return false;
         }
-        let Ok((mut src, _)) = open_source(&file.source, file.source_id.as_ref()) else {
+        let Ok(mut src) = self.src.open(&file.source, file.source_id.as_ref()) else {
             return false;
         };
         let Ok(mut dst) = self.fs.open_read(part) else {
@@ -675,6 +718,7 @@ impl Run<'_> {
                         if self.fs.remove_file(&p).is_ok() {
                             journal.entries[i].part_name = None;
                             journal.entries[i].part_id = None;
+                            journal.entries[i].in_place = false;
                             journal.entries[i].status = EntryStatus::Pending;
                         }
                     }
@@ -689,7 +733,10 @@ impl Run<'_> {
         // ends during a transfer, later files shift by an hour against
         // earlier ones (and can sort before them). One final pass sets every
         // time again with the same offset (finding R-L10).
-        if plan.method.sets_times() && matches!(plan.fs.kind, FsKind::Fat32 | FsKind::Other) {
+        if self.caps.local
+            && plan.method.sets_times()
+            && matches!(plan.fs.kind, FsKind::Fat32 | FsKind::Other)
+        {
             for (i, e) in journal.entries.iter().enumerate() {
                 if !matches!(e.status, EntryStatus::Done | EntryStatus::Skipped) {
                     continue;
@@ -788,17 +835,34 @@ impl Run<'_> {
         let pf = &plan.files[i];
         let dest = &plan.dest_dir;
         let limit = plan.name_limit();
+        // Phones write new files under their final name; a file that
+        // replaces another is written under a temporary name, verified,
+        // then renamed over it (R-M4).
+        let writes_in_place = self.caps.write_in_place || !self.caps.rename;
+        if crate::plan::same_phone(
+            &pf.source,
+            crate::phonepath::PhonePath::parse(dest)
+                .map(|p| p.device)
+                .as_deref(),
+        ) {
+            // Never attempted: the file being sent would hold the phone's
+            // only connection while its source is read from it (R-H1).
+            return Err(QfoError::new(
+                ErrorCode::E109,
+                "the file is on the phone it would be copied to",
+            ));
+        }
 
         // The source is opened once, read-only, without following links or
         // blocking on FIFOs, and must be the file that was scanned (M2).
-        let (mut src, _) = open_source(&pf.source, pf.source_id.as_ref())
+        let mut src = self
+            .src
+            .open(&pf.source, pf.source_id.as_ref())
             .map_err(|e| source_open_error(e, "the source file is missing"))?;
-        let meta0 = src
-            .metadata()
-            .map_err(|e| source_error(&e, "cannot examine the source"))?;
+        let src_len = src.size();
         // Only audio is ever copied (finding M3), whatever the queue says.
         let audio = crate::audio::has_audio_extension(&pf.source)
-            && crate::audio::sniff_reader(&mut src)
+            && crate::audio::sniff_reader(&mut *src)
                 .map_err(|e| source_error(&e, "reading the source failed"))?
                 .is_some();
         if !audio {
@@ -807,7 +871,7 @@ impl Run<'_> {
                 "the source is not an audio file",
             ));
         }
-        src.seek(SeekFrom::Start(0))
+        src.rewind()
             .map_err(|e| source_error(&e, "reading the source failed"))?;
 
         // Conflicts.
@@ -821,10 +885,10 @@ impl Run<'_> {
             // An earlier run may have renamed this file into place just before
             // it stopped. If it matches the source, it is done.
             if crate::naming::is_safe_name(&prev) && exists(&prev)? {
-                let src_hash = self.hash(&mut src, buf).map_err(|e| {
+                let src_hash = self.hash(&mut *src, buf).map_err(|e| {
                     self.or_cancelled(source_error(&e, "reading the source failed"))
                 })?;
-                src.seek(SeekFrom::Start(0))
+                src.rewind()
                     .map_err(|e| source_error(&e, "reading the source failed"))?;
                 let back = self.fs.open_verify(&dest.join(&prev)).and_then(|mut v| {
                     self.hash(&mut v.reader, buf)
@@ -835,14 +899,13 @@ impl Run<'_> {
                 }
                 if let Ok((true, read_back)) = back {
                     if let Some(t) = &times {
-                        self.fs
-                            .set_times(&dest.join(&prev), t)
-                            .map_err(|e| self.dest_err(&e, "setting the file time"))?;
+                        self.set_times(&dest.join(&prev), t)?;
                     }
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Done;
                     e.part_name = None;
                     e.part_id = None;
+                    e.in_place = false;
                     e.hash = Some(src_hash.to_hex().to_string());
                     e.read_back = Some(read_back);
                     self.record(journal, i)?;
@@ -856,13 +919,13 @@ impl Run<'_> {
                 }
             }
         }
-        if exists(&name)? && self.already_copied(&name, &mut src, meta0.len(), manifest, buf)? {
+        if exists(&name)? && self.already_copied(&name, &mut *src, src_len, manifest, buf)? {
             // QFO copied exactly this file here before, and it is unchanged:
             // it is skipped whatever the conflict choice, never copied
             // again as "name (2)" (finding R11).
             let mut reason = "already copied by an earlier transfer".to_string();
             if let Some(t) = &times {
-                if self.fs.set_times(&dest.join(&name), t).is_err() {
+                if self.set_times(&dest.join(&name), t).is_err() {
                     reason.push_str(
                         "; its time could not be changed, so players may show it out of order",
                     );
@@ -881,6 +944,8 @@ impl Run<'_> {
             });
             return Ok(());
         }
+        // Set when an existing file is to be replaced by the new one.
+        let mut replacing = false;
         if exists(&name)? {
             // A file an earlier QFO transfer wrote, unchanged since: with
             // `replace_earlier` it is replaced (after verification).
@@ -888,6 +953,13 @@ impl Run<'_> {
                 ConflictPolicy::Replace
             } else {
                 self.opts.conflict
+            };
+            // A device that cannot rename could only replace a file by
+            // deleting it before the new one is safely there: it keeps
+            // both instead (the plan says so).
+            let policy = match policy {
+                ConflictPolicy::Replace if !self.caps.rename => ConflictPolicy::KeepBoth,
+                p => p,
             };
             match policy {
                 ConflictPolicy::Skip => {
@@ -897,7 +969,7 @@ impl Run<'_> {
                     // otherwise its old time would break the order (R-M3).
                     let mut reason = "a file with this name already exists".to_string();
                     if let Some(t) = &times {
-                        if self.fs.set_times(&dest.join(&name), t).is_err() {
+                        if self.set_times(&dest.join(&name), t).is_err() {
                             reason.push_str(
                                 "; its time could not be changed, so players may show it out of order",
                             );
@@ -928,52 +1000,64 @@ impl Run<'_> {
                         }
                     }
                 }
-                ConflictPolicy::Replace => {}
+                ConflictPolicy::Replace => replacing = true,
             }
         }
         let target = dest.join(&name);
-        if let (Ok(a), Ok(b)) = (
-            std::fs::canonicalize(&pf.source),
-            std::fs::canonicalize(&target),
-        ) {
-            if a == b {
-                return Err(QfoError::new(
-                    ErrorCode::E109,
-                    "the destination file is the source file",
-                ));
-            }
+        if self.src.same_place(&pf.source, &target) {
+            return Err(QfoError::new(
+                ErrorCode::E109,
+                "the destination file is the source file",
+            ));
         }
+        // The file being replaced is only ever renamed over, once the new
+        // one is complete and verified.
+        let in_place = writes_in_place && !replacing;
+        // Phones: files written too close together would share a date.
+        self.wait_for_spacing()?;
 
-        // Write the temporary file, recording it first so it can be cleaned up.
-        let part_name = format!("{name}{PART_SUFFIX}");
+        // Write the temporary file (on phones: the file itself, under its
+        // final name), recording it first so it can be cleaned up.
+        let part_name = if in_place {
+            name.clone()
+        } else {
+            format!("{name}{PART_SUFFIX}")
+        };
         let part = dest.join(&part_name);
         {
             let e = &mut journal.entries[i];
             e.status = EntryStatus::InProgress;
             e.part_name = Some(part_name.clone());
             e.part_id = None;
+            e.in_place = in_place;
             e.final_name = Some(name.clone());
         }
         self.record(journal, i)?;
         self.sink.emit(Event::FileStarted {
             index: i,
             name: name.clone(),
-            size: meta0.len(),
+            size: src_len,
         });
-        let mut out = match self.fs.create_new(&part) {
+        let modified = times
+            .as_ref()
+            .filter(|_| self.times_kept.get())
+            .map(|t| t.modified);
+        let mut out = match self.fs.create_sized(&part, src_len, modified) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // Not ours: never delete it.
                 journal.entries[i].part_name = None;
                 journal.entries[i].part_id = None;
+                journal.entries[i].in_place = false;
                 return Err(QfoError::new(
                     ErrorCode::E112,
-                    format!("a temporary file '{part_name}' is in the way"),
+                    format!("a file '{part_name}' is in the way"),
                 ));
             }
             Err(e) => {
                 journal.entries[i].part_name = None;
                 journal.entries[i].part_id = None;
+                journal.entries[i].in_place = false;
                 return Err(self.dest_err(&e, "creating a file"));
             }
         };
@@ -985,6 +1069,21 @@ impl Run<'_> {
         let mut hasher = blake3::Hasher::new();
         let mut copied: u64 = 0;
         loop {
+            if self.control.is_paused() && !self.caps.local {
+                // A phone: the file being sent holds its only connection,
+                // so a pause would hold the phone for as long as it lasts.
+                // The file is abandoned (cancelled and deleted) and sent
+                // again from the start on resume (R-M5).
+                drop(out);
+                drop(src);
+                *done_bytes -= copied;
+                if !self.control.wait_while_paused(self.sink) {
+                    return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+                }
+                return self.copy_one(
+                    i, journal, manifest, planned, times, buf, done_bytes, started,
+                );
+            }
             if !self.control.wait_while_paused(self.sink) {
                 return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
             }
@@ -994,38 +1093,49 @@ impl Run<'_> {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(source_error(&e, "reading the source failed")),
             };
+            if copied.saturating_add(n as u64) > src_len {
+                // Growing while it is read; a phone takes only the size
+                // it was told.
+                return Err(QfoError::new(
+                    ErrorCode::E102,
+                    "the source file changed while it was being copied",
+                ));
+            }
             hasher.update(&buf[..n]);
-            out.write_all(&buf[..n])
-                .map_err(|e| self.dest_err(&e, "writing"))?;
+            if let Err(e) = out.write_all(&buf[..n]) {
+                // Abandon the file first: on a phone it holds the only
+                // connection, which the checks below need.
+                drop(out);
+                return Err(self.dest_err(&e, "writing"));
+            }
             copied += n as u64;
             *done_bytes += n as u64;
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             self.sink.emit(Event::Progress {
                 index: i,
                 file_bytes: copied,
-                file_size: meta0.len(),
+                file_size: src_len,
                 bytes_done: self.bytes_before.get() + *done_bytes,
                 bytes_total: plan.total_bytes,
                 bytes_per_sec: (*done_bytes as f64 / elapsed) as u64,
             });
         }
-        out.flush()
-            .and_then(|_| out.sync_all())
-            .map_err(|e| self.dest_err(&e, "saving"))?;
-        drop(out);
-
         // The source must not have changed while it was read (checked on
         // the open handle, so a swapped path cannot fool it).
-        let changed = match src.metadata() {
-            Ok(m) => m.len() != meta0.len() || m.modified().ok() != meta0.modified().ok(),
+        let changed = match src.changed() {
+            Ok(c) => c,
             Err(e) => return Err(source_error(&e, "the source file disappeared")),
         };
-        if changed || copied != meta0.len() {
+        if changed || copied != src_len {
             return Err(QfoError::new(
                 ErrorCode::E102,
                 "the source file changed while it was being copied",
             ));
         }
+        out.flush()
+            .and_then(|_| out.sync_all())
+            .map_err(|e| self.dest_err(&e, "saving"))?;
+        drop(out);
         let hash = hasher.finalize();
 
         // Read back from the device, not the OS cache, where possible (R-H2).
@@ -1047,21 +1157,23 @@ impl Run<'_> {
             read_back = Some(v.read_back);
         }
         if let Some(t) = &times {
-            self.fs
-                .set_times(&part, t)
-                .map_err(|e| self.dest_err(&e, "setting the file time"))?;
+            self.set_times(&part, t)?;
         }
-        self.fs
-            .rename(&part, &target)
-            .map_err(|e| self.dest_err(&e, "renaming"))?;
-        self.fs
-            .sync_dir(dest)
-            .map_err(|e| self.dest_err(&e, "saving the folder"))?;
+        if !in_place {
+            self.fs
+                .rename(&part, &target)
+                .map_err(|e| self.dest_err(&e, "renaming"))?;
+            self.fs
+                .sync_dir(dest)
+                .map_err(|e| self.dest_err(&e, "saving the folder"))?;
+        }
+        self.last_done.set(Some(Instant::now()));
 
         let e = &mut journal.entries[i];
         e.status = EntryStatus::Done;
         e.part_name = None;
         e.part_id = None;
+        e.in_place = false;
         e.hash = Some(hash.to_hex().to_string());
         e.size = copied;
         e.read_back = read_back;
@@ -1072,6 +1184,64 @@ impl Run<'_> {
             verified: self.opts.verify,
             read_back,
         });
+        Ok(())
+    }
+
+    /// Sets a file's times. A phone that turns out not to keep them is
+    /// not an error: from then on files are spaced in time instead (the
+    /// user is told once).
+    fn set_times(&self, path: &Path, t: &Times) -> Result<(), QfoError> {
+        if !self.caps.set_times || !self.times_kept.get() {
+            return Ok(());
+        }
+        match self.fs.set_times(path, t) {
+            Ok(()) => Ok(()),
+            Err(e) if !self.caps.local && e.kind() == io::ErrorKind::Unsupported => {
+                self.times_kept.set(false);
+                self.sink.emit(Event::Notice {
+                    code: ErrorCode::E122,
+                    message: "the phone did not keep the file date QFO set; the next files \
+                              are written a few seconds apart instead"
+                        .to_string(),
+                });
+                Ok(())
+            }
+            Err(e) => Err(self.dest_err(&e, "setting the file time")),
+        }
+    }
+
+    /// The least time between two files finishing, on destinations where
+    /// the device dates files itself (phones).
+    fn spacing(&self) -> Option<Duration> {
+        if self.caps.local {
+            return None;
+        }
+        let dated_by_device =
+            self.plan.method.sets_times() && !(self.caps.set_times && self.times_kept.get());
+        if dated_by_device {
+            Some(self.plan.time_step().max(Duration::from_secs(1)))
+        } else if self.caps.arrival_order {
+            Some(Duration::from_secs(1))
+        } else {
+            None
+        }
+    }
+
+    /// Waits until the next file may start (see [`Run::spacing`]), giving
+    /// up when the transfer is cancelled.
+    fn wait_for_spacing(&self) -> Result<(), QfoError> {
+        let (Some(gap), Some(last)) = (self.spacing(), self.last_done.get()) else {
+            return Ok(());
+        };
+        // A little extra, so two files never share a second.
+        let until = last + gap + Duration::from_millis(50);
+        while Instant::now() < until {
+            if self.control.is_cancelled() {
+                return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
         Ok(())
     }
 
@@ -1099,7 +1269,7 @@ impl Run<'_> {
     fn already_copied(
         &self,
         name: &str,
-        src: &mut std::fs::File,
+        src: &mut dyn SourceRead,
         src_len: u64,
         manifest: &HashMap<String, ManifestEntry>,
         buf: &mut [u8],
@@ -1111,9 +1281,9 @@ impl Run<'_> {
             return Ok(false);
         }
         let src_hash = self
-            .hash(src, buf)
+            .hash(&mut *src, buf)
             .map_err(|e| self.or_cancelled(source_error(&e, "reading the source failed")))?;
-        src.seek(SeekFrom::Start(0))
+        src.rewind()
             .map_err(|e| source_error(&e, "reading the source failed"))?;
         if src_hash.to_hex().as_str() != entry.hash {
             return Ok(false);
@@ -1244,6 +1414,43 @@ impl Run<'_> {
             })
             .collect();
         let text = m3u8(&entries);
+        let err = |e: io::Error| self.dest_err(&e, "writing the playlist");
+        if !self.caps.rename {
+            // A device that cannot rename: written in place, replacing an
+            // earlier playlist of that name (as the rename below does).
+            let target = dest.join(name);
+            if self.fs.exists(&target).unwrap_or(false) {
+                self.fs.remove_file(&target).map_err(err)?;
+            }
+            let mut f = self
+                .fs
+                .create_sized(&target, text.len() as u64, None)
+                .map_err(err)?;
+            let res = f
+                .write_all(text.as_bytes())
+                .and_then(|_| f.flush())
+                .and_then(|_| f.sync_all());
+            drop(f);
+            if let Err(e) = res {
+                let _ = self.fs.remove_file(&target);
+                return Err(err(e));
+            }
+        } else {
+            self.write_playlist_renamed(name, &text)?;
+        }
+        self.sink.emit(Event::PlaylistWritten {
+            name: name.to_string(),
+        });
+        Ok((
+            name.to_string(),
+            text.len() as u64,
+            blake3::hash(text.as_bytes()).to_hex().to_string(),
+        ))
+    }
+
+    /// Writes the playlist as `<name>.qfo-part` and renames it into place.
+    fn write_playlist_renamed(&self, name: &str, text: &str) -> Result<(), QfoError> {
+        let dest = &self.plan.dest_dir;
         let part = dest.join(format!("{name}{PART_SUFFIX}"));
         let err = |e: io::Error| self.dest_err(&e, "writing the playlist");
         if self.fs.exists(&part).unwrap_or(false) {
@@ -1252,7 +1459,10 @@ impl Run<'_> {
                 format!("a temporary file '{name}{PART_SUFFIX}' is in the way"),
             ));
         }
-        let mut f = self.fs.create_new(&part).map_err(err)?;
+        let mut f = self
+            .fs
+            .create_sized(&part, text.len() as u64, None)
+            .map_err(err)?;
         let res = f
             .write_all(text.as_bytes())
             .and_then(|_| f.flush())
@@ -1267,14 +1477,7 @@ impl Run<'_> {
             return Err(err(e));
         }
         let _ = self.fs.sync_dir(dest);
-        self.sink.emit(Event::PlaylistWritten {
-            name: name.to_string(),
-        });
-        Ok((
-            name.to_string(),
-            text.len() as u64,
-            blake3::hash(text.as_bytes()).to_hex().to_string(),
-        ))
+        Ok(())
     }
 }
 

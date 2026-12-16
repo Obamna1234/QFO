@@ -17,8 +17,25 @@ use tauri::{DragDropEvent, Emitter, Manager, RunEvent, WindowEvent};
 /// How often the drive list is refreshed.
 const VOLUME_POLL: Duration = Duration::from_secs(2);
 
-/// Keeps the drive watcher alive for the app's lifetime.
-struct Watcher(#[allow(dead_code)] qfo_devices::VolumeWatch);
+/// Keeps the drive and phone watchers alive for the app's lifetime.
+struct Watcher(#[allow(dead_code)] Vec<qfo_devices::VolumeWatch>);
+
+/// How phones are reached on this system: Windows Portable Devices on
+/// Windows, QFO's own MTP client over USB on macOS and Linux.
+fn phone_backend() -> Option<Arc<dyn qfo_devices::phone::PhoneBackend>> {
+    #[cfg(windows)]
+    {
+        Some(Arc::new(qfo_devices::phone::wpd::WpdBackend::new()))
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        Some(Arc::new(qfo_devices::phone::usb::UsbBackend::default()))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
 
 fn main() {
     tauri::Builder::default()
@@ -32,11 +49,30 @@ fn main() {
                 let _ = handle.emit(name, payload);
             });
             let session_dir = app.path().app_data_dir()?.join("session");
-            let state = Arc::new(App::new(journal_dir, emit).with_session_dir(session_dir));
+            // Phone keys are salted per installation (before any phone is
+            // seen).
+            qfo_core::phonepath::set_install_salt(app::install_salt(&app.path().app_data_dir()?));
+            let asker = app.handle().clone();
+            let mut state = App::new(journal_dir, emit)
+                .with_session_dir(session_dir)
+                .with_confirm(Arc::new(move |c| commands::confirm_natively(&asker, c)));
+            let phones = phone_backend();
+            if let Some(b) = &phones {
+                state = state.with_phones(Arc::clone(b));
+            }
+            let state = Arc::new(state);
             let watched = Arc::clone(&state);
-            let watch = qfo_devices::watch_volumes(VOLUME_POLL, move |v| watched.set_volumes(v));
+            let mut watches = vec![qfo_devices::watch_volumes(VOLUME_POLL, move |v| {
+                watched.set_volumes(v)
+            })];
+            if let Some(b) = phones {
+                let watched = Arc::clone(&state);
+                watches.push(qfo_devices::watch_phones(VOLUME_POLL, b, move |p| {
+                    watched.set_phones(p)
+                }));
+            }
             app.manage(state);
-            app.manage(Watcher(watch));
+            app.manage(Watcher(watches));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -89,6 +125,11 @@ fn main() {
             commands::choose_destination,
             commands::destination,
             commands::list_volumes,
+            commands::phone_browse,
+            commands::phone_create_folder,
+            commands::phone_add,
+            commands::phone_add_stop,
+            commands::phone_set_destination,
             commands::plan_transfer,
             commands::start_transfer,
             commands::retry_transfer,

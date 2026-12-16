@@ -483,6 +483,10 @@ impl Queue {
             .map_err(|e| queue_error(format!("cannot read the queue file: {e}")))?;
         let q = Self::from_json(&bytes)?;
         for t in &q.tracks {
+            if crate::phonepath::is_phone_path(&t.path) {
+                // Checked when it is planned, if the phone is connected.
+                continue;
+            }
             places.check(&t.path, "The queue file lists a file that")?;
             check_source_file(&t.path)?;
         }
@@ -528,6 +532,13 @@ fn check_source_file(path: &Path) -> Result<(), QfoError> {
 }
 
 fn validate_path(p: &Path) -> Result<(), QfoError> {
+    if crate::phonepath::has_phone_scheme(p) {
+        // A file on a phone: a well-formed phone path to an audio file.
+        if !crate::phonepath::is_phone_path(p) || !crate::audio::has_audio_extension(p) {
+            return Err(queue_error("the queue file contains an invalid phone path"));
+        }
+        return Ok(());
+    }
     if !p.is_absolute() {
         return Err(queue_error(
             "the queue file contains a path that is not absolute",

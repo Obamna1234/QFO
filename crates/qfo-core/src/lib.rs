@@ -25,6 +25,7 @@ pub mod fsinfo;
 pub mod journal;
 pub mod manifest;
 pub mod naming;
+pub mod phonepath;
 pub mod plan;
 pub mod queue;
 pub mod scan;

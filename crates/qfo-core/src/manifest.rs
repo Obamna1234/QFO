@@ -92,10 +92,7 @@ impl Manifest {
             return Err(bad("the manifest is too large"));
         }
         let m: Manifest = serde_json::from_slice(bytes).map_err(|e| bad(&e.to_string()))?;
-        if m.version != MANIFEST_VERSION
-            || !m.dest_dir.is_absolute()
-            || !crate::fsinfo::is_local_path(&m.dest_dir)
-        {
+        if m.version != MANIFEST_VERSION || !crate::phonepath::is_valid_location(&m.dest_dir) {
             return Err(bad("unsupported manifest"));
         }
         // Names are joined to the destination folder and may be deleted:

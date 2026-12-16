@@ -24,7 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Which file a path pointed to when it was scanned: device and inode on
@@ -159,6 +159,84 @@ pub fn open_source(
         }
     }
     Ok((file, id))
+}
+
+// ------------------------------------------------------- source readers
+
+/// An open source file, as the transfer engine reads it: from a drive on
+/// this computer ([`LocalSource`]) or from a phone (`qfo-devices`).
+pub trait SourceRead: Read + Send {
+    /// The file's size when it was opened.
+    fn size(&self) -> u64;
+    /// Starts reading from the beginning again.
+    fn rewind(&mut self) -> io::Result<()>;
+    /// Whether the file's size or modification time differ from when it
+    /// was opened (checked on the open handle where the platform allows).
+    fn changed(&self) -> io::Result<bool>;
+}
+
+/// Where source files are read from. Implemented for this computer's
+/// drives by [`LocalSource`]; the app routes phone paths to a phone.
+pub trait SourceFs: Send + Sync {
+    /// Opens `path` for reading, refusing links, non-regular files and,
+    /// if `expected` is given, any other file than that one.
+    fn open(
+        &self,
+        path: &Path,
+        expected: Option<&SourceId>,
+    ) -> Result<Box<dyn SourceRead>, SourceError>;
+
+    /// Whether `a` and `b` are the same place (for "copied onto itself").
+    fn same_place(&self, a: &Path, b: &Path) -> bool {
+        crate::phonepath::same_location(a, b)
+    }
+}
+
+/// Source files on this computer's drives, opened with [`open_source`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalSource;
+
+struct LocalFile {
+    file: File,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Read for LocalFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl SourceRead for LocalFile {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn rewind(&mut self) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(0)).map(|_| ())
+    }
+
+    fn changed(&self) -> io::Result<bool> {
+        let m = self.file.metadata()?;
+        Ok(m.len() != self.len || m.modified().ok() != self.modified)
+    }
+}
+
+impl SourceFs for LocalSource {
+    fn open(
+        &self,
+        path: &Path,
+        expected: Option<&SourceId>,
+    ) -> Result<Box<dyn SourceRead>, SourceError> {
+        let (file, _) = open_source(path, expected)?;
+        let meta = file.metadata()?;
+        Ok(Box::new(LocalFile {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            file,
+        }))
+    }
 }
 
 /// The identity of an open file (volume serial and file index) and whether

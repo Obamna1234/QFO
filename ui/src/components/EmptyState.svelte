@@ -7,6 +7,7 @@
 
   function meta(v: Volume): string {
     if (v.kind === "home") return "Your Music folder";
+    if (v.kind === "phone") return v.problem ? v.problem.message : `Phone (MTP) · ${bytes(v.free_bytes)} free`;
     const fs = fsLabel(v.fs);
     return `${fs ? `${fs} · ` : ""}${bytes(v.total_bytes - v.free_bytes)} used`;
   }

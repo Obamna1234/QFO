@@ -6,6 +6,7 @@
 //! since the last call (finding R10: the shown free space went stale), not
 //! for every small change.
 
+use crate::phone::{PhoneBackend, PhoneInfo};
 use crate::volumes::{list_volumes, Volume};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -106,6 +107,75 @@ pub fn watch_with(
     VolumeWatch { stop, thread }
 }
 
+/// Whether a new phone list is worth reporting: phones came or went,
+/// changed state or storages, or free space moved by more than 1%.
+pub fn phones_worth_reporting(last: &[PhoneInfo], now: &[PhoneInfo]) -> bool {
+    let shape = |l: &[PhoneInfo]| {
+        let mut v: Vec<_> = l
+            .iter()
+            .map(|p| {
+                let st: Vec<_> = p
+                    .storages
+                    .iter()
+                    .map(|s| (s.key.clone(), s.description.clone(), s.total_bytes))
+                    .collect();
+                (p.key.clone(), p.name.clone(), p.state, st)
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    };
+    if shape(last) != shape(now) {
+        return true;
+    }
+    now.iter()
+        .flat_map(|p| p.storages.iter().map(move |s| (p, s)))
+        .any(|(p, s)| {
+            last.iter()
+                .find(|l| l.key == p.key)
+                .and_then(|l| l.storages.iter().find(|o| o.key == s.key))
+                .is_some_and(|o| {
+                    let moved = o.free_bytes.abs_diff(s.free_bytes);
+                    moved > 0 && moved.saturating_mul(100) > s.total_bytes.max(1)
+                })
+        })
+}
+
+/// Watches the phones a backend sees, every `interval` (polling the
+/// device list: no hot-plug socket). `on_change` is called once at the
+/// start and then whenever [`phones_worth_reporting`] says so.
+pub fn watch_phones(
+    interval: Duration,
+    backend: Arc<dyn PhoneBackend>,
+    mut on_change: impl FnMut(Vec<PhoneInfo>) + Send + 'static,
+) -> VolumeWatch {
+    let stop = Arc::new((AtomicBool::new(false), Mutex::new(()), Condvar::new()));
+    let s = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("qfo-phone-watch".into())
+        .spawn(move || {
+            let mut last: Option<Vec<PhoneInfo>> = None;
+            let (flag, lock, cv) = &*s;
+            while !flag.load(Ordering::SeqCst) {
+                let now = backend.devices();
+                if last
+                    .as_ref()
+                    .is_none_or(|l| phones_worth_reporting(l, &now))
+                {
+                    last = Some(now.clone());
+                    on_change(now);
+                }
+                let Ok(g) = lock.lock() else { break };
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = cv.wait_timeout(g, interval);
+            }
+        })
+        .ok();
+    VolumeWatch { stop, thread }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +258,28 @@ mod tests {
         let start = std::time::Instant::now();
         drop(w);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn phones_plugged_in_locked_and_unplugged_are_reported() {
+        use crate::phone::mock::MockPhone;
+        use crate::phone::PhoneState;
+        let phone = MockPhone::new();
+        let backend: Arc<dyn PhoneBackend> = Arc::new(phone.clone());
+        let (tx, rx) = mpsc::channel();
+        let w = watch_phones(Duration::from_millis(5), backend, move |v| {
+            let _ = tx.send(v);
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(next().is_empty());
+        let key = phone.add_galaxy();
+        let v = next();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].state, PhoneState::Ready);
+        phone.set_state(&key, PhoneState::Locked);
+        assert_eq!(next()[0].state, PhoneState::Locked);
+        phone.unplug(&key);
+        assert!(next().is_empty());
+        w.stop();
     }
 }

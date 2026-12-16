@@ -75,7 +75,28 @@ const BANNED_SOURCE_PATTERNS: &[&str] = &[
     "UnixStream",
     "UnixListener",
     "UnixDatagram",
+    // Raw sockets of any kind, e.g. netlink (device hot-plug events).
+    "libc::socket",
+    "AF_NETLINK",
+    // nusb's hot-plug watcher opens a netlink socket on Linux; phones are
+    // found by polling the USB device list instead.
+    "watch_devices",
+    "nusb::hotplug",
+    // Sockets through other crates, and their constants (finding SL4).
+    "NETLINK",
+    "SOCK_RAW",
+    "SOCK_STREAM",
+    "SOCK_DGRAM",
+    "SOCK_SEQPACKET",
+    "rustix::net",
+    "nix::sys::socket",
+    "socketpair",
 ];
+
+/// Identifier prefixes that must not appear in QFO's own Rust source:
+/// address and protocol families of every kind (`AF_INET`, `PF_NETLINK`,
+/// `PF_PACKET`...), whichever crate they come from.
+const BANNED_IDENT_PREFIXES: &[&str] = &["AF_", "PF_"];
 
 /// tokio features that pull in networking.
 const BANNED_TOKIO_FEATURES: &[&str] = &["net", "full"];
@@ -265,6 +286,38 @@ fn banned_direct_deps(lock: &str) -> Vec<String> {
     found
 }
 
+/// The identifiers in `line`, with the text before and after each.
+fn idents(line: &str) -> Vec<(&str, &str, &str)> {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in line
+        .char_indices()
+        .chain(std::iter::once((line.len(), ' ')))
+    {
+        match (start, is_ident(c)) {
+            (None, true) => start = Some(i),
+            (Some(s), false) => {
+                out.push((&line[..s], &line[s..i], &line[i..]));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the identifier `socket` here is the socket function being
+/// called, imported or renamed (not the word in a comment).
+fn is_socket_use(before: &str, after: &str) -> bool {
+    let before = before.trim_end();
+    let after = after.trim_start();
+    before.ends_with("::")
+        || before.ends_with('{')
+        || after.starts_with(['(', ',', '}', ';'])
+        || after.starts_with("as ")
+}
+
 /// `file:line: pattern` for every banned networking API in `text`.
 fn network_api_hits(label: &str, text: &str) -> Vec<String> {
     let mut hits = Vec::new();
@@ -273,6 +326,21 @@ fn network_api_hits(label: &str, text: &str) -> Vec<String> {
             if line.contains(pat) {
                 hits.push(format!("{label}:{}: {pat}", i + 1));
             }
+        }
+        for (before, id, after) in idents(line) {
+            if let Some(p) = BANNED_IDENT_PREFIXES.iter().find(|p| id.starts_with(*p)) {
+                hits.push(format!("{label}:{}: {p}*", i + 1));
+            }
+            if id == "socket" && is_socket_use(before, after) {
+                hits.push(format!("{label}:{}: socket", i + 1));
+            }
+        }
+    }
+    // A path split over lines (`nusb::` then `watch_devices` on the next).
+    let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    for pat in BANNED_SOURCE_PATTERNS.iter().chain(&["socket("]) {
+        if squashed.contains(pat) && !text.lines().any(|l| l.contains(pat)) {
+            hits.push(format!("{label}: {pat} (split over lines)"));
         }
     }
     hits
@@ -892,6 +960,47 @@ fn guard_detects_networking_apis_in_source() {
         vec!["planted.rs:2: std::net", "planted.rs:2: TcpStream"]
     );
     assert!(network_api_hits("ok.rs", "use std::fs;\n").is_empty());
+}
+
+/// SL4: sockets opened through libc, rustix or nix, any address family,
+/// and paths split over lines are caught too; the word in a comment is
+/// not.
+#[test]
+fn guard_detects_raw_sockets_and_split_paths() {
+    // Built at runtime so this file holds no literal banned API.
+    let pf = format!("{}_{}", "PF", "NETLINK");
+    let planted = [
+        format!("use libc::{{{}, {pf}, SOCK_{}}};", "socket", "RAW"),
+        format!("let fd = unsafe {{ {}({pf}, 3, 15) }};", "socket"),
+        format!("let a = libc::{}_{};", "AF", "INET6"),
+        format!("let b = {}_{};", "PF", "PACKET"),
+        format!("use rustix::{}::bind;", "net"),
+        format!("use nix::sys::{}::connect;", "socket"),
+        format!("use libc::{{{} as open_it}};", "socket"),
+        format!("let _ = nusb::\n    {}_{}();", "watch", "devices"),
+        format!("let _ = std::\n{}::Ipv4Addr::LOCALHOST;", "net"),
+    ];
+    for p in &planted {
+        assert!(
+            !network_api_hits("planted.rs", p).is_empty(),
+            "not caught: {p}"
+        );
+    }
+    let std_split = network_api_hits("planted.rs", &planted[8]);
+    assert!(
+        std_split.iter().any(|h| h.contains("split over lines")),
+        "{std_split:?}"
+    );
+    // Prose about sockets, and identifiers that merely contain AF_ or
+    // PF_, are fine.
+    for ok in [
+        "// device lists come from polling: no netlink socket.",
+        "/// a folder, FIFO, device or socket).",
+        "let LEAF_COUNT = 3; let MY_PF_X = 1;",
+        "fn sockets_are_closed() {}",
+    ] {
+        assert!(network_api_hits("ok.rs", ok).is_empty(), "{ok}");
+    }
 }
 
 #[test]
