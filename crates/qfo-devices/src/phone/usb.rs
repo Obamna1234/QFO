@@ -93,42 +93,146 @@ fn storage_id(key: &str) -> io::Result<u32> {
     u32::from_str_radix(key, 16).map_err(|_| io::Error::new(io::ErrorKind::NotFound, "bad storage"))
 }
 
+// ----------------------------------------------------------- transport
+
+/// The USB side of an MTP session: the interface's two bulk pipes and the
+/// still-image class requests on its control pipe. [`NusbTransport`] is the
+/// real one; tests use a fake phone that speaks MTP from memory.
+pub(crate) trait Transport: Send {
+    /// Sends bytes on the bulk OUT pipe (buffered).
+    fn write(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Ends the message being sent (a short or zero-length packet).
+    fn end_message(&mut self) -> io::Result<()>;
+    /// Appends what arrives on the bulk IN pipe up to the end of a short
+    /// packet, stopping once `out` holds more than `cap` bytes.
+    fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()>;
+    /// How long one read or write may wait.
+    fn set_timeout(&mut self, t: Duration);
+}
+
+/// The real transport: a claimed interface, through `nusb`.
+struct NusbTransport {
+    interface: nusb::Interface,
+    ep_in: u8,
+    ep_out: u8,
+    reader: Option<nusb::io::EndpointRead<Bulk>>,
+    writer: Option<nusb::io::EndpointWrite<Bulk>>,
+    timeout: Duration,
+}
+
+impl NusbTransport {
+    fn open(dev: &nusb::DeviceInfo, port: &MtpPort) -> io::Result<NusbTransport> {
+        let device = dev.open().wait().map_err(io::Error::from)?;
+        let interface = device
+            .claim_interface(port.iface)
+            .wait()
+            .map_err(io::Error::from)?;
+        let mut t = NusbTransport {
+            interface,
+            ep_in: port.ep_in,
+            ep_out: port.ep_out,
+            reader: None,
+            writer: None,
+            timeout: IO_TIMEOUT,
+        };
+        t.open_pipes()?;
+        Ok(t)
+    }
+
+    fn open_pipes(&mut self) -> io::Result<()> {
+        self.reader = Some(
+            self.interface
+                .endpoint::<Bulk, In>(self.ep_in)
+                .map_err(io::Error::from)?
+                .reader(TRANSFER_SIZE)
+                .with_num_transfers(2)
+                .with_read_timeout(self.timeout),
+        );
+        self.writer = Some(
+            self.interface
+                .endpoint::<Bulk, Out>(self.ep_out)
+                .map_err(io::Error::from)?
+                .writer(TRANSFER_SIZE)
+                .with_num_transfers(4)
+                .with_write_timeout(self.timeout),
+        );
+        Ok(())
+    }
+
+    fn reader(&mut self) -> io::Result<&mut nusb::io::EndpointRead<Bulk>> {
+        self.reader.as_mut().ok_or_else(not_connected)
+    }
+
+    fn writer(&mut self) -> io::Result<&mut nusb::io::EndpointWrite<Bulk>> {
+        self.writer.as_mut().ok_or_else(not_connected)
+    }
+}
+
+impl Transport for NusbTransport {
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.writer()?.write_all(data).map_err(usb_err)
+    }
+
+    fn end_message(&mut self) -> io::Result<()> {
+        self.writer()?.flush_end().map_err(usb_err)
+    }
+
+    fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()> {
+        let mut msg = self.reader()?.until_short_packet();
+        (&mut msg)
+            .take(cap as u64 + 1 - (out.len() as u64).min(cap as u64 + 1))
+            .read_to_end(out)
+            .map_err(usb_err)?;
+        if out.len() <= cap {
+            msg.consume_end()
+                .map_err(|_| protocol_error("no end of message"))?;
+        }
+        Ok(())
+    }
+
+    fn set_timeout(&mut self, t: Duration) {
+        self.timeout = t;
+        if let Some(r) = self.reader.as_mut() {
+            r.set_read_timeout(t);
+        }
+        if let Some(w) = self.writer.as_mut() {
+            w.set_write_timeout(t);
+        }
+    }
+}
+
 // ------------------------------------------------------------- session
+
+/// Time limits of a session (shorter in tests).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// How long one USB transfer may take before the phone counts as gone.
+    pub io_timeout: Duration,
+    /// How long a request waits for a file being sent to finish.
+    pub wait_for_session: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            io_timeout: IO_TIMEOUT,
+            wait_for_session: WAIT_FOR_SESSION,
+        }
+    }
+}
 
 /// An open MTP session on a claimed interface.
 struct Session {
-    /// Held so the claim lasts as long as the session.
-    _interface: nusb::Interface,
-    reader: nusb::io::EndpointRead<Bulk>,
-    writer: nusb::io::EndpointWrite<Bulk>,
+    io: Box<dyn Transport>,
     transaction: u32,
 }
 
 impl Session {
-    fn open(dev: &nusb::DeviceInfo, iface: u8, ep_in: u8, ep_out: u8) -> io::Result<Session> {
-        let device = dev.open().wait().map_err(io::Error::from)?;
-        let interface = device
-            .claim_interface(iface)
-            .wait()
-            .map_err(io::Error::from)?;
-        let reader = interface
-            .endpoint::<Bulk, In>(ep_in)
-            .map_err(io::Error::from)?
-            .reader(TRANSFER_SIZE)
-            .with_num_transfers(2)
-            .with_read_timeout(IO_TIMEOUT);
-        let writer = interface
-            .endpoint::<Bulk, Out>(ep_out)
-            .map_err(io::Error::from)?
-            .writer(TRANSFER_SIZE)
-            .with_num_transfers(4)
-            .with_write_timeout(IO_TIMEOUT);
-        let mut s = Session {
-            _interface: interface,
-            reader,
-            writer,
-            transaction: 0,
-        };
+    /// Opens a session over a transport (closing one an earlier run left
+    /// open).
+    fn open(io: Box<dyn Transport>, limits: Limits) -> io::Result<Session> {
+        let mut s = Session { io, transaction: 0 };
+        s.io.set_timeout(limits.io_timeout);
         let r = s.transact(ptp::OP_OPEN_SESSION, &[1], None, 0)?.0;
         match r.code {
             ptp::RC_OK => {}
@@ -153,37 +257,20 @@ impl Session {
     }
 
     fn send_message(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes).map_err(usb_err)?;
-        self.writer.flush_end().map_err(usb_err)
+        self.io.write(bytes)?;
+        self.io.end_message()
     }
 
     /// Reads one container (up to a short packet), at most `cap` bytes.
     fn read_message(&mut self, cap: usize) -> io::Result<Vec<u8>> {
-        let mut msg = self.reader.until_short_packet();
         let mut v = Vec::new();
-        (&mut msg)
-            .take(cap as u64 + 1)
-            .read_to_end(&mut v)
-            .map_err(usb_err)?;
+        self.io.read_to_short(&mut v, cap)?;
         if v.len() > cap {
-            // Too long: read the rest away (bounded), then refuse.
-            let mut scratch = vec![0u8; 64 * 1024];
-            let mut left: u64 = 256 * 1024 * 1024;
-            loop {
-                let n = msg.read(&mut scratch).map_err(usb_err)?;
-                if n == 0 || left < n as u64 {
-                    break;
-                }
-                left -= n as u64;
-            }
-            let _ = msg.consume_end();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the phone sent more data than expected",
             ));
         }
-        msg.consume_end()
-            .map_err(|_| protocol_error("no end of message"))?;
         Ok(v)
     }
 
@@ -304,6 +391,7 @@ struct Conn {
     info: Mutex<PhoneInfo>,
     caps: PhoneCaps,
     partial64: bool,
+    limits: Limits,
 }
 
 impl Conn {
@@ -314,7 +402,7 @@ impl Conn {
 
     /// Waits for the session (while a file is sent) and takes it.
     fn checkout(&self) -> io::Result<Session> {
-        let until = Instant::now() + WAIT_FOR_SESSION;
+        let until = Instant::now() + self.limits.wait_for_session;
         let mut g = self.slot.lock().map_err(|_| not_connected())?;
         loop {
             if self.dead.load(Ordering::SeqCst) {
@@ -352,6 +440,69 @@ impl Conn {
             _ => self.checkin(s),
         }
         r
+    }
+}
+
+impl Conn {
+    /// Starts a session over a transport and asks the phone what it is
+    /// and what it can do.
+    fn start(io: Box<dyn Transport>, limits: Limits, key: &str) -> Result<Conn, PhoneState> {
+        let mut s = Session::open(io, limits).map_err(|e| state_for_open_error(&e))?;
+        let Ok(di) = s.device_info() else {
+            return Err(PhoneState::Failed);
+        };
+        let friendly = if di.device_props.contains(&ptp::DPC_DEVICE_FRIENDLY_NAME) {
+            s.ok(
+                ptp::OP_GET_DEVICE_PROP_VALUE,
+                &[u32::from(ptp::DPC_DEVICE_FRIENDLY_NAME)],
+                None,
+                1024,
+            )
+            .ok()
+            .and_then(|(_, d)| ptp::Reader::new(&d).string().ok())
+        } else {
+            None
+        };
+        let can_set = di.supports(ptp::OP_SET_OBJECT_PROP_VALUE)
+            && di.supports(ptp::OP_GET_OBJECT_PROP_DESC)
+            && s.ok(
+                ptp::OP_GET_OBJECT_PROP_DESC,
+                &[
+                    u32::from(ptp::OPC_DATE_MODIFIED),
+                    u32::from(ptp::OF_UNDEFINED),
+                ],
+                None,
+                4096,
+            )
+            .ok()
+            .and_then(|(_, d)| ptp::prop_desc_settable(&d, ptp::OPC_DATE_MODIFIED).ok())
+            .unwrap_or(false);
+        let partial64 = di.supports(0x95C1);
+        let caps = PhoneCaps {
+            // Android sets a new file's date from the one sent with it;
+            // QFO checks after every file and falls back if not.
+            mtime_on_create: true,
+            can_set_mtime: can_set,
+            arrival_order: true,
+            max_file_size: Some(u64::from(u32::MAX) - 1),
+        };
+        let info = PhoneInfo {
+            key: key.to_string(),
+            name: super::display_name(friendly.as_deref(), &di.manufacturer, &di.model),
+            manufacturer: qfo_core::naming::clean_line(&di.manufacturer, 60),
+            model: qfo_core::naming::clean_line(&di.model, 60),
+            state: PhoneState::Locked,
+            storages: Vec::new(),
+        };
+        Ok(Conn {
+            slot: Mutex::new(Some(s)),
+            cv: Condvar::new(),
+            dead: AtomicBool::new(false),
+            info: Mutex::new(info),
+            caps,
+            partial64,
+            limits,
+        })
     }
 }
 
@@ -464,6 +615,29 @@ impl UsbBackend {
         UsbBackend::default()
     }
 
+    /// Starts a session over any transport and adds the phone as `key`
+    /// (tests: a fake phone).
+    #[cfg(test)]
+    pub(crate) fn attach(
+        &self,
+        key: &str,
+        io: Box<dyn Transport>,
+        limits: Limits,
+    ) -> Result<(), PhoneState> {
+        let c = Arc::new(Conn::start(io, limits, key)?);
+        if let Ok(mut m) = self.conns.lock() {
+            m.insert(key.to_string(), c);
+        }
+        Ok(())
+    }
+
+    /// A phone's information and storages, as [`PhoneBackend::devices`]
+    /// gives them (tests: without listing USB devices).
+    #[cfg(test)]
+    pub(crate) fn refreshed(&self, key: &str) -> io::Result<PhoneInfo> {
+        Ok(Self::refresh(&*self.conn(key)?))
+    }
+
     fn conn(&self, key: &str) -> io::Result<Arc<Conn>> {
         let c = self
             .conns
@@ -502,64 +676,13 @@ impl UsbBackend {
             return Err(failed(PhoneState::Failed));
         };
         drop(device);
-        let mut s = match Session::open(dev, port.iface, port.ep_in, port.ep_out) {
-            Ok(s) => s,
+        let io = match NusbTransport::open(dev, &port) {
+            Ok(t) => t,
             Err(e) => return Err(failed(state_for_open_error(&e))),
         };
-        let Ok(di) = s.device_info() else {
-            return Err(failed(PhoneState::Failed));
-        };
-        let friendly = if di.device_props.contains(&ptp::DPC_DEVICE_FRIENDLY_NAME) {
-            s.ok(
-                ptp::OP_GET_DEVICE_PROP_VALUE,
-                &[u32::from(ptp::DPC_DEVICE_FRIENDLY_NAME)],
-                None,
-                1024,
-            )
-            .ok()
-            .and_then(|(_, d)| ptp::Reader::new(&d).string().ok())
-        } else {
-            None
-        };
-        let can_set = di.supports(ptp::OP_SET_OBJECT_PROP_VALUE)
-            && di.supports(ptp::OP_GET_OBJECT_PROP_DESC)
-            && s.ok(
-                ptp::OP_GET_OBJECT_PROP_DESC,
-                &[
-                    u32::from(ptp::OPC_DATE_MODIFIED),
-                    u32::from(ptp::OF_UNDEFINED),
-                ],
-                None,
-                4096,
-            )
-            .ok()
-            .and_then(|(_, d)| ptp::prop_desc_settable(&d, ptp::OPC_DATE_MODIFIED).ok())
-            .unwrap_or(false);
-        let partial64 = di.supports(0x95C1);
-        let caps = PhoneCaps {
-            // Android sets a new file's date from the one sent with it;
-            // QFO checks after every file and falls back if not.
-            mtime_on_create: true,
-            can_set_mtime: can_set,
-            arrival_order: true,
-            max_file_size: Some(u64::from(u32::MAX) - 1),
-        };
-        let info = PhoneInfo {
-            key: key.to_string(),
-            name: super::display_name(friendly.as_deref(), &di.manufacturer, &di.model),
-            manufacturer: qfo_core::naming::clean_line(&di.manufacturer, 60),
-            model: qfo_core::naming::clean_line(&di.model, 60),
-            state: PhoneState::Locked,
-            storages: Vec::new(),
-        };
-        Ok(Arc::new(Conn {
-            slot: Mutex::new(Some(s)),
-            cv: Condvar::new(),
-            dead: AtomicBool::new(false),
-            info: Mutex::new(info),
-            caps,
-            partial64,
-        }))
+        Conn::start(Box::new(io), Limits::default(), key)
+            .map(Arc::new)
+            .map_err(failed)
     }
 
     /// Asks a connected phone for its storages (skipped while a file is
@@ -793,9 +916,7 @@ impl PhoneBackend for UsbBackend {
                 .ok_or_else(|| protocol_error("no file id"))?;
             let tid = s.next_transaction();
             s.send_message(&ptp::command(ptp::OP_SEND_OBJECT, tid, &[]))?;
-            s.writer
-                .write_all(&ptp::data_header(ptp::OP_SEND_OBJECT, tid, size))
-                .map_err(usb_err)?;
+            s.io.write(&ptp::data_header(ptp::OP_SEND_OBJECT, tid, size))?;
             Ok((h, tid))
         })();
         match started {
@@ -920,7 +1041,7 @@ impl Upload for UsbUpload {
             ));
         }
         let s = self.session.as_mut().ok_or_else(not_connected)?;
-        match s.writer.write_all(data).map_err(usb_err) {
+        match s.io.write(data) {
             Ok(()) => {
                 self.left -= data.len() as u64;
                 Ok(())
@@ -938,11 +1059,7 @@ impl Upload for UsbUpload {
         }
         let tid = self.tid;
         let mut s = self.session.take().ok_or_else(not_connected)?;
-        let r = s
-            .writer
-            .flush_end()
-            .map_err(usb_err)
-            .and_then(|_| s.read_response(tid));
+        let r = s.io.end_message().and_then(|_| s.read_response(tid));
         match r {
             Ok(r) if r.code == ptp::RC_OK => {
                 self.conn.checkin(s);
@@ -979,11 +1096,11 @@ impl Drop for UsbUpload {
         let mut res = Ok(());
         while left > 0 && res.is_ok() {
             let n = (left as usize).min(zeros.len());
-            res = s.writer.write_all(&zeros[..n]).map_err(usb_err);
+            res = s.io.write(&zeros[..n]);
             left -= n as u64;
         }
         let res = res
-            .and_then(|_| s.writer.flush_end().map_err(usb_err))
+            .and_then(|_| s.io.end_message())
             .and_then(|_| s.read_response(self.tid))
             .and_then(|_| s.ok(ptp::OP_DELETE_OBJECT, &[self.handle, 0], None, 0));
         match res {
@@ -992,3 +1109,11 @@ impl Drop for UsbUpload {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "usb_fake.rs"]
+pub(crate) mod fake;
+
+#[cfg(test)]
+#[path = "usb_tests.rs"]
+mod tests;

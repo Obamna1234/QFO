@@ -1068,8 +1068,12 @@ impl Run<'_> {
                 ));
             }
             hasher.update(&buf[..n]);
-            out.write_all(&buf[..n])
-                .map_err(|e| self.dest_err(&e, "writing"))?;
+            if let Err(e) = out.write_all(&buf[..n]) {
+                // Abandon the file first: on a phone it holds the only
+                // connection, which the checks below need.
+                drop(out);
+                return Err(self.dest_err(&e, "writing"));
+            }
             copied += n as u64;
             *done_bytes += n as u64;
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
