@@ -8,7 +8,7 @@ use qfo_core::transfer::ConflictPolicy;
 use qfo_devices::{Volume, VolumeKind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 const MP3: &[u8] = include_bytes!("../../crates/qfo-core/tests/fixtures/tiny.mp3");
@@ -225,15 +225,26 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     let (tx, rx) = mpsc::channel::<serde_json::Value>();
     let tx = Mutex::new(tx);
     let e = Arc::clone(&events);
+    // R2: when the end event arrives, the app must already accept a new
+    // start: the event carries what status() said at that moment.
+    let me: Arc<OnceLock<Weak<App>>> = Arc::default();
+    let me2 = Arc::clone(&me);
     let emit: Emit = Arc::new(move |name, v| {
         if name == EV_TRANSFER_END {
-            let _ = tx.lock().unwrap().send(v.clone());
+            let mut v = v.clone();
+            let running = me2
+                .get()
+                .and_then(Weak::upgrade)
+                .map(|a| a.status().running);
+            v["running_at_end"] = serde_json::json!(running);
+            let _ = tx.lock().unwrap().send(v);
         }
         e.lock().unwrap().push((name.to_string(), v));
     });
     let journal = t.path().join("journal");
     std::fs::create_dir_all(&journal).unwrap();
     let app = Arc::new(App::new(journal, emit));
+    me.set(Arc::downgrade(&app)).unwrap();
     let src = music(t.path(), "src", &["one", "two", "three"]);
     let dest = t.path().join("dest");
     std::fs::create_dir_all(&dest).unwrap();
@@ -253,6 +264,7 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     assert_eq!(info.files[0].name, plan.examples[0]);
     let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["running_at_end"], false, "{end}");
     assert_eq!(end["copied"], 3);
     assert_eq!(end["verify"]["ok"], true);
     let mut names: Vec<String> = std::fs::read_dir(&dest)
@@ -266,19 +278,14 @@ fn a_transfer_runs_end_to_end_and_verifies() {
         .unwrap()
         .iter()
         .any(|(n, v)| n == EV_TRANSFER && v["event"] == "file_done"));
-    // Wait for the run to finish its bookkeeping, then verify again.
-    for _ in 0..200 {
-        if !app.status().running {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // No waiting: right after the end event, verify and start again.
     assert!(!app.status().running);
     assert!(app.verify().unwrap().ok);
     // Resume after a finished run simply finds nothing left to copy.
     app.resume_after_stop().unwrap();
     let again = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_ne!(again["outcome"], "failed", "{again}");
+    assert_eq!(again["running_at_end"], false, "{again}");
 }
 
 #[test]

@@ -540,8 +540,8 @@ impl App {
         std::thread::Builder::new()
             .name("qfo-transfer".into())
             .spawn(move || {
-                let _busy = Busy(&me.busy);
-                me.run(p, req, control)
+                let busy = Busy(&me.busy);
+                me.run(p, req, control, busy)
             })
             .map_err(|e| {
                 CmdError::new(
@@ -568,7 +568,10 @@ impl App {
         self.start(req)
     }
 
-    fn run(&self, p: Plan, req: TransferRequest, control: Arc<TransferControl>) {
+    /// Runs a transfer. `busy` is released before the end event goes out,
+    /// so the interface can start again as soon as it hears of the end
+    /// (finding R2: it got "already running" right after a transfer).
+    fn run(&self, p: Plan, req: TransferRequest, control: Arc<TransferControl>, busy: Busy<'_>) {
         let mut o = TransferOptions::new(self.journal_dir.clone());
         o.conflict = req.conflict;
         o.verify = req.verify;
@@ -631,8 +634,10 @@ impl App {
                 verify: None,
             },
         };
+        drop(busy);
         (self.emit)(EV_TRANSFER_END, to_value(&end));
-        // Free space changed.
+        // Free space changed (after the end event: listing drives can be
+        // slow, and must not hold up the interface).
         self.set_volumes(qfo_devices::list_volumes());
     }
 
