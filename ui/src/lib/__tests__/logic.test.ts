@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { edgeScroll, insertionIndex, revealScroll, rowAt, visibleWindow } from "../virtual";
+import {
+  activeDescendant,
+  edgeScroll,
+  insertionIndex,
+  revealScroll,
+  rowAt,
+  visibleWindow,
+} from "../virtual";
 import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
@@ -10,6 +17,17 @@ import { resolveTheme } from "../theme";
 const ROW = 40;
 
 describe("virtual list", () => {
+  it("points aria-activedescendant only at a rendered row (R3)", () => {
+    const shown = Array.from({ length: 1000 }, (_, i) => i + 100);
+    const win = visibleWindow(0, 400, 40, shown.length);
+    expect(activeDescendant(shown, 3, win)).toBe("qrow-103");
+    expect(activeDescendant(shown, 900, win)).toBeUndefined();
+    expect(activeDescendant(shown, -1, win)).toBeUndefined();
+    const far = visibleWindow(900 * 40, 400, 40, shown.length);
+    expect(activeDescendant(shown, 900, far)).toBe("qrow-1000");
+    expect(activeDescendant([], 0, visibleWindow(0, 400, 40, 0))).toBeUndefined();
+  });
+
   it("renders only the rows in view plus overscan, for 100,000 rows", () => {
     const w = visibleWindow(2_000_000, 520, ROW, 100_000, 6);
     expect(w.total).toBe(4_000_000);

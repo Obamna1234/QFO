@@ -2,7 +2,13 @@
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { discTrack, trackTime, plural } from "../lib/format";
-  import { edgeScroll, insertionIndex, revealScroll, visibleWindow } from "../lib/virtual";
+  import {
+    activeDescendant,
+    edgeScroll,
+    insertionIndex,
+    revealScroll,
+    visibleWindow,
+  } from "../lib/virtual";
   import { dropTarget, isNoOpDrop, stepTarget } from "../lib/reorder";
   import * as sel from "../lib/selection";
   import { isMac, tableAction } from "../lib/keys";
@@ -33,7 +39,7 @@
     return out;
   });
   const selectedIds = $derived(q.selection.ids);
-  const activeId = $derived(shown[q.focus] !== undefined ? `qrow-${shown[q.focus]}` : undefined);
+  const activeId = $derived(activeDescendant(shown, q.focus, win));
 
   // ------------------------------------------------------------ dragging
 

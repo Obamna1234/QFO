@@ -66,3 +66,17 @@ export function edgeScroll(pointerY: number, viewport: number, edge = 40, max = 
   if (pointerY > viewport - edge) return Math.ceil(((pointerY - (viewport - edge)) / edge) * max);
   return 0;
 }
+
+/**
+ * The id of the focused row's element for aria-activedescendant, or undefined when that row is not
+ * rendered: the attribute must never point at an element that does not exist.
+ */
+export function activeDescendant(
+  shown: readonly number[],
+  focus: number,
+  win: Window,
+): string | undefined {
+  if (focus < win.start || focus >= win.end) return undefined;
+  const id = shown[focus];
+  return id === undefined ? undefined : `qrow-${id}`;
+}
