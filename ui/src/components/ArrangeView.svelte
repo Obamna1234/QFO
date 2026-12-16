@@ -123,6 +123,21 @@
         <span class="kbd" aria-hidden="true">{modKey()} F</span>
       </div>
     </div>
+    {#if app.unfinished}
+      {@const u = app.unfinished}
+      <div class="resume-bar" role="region" aria-label="Unfinished transfer">
+        <Icon name="info" size={16} />
+        <span
+          >An earlier transfer to <b>{app.destination?.volume_name ?? "the destination"}</b> did not finish:
+          {u.done.toLocaleString("en-GB")} of {plural(u.total, "track")} sent.</span
+        >
+        <span class="spacer"></span>
+        <button type="button" class="btn ghost" onclick={() => (app.unfinished = null)}>Not now</button>
+        <button type="button" class="btn primary" onclick={() => void app.resumeSession()}>
+          <Icon name="transfer" />Resume
+        </button>
+      </div>
+    {/if}
     {#if q.filtering}
       <div class="filterbar hint" role="status">
         Showing {q.shown.length.toLocaleString("en-GB")} of {plural(q.order.length, "track")}. Clear the search to drag
@@ -231,6 +246,20 @@
     padding: 0 5px;
     line-height: 16px;
     white-space: nowrap;
+  }
+  .resume-bar {
+    margin: 0 32px 12px;
+    padding: 8px 8px 8px 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    border: 1px solid var(--accent);
+    border-radius: 10px;
+    background: var(--accent-soft);
+  }
+  .resume-bar > :global(svg) {
+    color: var(--accent-text);
+    flex: none;
   }
   .filterbar {
     margin: 0 32px 8px;

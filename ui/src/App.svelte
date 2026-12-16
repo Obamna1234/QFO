@@ -6,6 +6,7 @@
   import SettingsView from "./components/SettingsView.svelte";
   import TransferDialog from "./components/TransferDialog.svelte";
   import Icon from "./components/Icon.svelte";
+  import CloseConfirm from "./components/CloseConfirm.svelte";
   import { app } from "./lib/state.svelte";
   import { api, events } from "./lib/api";
   import { globalAction, isMac } from "./lib/keys";
@@ -36,11 +37,13 @@
         }
         if (e.state === "error") app.error = e.error;
       }),
+      events.closeRequested(() => (app.closeAsk = true)),
     ];
     void app.run(async () => {
       await app.queue.apply(await api.queueState());
       app.volumes = await api.listVolumes();
       app.destination = await api.destination();
+      await app.restoreSession();
     });
     return () => {
       mq?.removeEventListener("change", onScheme);
@@ -53,7 +56,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (app.dialogOpen) return;
+    if (app.dialogOpen || app.closeAsk) return;
     const a = globalAction(e, mac);
     if (!a) return;
     if (a === "find") {
@@ -105,6 +108,10 @@
 
 {#if app.dialogOpen}
   <TransferDialog onClose={() => (app.dialogOpen = false)} />
+{/if}
+
+{#if app.closeAsk}
+  <CloseConfirm />
 {/if}
 
 <style>

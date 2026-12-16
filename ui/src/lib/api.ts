@@ -93,7 +93,22 @@ export interface PlanSummary {
   examples: string[];
   step_secs: number;
   blocked: boolean;
+  /** Set when starting resumes an unfinished run of this transfer. */
+  resume: ResumeInfo | null;
   issues: Issue[];
+}
+
+export interface ResumeInfo {
+  done: number;
+  total: number;
+}
+
+/** What the last session left, restored when QFO starts. */
+export interface Session {
+  state: QueueState;
+  destination: Destination | null;
+  unfinished: ResumeInfo | null;
+  request: TransferRequest | null;
 }
 
 export interface PlannedRow {
@@ -179,6 +194,9 @@ export const api = {
   resumeTransfer: () => invoke<void>("resume_transfer"),
   cancelTransfer: () => invoke<void>("cancel_transfer"),
   verifyTransfer: () => invoke<VerifyResult>("verify_transfer"),
+  restoreSession: () => invoke<Session | null>("restore_session"),
+  resumeSession: () => invoke<StartInfo>("resume_session"),
+  stopAndClose: () => invoke<void>("stop_and_close"),
 };
 
 export const events = {
@@ -189,6 +207,7 @@ export const events = {
   transferEnd: (f: (e: TransferEnd) => void): Promise<UnlistenFn> =>
     listen<TransferEnd>("qfo://transfer-end", (e) => f(e.payload)),
   drop: (f: (e: DropEvent) => void): Promise<UnlistenFn> => listen<DropEvent>("qfo://drop", (e) => f(e.payload)),
+  closeRequested: (f: () => void): Promise<UnlistenFn> => listen("qfo://close-requested", () => f()),
 };
 
 /** A CmdError from whatever a failed invoke threw. */

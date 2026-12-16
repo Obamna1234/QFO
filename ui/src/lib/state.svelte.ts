@@ -7,6 +7,7 @@ import {
   type CmdError,
   type Destination,
   type QueueState,
+  type ResumeInfo,
   type Row,
   type SortKey,
   type StartInfo,
@@ -132,6 +133,12 @@ export class AppState {
   progress = $state<ProgressState>(idleProgress());
   /** The started transfer's file list (kept raw: it can be 100,000 long). */
   transferInfo = $state.raw<StartInfo | null>(null);
+  /** The options of the last transfer (the dialog starts with them). */
+  lastRequest = $state.raw<TransferRequest | null>(null);
+  /** An unfinished transfer left by the last session (finding Q4). */
+  unfinished = $state.raw<ResumeInfo | null>(null);
+  /** The user tried to close QFO while a transfer runs. */
+  closeAsk = $state(false);
   queue = new QueueStore();
 
   fail(e: unknown): void {
@@ -239,11 +246,42 @@ export class AppState {
     return false;
   }
 
+  // ---------------------------------------------------------------- session
+
+  /** Restores the last session's queue and destination at start-up. */
+  async restoreSession(): Promise<void> {
+    if (this.queue.order.length || this.destination) return;
+    const s = await this.run(api.restoreSession);
+    if (!s) return;
+    await this.queue.apply(s.state);
+    this.destination = s.destination;
+    this.lastRequest = s.request;
+    this.unfinished = s.unfinished;
+    if (s.unfinished) {
+      const left = s.unfinished.total - s.unfinished.done;
+      this.announce(`An unfinished transfer can be resumed: ${plural(left, "track")} left`);
+    }
+  }
+
+  async resumeSession(): Promise<void> {
+    const req = this.lastRequest;
+    const info = await this.run(api.resumeSession);
+    this.unfinished = null;
+    if (info && req) this.beginProgress(info, req);
+  }
+
+  async stopAndClose(): Promise<void> {
+    this.closeAsk = false;
+    this.announce("Stopping the transfer and closing");
+    await this.run(api.stopAndClose);
+  }
+
   // --------------------------------------------------------------- transfer
 
   async startTransfer(req: TransferRequest): Promise<boolean> {
     const info = await this.run(() => api.startTransfer(req));
     if (!info) return false;
+    this.unfinished = null;
     this.beginProgress(info, req);
     return true;
   }
@@ -256,6 +294,7 @@ export class AppState {
 
   private beginProgress(info: StartInfo, req: TransferRequest) {
     this.transferInfo = info;
+    this.lastRequest = req;
     this.progress = {
       ...idleProgress(),
       phase: "running",

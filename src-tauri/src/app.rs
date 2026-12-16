@@ -9,7 +9,7 @@ use crate::grants::Grants;
 use qfo_core::destfs::StdFs;
 use qfo_core::events::{Event, EventSink};
 use qfo_core::fsinfo::FsKind;
-use qfo_core::journal::Journal;
+use qfo_core::journal::{EntryStatus, Journal};
 use qfo_core::plan::{plan, recommended_method, Plan, PlanOptions};
 use qfo_core::queue::{NewTrack, Queue, TrackId};
 use qfo_core::scan::{scan, ScanOptions};
@@ -18,7 +18,7 @@ use qfo_core::transfer::{TransferControl, TransferEngine, TransferOptions};
 use qfo_core::verify::verify_destination;
 use qfo_core::ErrorCode;
 use qfo_devices::{volume_for, Volume};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,11 +33,30 @@ pub const EV_VOLUMES: &str = "qfo://volumes";
 pub const EV_TRANSFER: &str = "qfo://transfer";
 pub const EV_TRANSFER_END: &str = "qfo://transfer-end";
 pub const EV_DROP: &str = "qfo://drop";
+/// The user asked to close QFO while a transfer runs.
+pub const EV_CLOSE_REQUESTED: &str = "qfo://close-requested";
 
 /// The most rows sent in one call.
 pub const MAX_ROWS_PER_CALL: usize = 250_000;
 /// The least time between two progress events sent to the interface.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// The session file in the app's data folder: the queue's name, the
+/// destination and the last transfer's options. The queue itself is saved
+/// beside it as a queue file.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Session {
+    version: u32,
+    name: String,
+    dest: Option<PathBuf>,
+    request: Option<TransferRequest>,
+}
+
+const SESSION_FILE: &str = "session.json";
+const SESSION_QUEUE: &str = "session-queue.qfo.json";
+/// The largest session file QFO reads.
+const MAX_SESSION_BYTES: u64 = 64 * 1024;
 
 struct Inner {
     queue: Queue,
@@ -53,6 +72,8 @@ pub struct App {
     inner: Mutex<Inner>,
     emit: Emit,
     journal_dir: PathBuf,
+    /// Where the session is kept between runs (None: not kept).
+    session_dir: Option<PathBuf>,
     engine: TransferEngine,
     busy: AtomicBool,
     control: Mutex<Option<Arc<TransferControl>>>,
@@ -131,10 +152,18 @@ impl App {
             }),
             emit,
             journal_dir,
+            session_dir: None,
             engine: TransferEngine::new(),
             busy: AtomicBool::new(false),
             control: Mutex::new(None),
         }
+    }
+
+    /// Keeps the session (queue, destination, options) in `dir` between
+    /// runs of the app.
+    pub fn with_session_dir(mut self, dir: PathBuf) -> Self {
+        self.session_dir = Some(dir);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -314,6 +343,113 @@ impl App {
         Ok(state)
     }
 
+    // ------------------------------------------------------- session
+
+    /// Saves the queue, the destination and the last options into the
+    /// session folder, so closing QFO (or a crash during a transfer) does
+    /// not lose them (finding Q4).
+    pub fn save_session(&self) -> Result<(), CmdError> {
+        let Some(dir) = &self.session_dir else {
+            return Ok(());
+        };
+        let err = |e: std::io::Error| {
+            CmdError::new(
+                "QFO-E199",
+                format!("cannot save the session: {e}"),
+                ErrorCode::E199.suggested_fix(),
+            )
+        };
+        std::fs::create_dir_all(dir).map_err(err)?;
+        let inner = self.lock();
+        inner.queue.save(&dir.join(SESSION_QUEUE)).map_err(err)?;
+        let session = Session {
+            version: 1,
+            name: inner.name.clone(),
+            dest: inner.dest.clone(),
+            request: inner.last_request,
+        };
+        drop(inner);
+        let json = serde_json::to_vec(&session).map_err(|e| err(std::io::Error::other(e)))?;
+        qfo_core::journal::write_atomic(&dir.join(SESSION_FILE), &json).map_err(err)
+    }
+
+    /// Restores the last session, once, into an empty app: the queue (its
+    /// files become usable again: the user chose them before), the
+    /// destination if it is still there, and whether a transfer to it is
+    /// unfinished. `None` if there is nothing to restore.
+    pub fn restore_session(&self) -> Option<SessionDto> {
+        let dir = self.session_dir.as_ref()?;
+        let bytes = std::fs::File::open(dir.join(SESSION_FILE))
+            .ok()
+            .and_then(|f| {
+                use std::io::Read;
+                let mut b = Vec::new();
+                f.take(MAX_SESSION_BYTES + 1).read_to_end(&mut b).ok()?;
+                Some(b)
+            })?;
+        if bytes.len() as u64 > MAX_SESSION_BYTES {
+            return None;
+        }
+        let session: Session = serde_json::from_slice(&bytes).ok()?;
+        if session.version != 1 {
+            return None;
+        }
+        let queue = Queue::load(&dir.join(SESSION_QUEUE)).ok();
+        let mut inner = self.lock();
+        if !inner.queue.is_empty() || inner.dest.is_some() {
+            return None;
+        }
+        if let Some(q) = queue {
+            for t in q.tracks() {
+                inner.grants.grant_file(&t.path);
+            }
+            inner.queue = q;
+            inner.name = session.name.clone();
+        }
+        inner.last_request = session.request;
+        let dest = session
+            .dest
+            .filter(|d| d.is_absolute() && qfo_core::fsinfo::is_local_path(d) && d.is_dir());
+        if let Some(d) = &dest {
+            inner.grants.grant(d);
+            inner.dest = Some(d.clone());
+        }
+        let state = Self::state_of(&inner);
+        let destination = dest.as_ref().map(|d| destination_dto(d, &inner.volumes));
+        drop(inner);
+        let unfinished = dest
+            .as_ref()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .and_then(|d| Journal::load_for(&self.journal_dir, &d).ok().flatten())
+            .filter(|j| !j.completed && session.request.is_some())
+            .map(|j| ResumeDto {
+                done: j
+                    .entries
+                    .iter()
+                    .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+                    .count(),
+                total: j.entries.len(),
+            });
+        if state.order.is_empty() && destination.is_none() {
+            return None;
+        }
+        self.emit_volumes();
+        Some(SessionDto {
+            state,
+            destination,
+            unfinished,
+            request: session.request,
+        })
+    }
+
+    /// Resumes the unfinished transfer of the restored session, with its
+    /// options, but only if it still matches the queue and destination
+    /// (otherwise starting would begin a new transfer).
+    pub fn resume_session(self: &Arc<Self>) -> Result<StartInfo, CmdError> {
+        let req = self.lock().last_request.ok_or_else(nothing_to_resume)?;
+        self.start_checked(req, true)
+    }
+
     // ------------------------------------------------------- volumes
 
     pub fn set_volumes(&self, volumes: Vec<Volume>) {
@@ -464,6 +600,10 @@ impl App {
                 .collect(),
             step_secs: p.time_step().as_secs(),
             blocked: p.is_blocked(),
+            resume: p.resume.map(|r| ResumeDto {
+                done: r.done,
+                total: r.total,
+            }),
             issues: p
                 .issues
                 .iter()
@@ -471,7 +611,7 @@ impl App {
                     severity: i.severity,
                     code: i.code.to_string(),
                     message: i.message.clone(),
-                    fix: i.code.suggested_fix().to_string(),
+                    fix: i.fix().to_string(),
                 })
                 .collect(),
         })
@@ -491,6 +631,16 @@ impl App {
     /// thread. Progress goes out as [`EV_TRANSFER`] events and the end as
     /// one [`EV_TRANSFER_END`] event.
     pub fn start(self: &Arc<Self>, req: TransferRequest) -> Result<StartInfo, CmdError> {
+        self.start_checked(req, false)
+    }
+
+    /// [`App::start`]; with `only_resume`, only if the plan continues an
+    /// unfinished transfer.
+    fn start_checked(
+        self: &Arc<Self>,
+        req: TransferRequest,
+        only_resume: bool,
+    ) -> Result<StartInfo, CmdError> {
         // Two quick clicks must not start two runs (the engine would refuse
         // the second, but the interface would see it fail).
         if self
@@ -502,6 +652,13 @@ impl App {
         }
         let guard = Busy(&self.busy);
         let (p, destination) = self.make_plan(&req)?;
+        if only_resume && p.resume.is_none() {
+            return Err(CmdError::new(
+                "QFO-E113",
+                "the unfinished transfer no longer matches the queue or the destination",
+                "Choose Transfer to start it again; files already copied are detected.",
+            ));
+        }
         if p.is_blocked() {
             let first = p
                 .errors()
@@ -534,6 +691,8 @@ impl App {
                 playlist_name: p.playlist_name.clone(),
             }
         };
+        // Kept now, so a crash or a forced close mid-transfer can resume.
+        let _ = self.save_session();
         let control = TransferControl::new();
         *self.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&control));
         let me = Arc::clone(self);
@@ -558,13 +717,7 @@ impl App {
     /// Starts again with the last request (after a disconnect, a full disk
     /// or a cancel). The journal makes it continue where it stopped.
     pub fn resume_after_stop(self: &Arc<Self>) -> Result<StartInfo, CmdError> {
-        let req = self.lock().last_request.ok_or_else(|| {
-            CmdError::new(
-                "QFO-E111",
-                "there is no transfer to resume",
-                "Start a transfer first.",
-            )
-        })?;
+        let req = self.lock().last_request.ok_or_else(nothing_to_resume)?;
         self.start(req)
     }
 
@@ -674,6 +827,19 @@ impl App {
         }
     }
 
+    /// Stops a running transfer and waits (up to `limit`) until it has
+    /// stopped and saved its journal, then saves the session: for closing
+    /// the app mid-transfer (finding Q4). Returns whether it stopped.
+    pub fn stop_for_exit(&self, limit: Duration) -> bool {
+        self.cancel();
+        let until = Instant::now() + limit;
+        while self.status().running && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.save_session();
+        !self.status().running
+    }
+
     /// Reads the destination back and checks contents and order against
     /// the last transfer's journal.
     pub fn verify(&self) -> Result<VerifyDto, CmdError> {
@@ -715,6 +881,14 @@ fn playlist_name(dest: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "QFO playlist".to_string())
+}
+
+fn nothing_to_resume() -> CmdError {
+    CmdError::new(
+        "QFO-E111",
+        "there is no transfer to resume",
+        "Start a transfer first.",
+    )
 }
 
 fn already_running() -> CmdError {

@@ -158,7 +158,27 @@ pub struct PlanSummary {
     /// Seconds between file times on this destination.
     pub step_secs: u64,
     pub blocked: bool,
+    /// Set when starting resumes an unfinished run of this transfer.
+    pub resume: Option<ResumeDto>,
     pub issues: Vec<IssueDto>,
+}
+
+/// An unfinished transfer: how far it got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ResumeDto {
+    pub done: usize,
+    pub total: usize,
+}
+
+/// What the last session left (finding Q4), offered when QFO starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionDto {
+    pub state: QueueState,
+    pub destination: Option<DestinationDto>,
+    /// An unfinished transfer to that destination, if any.
+    pub unfinished: Option<ResumeDto>,
+    /// The options of the last transfer.
+    pub request: Option<TransferRequest>,
 }
 
 /// Sort key choice from the interface.

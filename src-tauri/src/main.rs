@@ -9,10 +9,10 @@ mod grants;
 #[cfg(test)]
 mod app_tests;
 
-use app::{App, Emit, EV_DROP};
+use app::{App, Emit, EV_CLOSE_REQUESTED, EV_DROP};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{DragDropEvent, Emitter, Manager, WindowEvent};
+use tauri::{DragDropEvent, Emitter, Manager, RunEvent, WindowEvent};
 
 /// How often the drive list is refreshed.
 const VOLUME_POLL: Duration = Duration::from_secs(2);
@@ -31,7 +31,8 @@ fn main() {
             let emit: Emit = Arc::new(move |name, payload| {
                 let _ = handle.emit(name, payload);
             });
-            let state = Arc::new(App::new(journal_dir, emit));
+            let session_dir = app.path().app_data_dir()?.join("session");
+            let state = Arc::new(App::new(journal_dir, emit).with_session_dir(session_dir));
             let watched = Arc::clone(&state);
             let watch = qfo_devices::watch_volumes(VOLUME_POLL, move |v| watched.set_volumes(v));
             app.manage(state);
@@ -39,6 +40,18 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Closing while a transfer runs asks first (finding Q4); the
+            // session is kept either way.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<Arc<App>>();
+                if state.status().running {
+                    api.prevent_close();
+                    let _ = window.emit(EV_CLOSE_REQUESTED, ());
+                } else {
+                    let _ = state.save_session();
+                }
+                return;
+            }
             // Files and folders dropped onto the window: the paths come
             // from the operating system, so they are what the user chose.
             let WindowEvent::DragDrop(drag) = event else {
@@ -84,9 +97,25 @@ fn main() {
             commands::cancel_transfer,
             commands::transfer_status,
             commands::verify_transfer,
+            commands::restore_session,
+            commands::resume_session,
+            commands::stop_and_close,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running QFO");
+        .build(tauri::generate_context!())
+        .expect("error while building QFO")
+        .run(|handle, event| {
+            // Quitting from the menu or the dock (Cmd+Q) does not close the
+            // window first: ask here too while a transfer runs.
+            if let RunEvent::ExitRequested { api, code, .. } = event {
+                let state = handle.state::<Arc<App>>();
+                if code.is_none() && state.status().running {
+                    api.prevent_exit();
+                    let _ = handle.emit(EV_CLOSE_REQUESTED, ());
+                } else {
+                    let _ = state.save_session();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

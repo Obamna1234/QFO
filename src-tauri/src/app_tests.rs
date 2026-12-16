@@ -301,3 +301,75 @@ fn a_blocked_or_empty_plan_does_not_start() {
     // Nothing to resume yet.
     assert_eq!(app.resume_after_stop().unwrap_err().code, "QFO-E111");
 }
+
+/// Q4: the queue, destination and options survive closing QFO; on the next
+/// start an unfinished transfer is offered for resuming, the plan says it
+/// resumes (QFO's own files are not "already there"), and resuming works.
+#[test]
+fn the_session_is_kept_and_an_unfinished_transfer_resumes() {
+    use qfo_core::journal::{EntryStatus, Journal};
+    let t = tempfile::tempdir().unwrap();
+    let journal = t.path().join("journal");
+    let session = t.path().join("session");
+    std::fs::create_dir_all(&journal).unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Arc::new(Mutex::new(tx));
+    let emit = |tx: &Arc<Mutex<mpsc::Sender<serde_json::Value>>>| -> Emit {
+        let tx = Arc::clone(tx);
+        Arc::new(move |name, v| {
+            if name == EV_TRANSFER_END {
+                let _ = tx.lock().unwrap().send(v);
+            }
+        })
+    };
+    let src = music(t.path(), "src", &["one", "two", "three"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    {
+        let app = Arc::new(App::new(journal.clone(), emit(&tx)).with_session_dir(session.clone()));
+        assert!(app.restore_session().is_none(), "nothing saved yet");
+        app.grant(&[src.clone(), dest.clone()]);
+        app.add_paths(std::slice::from_ref(&src)).unwrap();
+        app.sort(SortKey::FileName, false);
+        app.set_destination(&dest).unwrap();
+        app.start(request()).unwrap();
+        let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(end["outcome"], "finished", "{end}");
+        assert!(app.stop_for_exit(Duration::from_secs(5)));
+    }
+    // Make it look as if QFO was closed after the second file.
+    let canonical = std::fs::canonicalize(&dest).unwrap();
+    let mut j = Journal::load_for(&journal, &canonical).unwrap().unwrap();
+    j.completed = false;
+    let last = j.entries[2].final_name.take().unwrap();
+    j.entries[2].status = EntryStatus::Pending;
+    j.entries[2].hash = None;
+    j.save(&journal).unwrap();
+    std::fs::remove_file(dest.join(&last)).unwrap();
+
+    let app = Arc::new(App::new(journal.clone(), emit(&tx)).with_session_dir(session.clone()));
+    let s = app.restore_session().unwrap();
+    assert_eq!(s.state.order.len(), 3);
+    assert_eq!(s.destination.unwrap().volume_name, "dest");
+    assert_eq!(s.unfinished, Some(ResumeDto { done: 2, total: 3 }));
+    // Restoring twice does nothing.
+    assert!(app.restore_session().is_none());
+    // The plan resumes, and does not call QFO's own files "already there".
+    let p = app.plan(&request()).unwrap();
+    assert_eq!(p.resume, Some(ResumeDto { done: 2, total: 3 }));
+    assert!(
+        !p.issues.iter().any(|i| i.code == "QFO-E106"),
+        "{:?}",
+        p.issues
+    );
+    app.resume_session().unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert!(dest.join(&last).exists());
+    // Nothing left to resume: resuming refuses rather than starting anew.
+    assert_eq!(app.resume_session().unwrap_err().code, "QFO-E113");
+    // A damaged session file is ignored.
+    std::fs::write(session.join("session.json"), b"{ not json").unwrap();
+    let fresh = App::new(journal, emit(&tx)).with_session_dir(session);
+    assert!(fresh.restore_session().is_none());
+}

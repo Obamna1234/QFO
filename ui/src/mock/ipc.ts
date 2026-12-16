@@ -2,7 +2,7 @@
 // browser for screenshots (`npm run dev:mock`, or `vite build --mode mock`).
 // It is loaded only when Vite's mode is "mock"; production builds drop it.
 //
-// URL parameters: ?scene=arrange|empty|options|progress|disconnect|settings|scroll
+// URL parameters: ?scene=arrange|empty|options|progress|disconnect|settings|scroll|resume|close
 //                 &theme=dark|light  &rows=120 (up to 200000)
 
 import { mockIPC } from "@tauri-apps/api/mocks";
@@ -104,6 +104,7 @@ function plan(): PlanSummary {
     examples: order.slice(0, 2).map((id, i) => `${String(i + 1).padStart(w, "0")} - ${rows.get(id)!.file}`),
     step_secs: 2,
     blocked: false,
+    resume: scene === "resume" ? { done: 47, total: order.length } : null,
     issues: [],
   };
 }
@@ -191,6 +192,19 @@ function handle(cmd: string, a: Args): unknown {
     case "resume_transfer":
     case "cancel_transfer":
       return null;
+    case "restore_session":
+      return scene === "resume"
+        ? {
+            state: state(),
+            destination,
+            unfinished: { done: 47, total: order.length },
+            request: { method: "both", playlist: true, verify: true, conflict: "keep_both", replace_earlier: false },
+          }
+        : null;
+    case "resume_session":
+      return startInfo();
+    case "stop_and_close":
+      return null;
     case "verify_transfer":
       return { ok: true, checked: order.length, hashes_matched: order.length, problems: 0 };
   }
@@ -268,6 +282,11 @@ async function playScene() {
     }
     pointer("pointermove", row7, r7.left + 330, target);
     (document.querySelector('[role="grid"]') as HTMLElement | null)?.focus();
+  }
+  if (scene === "close") {
+    await until(() => document.querySelector('[data-index="0"]'));
+    await emit("qfo://close-requested", null);
+    return;
   }
   if (scene === "options" || scene === "progress" || scene === "disconnect") {
     const btn = await until(() =>

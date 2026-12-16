@@ -8,11 +8,13 @@
 
   let { onClose }: { onClose: () => void } = $props();
 
-  let method = $state<OrderMethod>("both");
-  let playlist = $state(true);
-  let verify = $state(true);
-  let conflict = $state<Conflict>("keep_both");
-  let replaceEarlier = $state(false);
+  // The last transfer's options, if any (so an unfinished one resumes).
+  const last = app.lastRequest;
+  let method = $state<OrderMethod>(last?.method ?? "both");
+  let playlist = $state(last?.playlist ?? true);
+  let verify = $state(last?.verify ?? true);
+  let conflict = $state<Conflict>(last?.conflict ?? "keep_both");
+  let replaceEarlier = $state(last?.replace_earlier ?? false);
   let plan = $state.raw<PlanSummary | null>(null);
   let planning = $state(false);
   let starting = $state(false);
@@ -57,7 +59,7 @@
     opener = document.activeElement;
     void (async () => {
       await refresh();
-      if (plan) method = plan.recommended;
+      if (plan && !last) method = plan.recommended;
       await tick();
       dialog?.querySelector<HTMLElement>("[data-autofocus]")?.focus();
     })();
@@ -150,7 +152,8 @@
   const estimate = $derived.by(() => {
     if (!plan) return "";
     const removable = plan.destination.volume_kind === "removable";
-    const secs = transferSeconds(plan.total_bytes, plan.tracks, removable, verify);
+    const left = plan.resume ? 1 - plan.resume.done / Math.max(1, plan.resume.total) : 1;
+    const secs = transferSeconds(plan.total_bytes, plan.tracks, removable, verify) * left;
     return `${eta(secs)} ${removable ? "over USB" : "on this computer"}`;
   });
 </script>
@@ -322,6 +325,14 @@
           <h3 class="h3">Summary</h3>
           <dl class="summary" aria-busy={planning}>
             <div><dt>Tracks</dt><dd>{tracks.toLocaleString("en-GB")}</dd></div>
+            {#if plan?.resume}
+              <div>
+                <dt>Already sent</dt>
+                <dd class="ok">
+                  <Icon name="check" size={14} stroke={2.2} />{plan.resume.done.toLocaleString("en-GB")} (resumes there)
+                </dd>
+              </div>
+            {/if}
             <div><dt>Total size</dt><dd>{bytes(plan?.total_bytes ?? app.queue.totalBytes)}</dd></div>
             <div>
               <dt>Free on {destName}</dt>
@@ -359,7 +370,7 @@
       <span class="spacer"></span>
       <button type="button" class="btn" onclick={onClose}>Cancel</button>
       <button type="button" class="btn primary" disabled={!canStart} onclick={start}>
-        <Icon name="transfer" />Start transfer
+        <Icon name="transfer" />{plan?.resume ? "Resume transfer" : "Start transfer"}
       </button>
     </div>
   </div>

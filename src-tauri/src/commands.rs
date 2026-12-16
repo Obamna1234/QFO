@@ -249,3 +249,29 @@ pub async fn verify_transfer(state: Shared<'_>) -> Result<VerifyDto, CmdError> {
     let me = Arc::clone(&state);
     blocking(move || me.verify()).await?
 }
+
+// -------------------------------------------------------------- session
+
+/// The last session's queue and destination, restored once at start-up.
+#[tauri::command]
+pub async fn restore_session(state: Shared<'_>) -> Result<Option<SessionDto>, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.restore_session()).await
+}
+
+/// Resumes the restored session's unfinished transfer.
+#[tauri::command]
+pub async fn resume_session(state: Shared<'_>) -> Result<StartInfo, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.resume_session()).await?
+}
+
+/// "Stop and close" in the close prompt: stops the transfer, keeps the
+/// session and the journal, and quits.
+#[tauri::command]
+pub async fn stop_and_close(app: AppHandle, state: Shared<'_>) -> Result<(), CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.stop_for_exit(std::time::Duration::from_secs(15))).await?;
+    app.exit(0);
+    Ok(())
+}
