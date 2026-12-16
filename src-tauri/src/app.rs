@@ -97,6 +97,9 @@ struct Inner {
     phone_tokens: HashMap<String, PhonePath>,
     dest: Option<PathBuf>,
     last_request: Option<TransferRequest>,
+    /// The tracks of the last transfer started (or refused by its check),
+    /// in its order: what the file index of its error refers to.
+    transfer_tracks: Vec<TrackId>,
 }
 
 /// The file in the app's data folder holding this installation's salt for
@@ -320,6 +323,7 @@ impl App {
                 phone_tokens: HashMap::new(),
                 dest: None,
                 last_request: None,
+                transfer_tracks: Vec::new(),
             }),
             emit,
             journal_dir,
@@ -1579,6 +1583,7 @@ impl App {
         let guard = Busy(&self.busy);
         self.confirm_phone_destination()?;
         let (p, destination, io) = self.make_plan(&req)?;
+        self.lock().transfer_tracks = p.files.iter().map(|f| f.track_id).collect();
         if only_resume && p.resume.is_none() {
             return Err(CmdError::new(
                 "QFO-E113",
@@ -1587,18 +1592,15 @@ impl App {
             ));
         }
         if p.is_blocked() {
-            let first = p
-                .errors()
-                .next()
-                .map(|i| i.message.clone())
-                .unwrap_or_default();
+            let first = p.errors().next();
             return Err(CmdError::new(
                 "QFO-E115",
                 qfo_core::Msg::new()
                     .t("the destination check found problems: ")
-                    .then(first),
+                    .then(first.map(|i| i.message.clone()).unwrap_or_default()),
                 ErrorCode::E115.suggested_fix(),
-            ));
+            )
+            .at(first.and_then(|i| i.index)));
         }
         self.confirm_replacing(&req, &p, &io)?;
         let info = {
@@ -1648,6 +1650,74 @@ impl App {
         // The thread owns the flag now.
         std::mem::forget(guard);
         Ok(info)
+    }
+
+    /// Takes the file at `index` of the last transfer out of the queue
+    /// (undoable), so the transfer can go on without it ("Skip this file",
+    /// finding C1-M2).
+    pub fn skip_file(&self, index: usize) -> Result<QueueState, CmdError> {
+        if self.status().running {
+            return Err(already_running());
+        }
+        let mut inner = self.lock();
+        let id = inner.transfer_tracks.get(index).copied().ok_or_else(|| {
+            CmdError::new(
+                "QFO-E114",
+                "that file is no longer in the transfer",
+                "Start the transfer again from Arrange.",
+            )
+        })?;
+        inner.queue.remove(&[id]);
+        let state = Self::state_of(&inner);
+        drop(inner);
+        self.log.record(
+            qfo_log::Entry::info()
+                .t("Skipped file ")
+                .n(index + 1)
+                .t(" of the transfer: taken out of the queue"),
+        );
+        Ok(state)
+    }
+
+    /// Takes every track whose file cannot be found or used (QFO-E101 in
+    /// the destination check) out of the queue, in one undoable step
+    /// ("Remove missing files from the queue", finding C1-M2).
+    pub fn remove_unavailable(&self) -> Result<RemovedResult, CmdError> {
+        if self.status().running {
+            return Err(already_running());
+        }
+        let req = self.lock().last_request.unwrap_or(TransferRequest {
+            method: qfo_core::plan::OrderMethod::Both,
+            playlist: false,
+            verify: true,
+            conflict: qfo_core::transfer::ConflictPolicy::KeepBoth,
+            replace_earlier: false,
+        });
+        let (p, _, _) = self.make_plan(&req)?;
+        let ids: Vec<TrackId> = p
+            .errors()
+            .filter(|i| i.code == ErrorCode::E101)
+            .filter_map(|i| i.index)
+            .filter_map(|i| p.files.get(i).map(|f| f.track_id))
+            .collect();
+        let mut inner = self.lock();
+        if !ids.is_empty() {
+            inner.queue.remove(&ids);
+        }
+        let state = Self::state_of(&inner);
+        drop(inner);
+        if !ids.is_empty() {
+            self.log.record(
+                qfo_log::Entry::info()
+                    .t("Removed ")
+                    .n(ids.len())
+                    .t(" missing or unusable files from the queue"),
+            );
+        }
+        Ok(RemovedResult {
+            state,
+            removed: ids.len(),
+        })
     }
 
     /// Starts again with the last request (after a disconnect, a full disk

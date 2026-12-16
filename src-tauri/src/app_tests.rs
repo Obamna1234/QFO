@@ -518,6 +518,58 @@ fn a_blocked_or_empty_plan_does_not_start() {
     assert_eq!(app.resume_after_stop().unwrap_err().code, "QFO-E111");
 }
 
+/// C1-M2: a queued file that is gone blocks the transfer with an error
+/// naming its position; "Remove missing files from the queue" and "Skip
+/// this file" take tracks out (undoably) so the transfer can go on.
+#[test]
+fn missing_files_can_be_removed_or_skipped_and_the_transfer_goes_on() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["a", "b", "c", "d"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.sort(SortKey::FileName, false);
+    app.set_destination(&dest).unwrap();
+
+    // "b" is moved away: the check refuses, naming its position.
+    std::fs::rename(src.join("b.mp3"), t.path().join("b-moved.mp3")).unwrap();
+    let e = app.start(request()).unwrap_err();
+    assert_eq!((e.code.as_str(), e.index), ("QFO-E115", Some(1)), "{e:?}");
+    let json = serde_json::to_value(&e).unwrap();
+    assert_eq!(json["index"], 1);
+
+    let r = app.remove_unavailable().unwrap();
+    assert_eq!((r.removed, r.state.order.len()), (1, 3));
+    assert!(r.state.can_undo);
+    // Nothing else is missing: a second call removes nothing.
+    assert_eq!(app.remove_unavailable().unwrap().removed, 0);
+
+    // Skip: the file at a transfer position is taken out of the queue.
+    std::fs::remove_file(src.join("c.mp3")).unwrap();
+    let e = app.start(request()).unwrap_err();
+    assert_eq!(e.index, Some(1), "c is now second: {e:?}");
+    let state = app.skip_file(1).unwrap();
+    assert_eq!(state.order.len(), 2);
+    assert_eq!(app.skip_file(7).unwrap_err().code, "QFO-E114");
+
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 2, "{end}");
+    assert_eq!(end["verify"]["ok"], true, "{end}");
+}
+
 /// Q4: the queue, destination and options survive closing QFO; on the next
 /// start an unfinished transfer is offered for resuming, the plan says it
 /// resumes (QFO's own files are not "already there"), and resuming works.

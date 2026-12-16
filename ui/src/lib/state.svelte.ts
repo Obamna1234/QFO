@@ -422,10 +422,59 @@ export class AppState {
   async retryTransfer(): Promise<void> {
     const before = this.progress;
     const req = before.request;
-    const info = await this.run(api.retryTransfer);
+    let info: StartInfo;
+    try {
+      this.error = null;
+      info = await api.retryTransfer();
+    } catch (e) {
+      this.transferFailed(asError(e));
+      return;
+    }
     // Until the backend says how much is in place, keep what was shown:
     // a resumed transfer never jumps back to 0 (finding Q8).
     if (info && req) this.beginProgress(info, req, before);
+  }
+
+  /**
+   * Resuming a stopped transfer failed: the transfer screen shows this
+   * newest error, never the one from before (finding C1-M2).
+   */
+  private transferFailed(e: CmdError): void {
+    const p = this.progress;
+    if (isActive(p.phase) || p.phase === "idle") {
+      this.fail(e);
+      return;
+    }
+    p.end = { outcome: "failed", copied: 0, skipped: 0, bytes: 0, verify: null, ...p.end, error: e };
+    p.phase = "failed";
+    this.announce(`Transfer stopped: ${e.message}`);
+  }
+
+  /** "Skip this file": takes it out of the queue, then goes on (C1-M2). */
+  async skipFile(index: number): Promise<void> {
+    try {
+      await this.queue.apply(await api.skipTransferFile(index));
+    } catch (e) {
+      this.transferFailed(asError(e));
+      return;
+    }
+    this.announce(`File ${index + 1} skipped`);
+    await this.retryTransfer();
+  }
+
+  /** "Remove missing files from the queue", then go on (C1-M2). */
+  async removeUnavailable(): Promise<void> {
+    let removed: number;
+    try {
+      const r = await api.removeUnavailable();
+      await this.queue.apply(r.state);
+      removed = r.removed;
+    } catch (e) {
+      this.transferFailed(asError(e));
+      return;
+    }
+    this.announce(`${plural(removed, "missing file")} removed from the queue`);
+    await this.retryTransfer();
   }
 
   /** A transfer is running or paused: Transfer stays disabled (finding Q9). */

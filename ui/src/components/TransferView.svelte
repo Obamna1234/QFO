@@ -22,6 +22,11 @@
   const full = $derived(err?.code === "QFO-E104");
   /** The folder was deleted or moved, the drive is still there (finding Q11). */
   const removed = $derived(err?.code === "QFO-E119");
+  /** A source file is missing, changed or unusable: offer to go on without it (C1-M2). */
+  const sourceProblem = $derived(
+    !!err && (err.code === "QFO-E101" || err.code === "QFO-E102" || (err.code === "QFO-E115" && err.index != null)),
+  );
+  const skipIndex = $derived(sourceProblem && err?.index != null ? err.index : null);
 
   const METHOD_TEXT: Record<OrderMethod, string> = {
     numbered_prefix: "Numbered names",
@@ -204,6 +209,12 @@
                 {:else}
                   <button type="button" class="btn primary" onclick={() => app.retryTransfer()}><Icon name="play" size={14} />Resume</button>
                   <button type="button" class="btn" onclick={() => app.retryTransfer()}><Icon name="retry" size={14} />Retry last file</button>
+                  {#if skipIndex != null}
+                    <button type="button" class="btn" onclick={() => app.skipFile(skipIndex!)}>Skip this file</button>
+                  {/if}
+                  {#if sourceProblem}
+                    <button type="button" class="btn" onclick={() => app.removeUnavailable()}>Remove missing files from the queue</button>
+                  {/if}
                   <button type="button" class="btn ghost" onclick={() => app.dismissTransfer()}><Icon name="stop" size={14} />Stop</button>
                 {/if}
               </div>

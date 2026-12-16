@@ -187,6 +187,8 @@ fn main() {
             commands::plan_transfer,
             commands::start_transfer,
             commands::retry_transfer,
+            commands::skip_transfer_file,
+            commands::remove_unavailable,
             commands::pause_transfer,
             commands::resume_transfer,
             commands::cancel_transfer,

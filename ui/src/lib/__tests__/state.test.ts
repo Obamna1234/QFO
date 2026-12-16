@@ -159,6 +159,51 @@ describe("transfer phase (R8, Q9, Q8)", () => {
   });
 });
 
+describe("a stopped transfer's source problems (C1-M2)", () => {
+  const E102 = { code: "QFO-E102", message: "'a.mp3' changed while it was being copied", fix: "", index: 1 };
+  const E115 = { code: "QFO-E115", message: "the destination check found problems: 'b.mp3' cannot be found", fix: "", index: 2 };
+  async function failed() {
+    const app = new AppState();
+    replies.startTransfer = () => info(3);
+    await app.startTransfer(REQ);
+    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 10, error: E102, verify: null });
+    return app;
+  }
+
+  it("shows the newest error when resuming fails, never the stale one", async () => {
+    const app = await failed();
+    replies.retryTransfer = () => {
+      throw E115;
+    };
+    await app.retryTransfer();
+    expect(app.progress.phase).toBe("failed");
+    expect(app.progress.end?.error).toEqual(E115);
+    expect(app.error).toBeNull(); // on the transfer screen, not a second toast
+    // A cancelled transfer whose resume fails shows the failure too.
+    app.onTransferEnd({ outcome: "cancelled", copied: 1, skipped: 0, bytes: 10, error: null, verify: null });
+    await app.retryTransfer();
+    expect(app.progress.phase).toBe("failed");
+    expect(app.progress.end?.error?.code).toBe("QFO-E115");
+  });
+
+  it("skips the file, or removes the missing ones, and goes on", async () => {
+    const app = await failed();
+    replies.skipTransferFile = () => qs([1, 3]);
+    replies.retryTransfer = () => info(2);
+    await app.skipFile(1);
+    expect(calls.find((c) => c.cmd === "skipTransferFile")?.args).toEqual([1]);
+    expect(app.queue.order).toEqual([1, 3]);
+    expect(app.progress.phase).toBe("running");
+
+    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 10, error: E115, verify: null });
+    replies.removeUnavailable = () => ({ state: qs([1]), removed: 1 });
+    replies.retryTransfer = () => info(1);
+    await app.removeUnavailable();
+    expect(app.queue.order).toEqual([1]);
+    expect(app.progress.phase).toBe("running");
+  });
+});
+
 describe("file dialogs (Q10)", () => {
   it("opens one dialog at a time, however fast the clicks", async () => {
     const app = new AppState();

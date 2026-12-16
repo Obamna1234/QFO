@@ -20,6 +20,8 @@ export interface CmdError {
   code: string;
   message: string;
   fix: string;
+  /** The queue position of the file the error is about, if any. */
+  index?: number;
 }
 
 export interface Row {
@@ -277,6 +279,8 @@ export const api = {
   planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
   startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
   retryTransfer: () => invoke<StartInfo>("retry_transfer"),
+  skipTransferFile: (index: number) => invoke<QueueState>("skip_transfer_file", { index }),
+  removeUnavailable: () => invoke<{ state: QueueState; removed: number }>("remove_unavailable"),
   pauseTransfer: () => invoke<void>("pause_transfer"),
   resumeTransfer: () => invoke<void>("resume_transfer"),
   cancelTransfer: () => invoke<void>("cancel_transfer"),
@@ -314,7 +318,9 @@ export const events = {
 export function asError(e: unknown): CmdError {
   if (e && typeof e === "object" && "code" in e && "message" in e) {
     const o = e as Partial<CmdError>;
-    return { code: String(o.code), message: String(o.message), fix: String(o.fix ?? "") };
+    const out: CmdError = { code: String(o.code), message: String(o.message), fix: String(o.fix ?? "") };
+    if (typeof o.index === "number" && Number.isInteger(o.index) && o.index >= 0) out.index = o.index;
+    return out;
   }
   return { code: "QFO-E199", message: String(e), fix: "Try again." };
 }

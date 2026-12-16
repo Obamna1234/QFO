@@ -435,6 +435,11 @@ function handle(cmd: string, a: Args): unknown {
     case "start_transfer":
     case "retry_transfer":
       return startInfo();
+    case "skip_transfer_file":
+      change(order.filter((_, i) => i !== (a.index as number)));
+      return state();
+    case "remove_unavailable":
+      return { state: state(), removed: 0 };
     case "pause_transfer":
       void emit("qfo://transfer", { event: "paused" });
       return null;

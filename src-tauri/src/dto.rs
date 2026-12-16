@@ -17,6 +17,10 @@ pub struct CmdError {
     pub code: String,
     pub message: Msg,
     pub fix: &'static str,
+    /// The queue position (0-based) of the file the error is about, in the
+    /// transfer that failed or was refused, if it is about one file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
 }
 
 impl CmdError {
@@ -25,7 +29,14 @@ impl CmdError {
             code: code.to_string(),
             message: message.into(),
             fix,
+            index: None,
         }
+    }
+
+    /// About the file at queue position `index`.
+    pub fn at(mut self, index: Option<usize>) -> Self {
+        self.index = index;
+        self
     }
 
     /// A path the user did not choose.
@@ -52,6 +63,7 @@ impl From<QfoError> for CmdError {
             code: e.code.to_string(),
             message: e.message,
             fix: e.fix,
+            index: e.file_index,
         }
     }
 }
@@ -82,6 +94,13 @@ pub struct QueueState {
     pub can_redo: bool,
     pub total_bytes: u64,
     pub total_ms: u64,
+}
+
+/// The result of taking unavailable files out of the queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemovedResult {
+    pub state: QueueState,
+    pub removed: usize,
 }
 
 /// The result of adding files or folders.

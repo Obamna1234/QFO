@@ -353,6 +353,20 @@ pub async fn retry_transfer(state: Shared<'_>) -> Result<StartInfo, CmdError> {
     noted(&state, blocking(move || me.resume_after_stop()).await?)
 }
 
+/// "Skip this file": takes the file at `index` of the stopped transfer out
+/// of the queue.
+#[tauri::command]
+pub fn skip_transfer_file(state: Shared<'_>, index: usize) -> Result<QueueState, CmdError> {
+    noted(&state, state.skip_file(index))
+}
+
+/// "Remove missing files from the queue".
+#[tauri::command]
+pub async fn remove_unavailable(state: Shared<'_>) -> Result<RemovedResult, CmdError> {
+    let me = Arc::clone(&state);
+    noted(&state, blocking(move || me.remove_unavailable()).await?)
+}
+
 #[tauri::command]
 pub fn pause_transfer(state: Shared<'_>) {
     state.pause();
