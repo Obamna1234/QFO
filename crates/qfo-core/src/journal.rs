@@ -289,21 +289,59 @@ impl JournalLock {
     }
 }
 
+/// How old a leftover temporary file of [`write_atomic`] must be before it
+/// is removed (younger ones may belong to a save in progress).
+const STALE_TEMP_SECS: u64 = 60 * 60;
+
+/// A name part that no one can predict: process id, a counter and the time,
+/// hashed.
+fn unpredictable_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut h = blake3::Hasher::new();
+    h.update(&std::process::id().to_le_bytes());
+    h.update(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    h.update(&now.as_nanos().to_le_bytes());
+    let local = 0u8;
+    h.update(&(std::ptr::addr_of!(local) as usize).to_le_bytes());
+    h.finalize().to_hex()[..16].to_string()
+}
+
 /// Writes `bytes` to `path` through a temporary file in the same folder,
 /// flushed to disk, then renamed over `path`.
+///
+/// The temporary file gets an unpredictable name and is created with
+/// `create_new` (`O_EXCL`), which never opens an existing file or follows a
+/// link: a link planted at a predictable temporary name could otherwise
+/// make QFO overwrite the file it points to. Leftover temporary files of
+/// this kind for `path` (from a crash) are removed once they are an hour
+/// old, but only regular files, never links.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "qfo".into());
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
+    let prefix = format!(".{name}.");
+    let mut attempt = 0;
+    let (tmp, mut f) = loop {
+        let tmp = dir.join(format!("{prefix}{}.tmp", unpredictable_suffix()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = written.and_then(|_| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -313,5 +351,32 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             let _ = d.sync_all();
         }
     }
+    remove_stale_temps(dir, &prefix);
     Ok(())
+}
+
+/// Removes leftover temporary files `<prefix>*.tmp` of [`write_atomic`] in
+/// `dir` that are regular files at least [`STALE_TEMP_SECS`] old.
+fn remove_stale_temps(dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let n = entry.file_name();
+        let n = n.to_string_lossy();
+        if !(n.starts_with(prefix) && n.ends_with(".tmp")) {
+            continue;
+        }
+        // DirEntry::metadata does not follow links.
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age.as_secs() >= STALE_TEMP_SECS);
+        if meta.file_type().is_file() && old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }

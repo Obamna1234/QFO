@@ -1110,6 +1110,50 @@ fn network_and_device_paths_are_refused_on_windows() {
     assert!(plan(&[], &canon, &PlanOptions::new(OrderMethod::Both), &StdFs).is_ok());
 }
 
+/// write_atomic: a link planted at the old, predictable temporary name
+/// (`.<name>.<pid>.tmp`) in the journal folder is never followed; the
+/// temporary file has an unpredictable name and is created exclusively.
+/// Old leftover temporary files are removed, links and fresh ones are not.
+#[cfg(unix)]
+#[test]
+fn planted_temp_links_are_not_followed() {
+    use qfo_core::journal::write_atomic;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("j");
+    fs::create_dir_all(&dir).unwrap();
+    let victim = t.path().join("victim");
+    fs::write(&victim, b"precious").unwrap();
+    let target = dir.join("queue.json");
+    let planted = dir.join(format!(".queue.json.{}.tmp", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+    let stale = dir.join(".queue.json.0123456789abcdef.tmp");
+    fs::write(&stale, b"left over").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let fresh = dir.join(".queue.json.fedcba9876543210.tmp");
+    fs::write(&fresh, b"in progress").unwrap();
+
+    for round in 0..3 {
+        let body = format!("round {round}");
+        write_atomic(&target, body.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), body);
+    }
+    assert_eq!(fs::read(&victim).unwrap(), b"precious");
+    assert!(fs::symlink_metadata(&planted)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!stale.exists());
+    assert!(fresh.exists());
+    // Nothing else is left behind.
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+}
+
 /// M2: a link swapped in after the scan is never followed (the pen test
 /// copied ~/.ssh/id_rsa this way), even without a recorded identity.
 #[cfg(unix)]
