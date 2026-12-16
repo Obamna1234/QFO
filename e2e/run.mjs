@@ -25,20 +25,30 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { Driver, KEY, sleep } from "./lib/webdriver.mjs";
 import { makeLibrary, rng, sha256 } from "./lib/library.mjs";
-import { runOutcome } from "./lib/outcome.mjs";
+import { leaksIn, privateNeedles, runOutcome, wholeNumber } from "./lib/outcome.mjs";
 
 const env = process.env;
+/** A whole-number setting from the environment; a typo stops the run instead of becoming NaN (finding P-L4). */
+function numberSetting(name, fallback) {
+  try {
+    return wholeNumber(name, env[name], fallback);
+  } catch (e) {
+    console.error(e.message);
+    process.exit(2);
+  }
+}
 const cfg = {
   app: env.QFO_APP && resolve(env.QFO_APP),
   cli: env.QFO_CLI && resolve(env.QFO_CLI),
   out: resolve(env.QFO_E2E_OUT || "e2e-report"),
-  seed: Number(env.QFO_SEED || 20261216),
-  actions: Number(env.QFO_ACTIONS || 400),
-  port: Number(env.QFO_E2E_PORT || 4444),
+  seed: numberSetting("QFO_SEED", 20261216),
+  actions: numberSetting("QFO_ACTIONS", 400),
+  port: numberSetting("QFO_E2E_PORT", 4444),
   driver: env.TAURI_DRIVER || "tauri-driver",
   native: env.QFO_NATIVE_DRIVER || "",
   only: (env.QFO_E2E_ONLY || "journey,chaos").split(","),
@@ -93,6 +103,18 @@ async function screenshot(file) {
   }
 }
 
+/**
+ * The running step's cancellation flag. A step that runs out of time is
+ * reported at once, but its code would go on clicking in the background
+ * and disturb the next step; `until()` and `stopIfCancelled()` end it at
+ * the next wait instead (finding P-L5).
+ */
+const stepScope = new AsyncLocalStorage();
+function stopIfCancelled() {
+  const c = stepScope.getStore();
+  if (c?.cancelled) throw new Error(`cancelled: ${c.cancelled}`);
+}
+
 /** Runs one step: PASS unless it throws. `critical` steps block the rest on failure. */
 async function step(name, fn, { critical = false, timeoutMs = 180_000 } = {}) {
   const n = steps.length + 1;
@@ -105,11 +127,18 @@ async function step(name, fn, { critical = false, timeoutMs = 180_000 } = {}) {
   } else {
     try {
       let timer;
+      const scope = { cancelled: "" };
       const limit = new Promise((_, rej) => {
-        timer = setTimeout(() => rej(new Error(`step took longer than ${timeoutMs / 1000} s (hang?)`)), timeoutMs);
+        timer = setTimeout(() => {
+          scope.cancelled = `step "${name}" ran out of time`;
+          rej(new Error(`step took longer than ${timeoutMs / 1000} s (hang?)`));
+        }, timeoutMs);
       });
-      detail = (await Promise.race([fn(), limit])) ?? "";
-      clearTimeout(timer);
+      try {
+        detail = (await Promise.race([stepScope.run(scope, fn), limit])) ?? "";
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (e) {
       status = e instanceof Outcome ? e.status : "fail";
       detail = e?.message ?? String(e);
@@ -210,6 +239,7 @@ async function until(fn, { ms = 15_000, what = "condition" } = {}) {
   const end = Date.now() + ms;
   let last;
   for (;;) {
+    stopIfCancelled();
     try {
       last = await fn();
       if (last) return last;
@@ -561,13 +591,29 @@ if (cfg.only.includes("journey")) {
     await click("Copy log", { exact: true });
     const pre = await until(() => d.exec('const p = document.querySelector("[aria-label=\'Text to copy\']"); return p && p.textContent.length > 20 && p.textContent;'), { what: "the preview" });
     await click("Copy to clipboard");
-    await sleep(800);
-    const clip = readClipboard();
-    await d.keys(KEY.Escape).catch(() => {});
-    if (clip === null) throw blocked("no clipboard tool on this system (xclip, Get-Clipboard, pbpaste)");
-    if (norm(clip) !== norm(pre)) throw new Error(`clipboard (${clip.length} chars) differs from the preview (${pre.length} chars)`);
-    const leaks = [libRoot, destRoot].filter((s) => clip.includes(s));
-    if (leaks.length) throw new Error("the copied log holds private paths");
+    if (readClipboard() === null) {
+      await d.keys(KEY.Escape).catch(() => {});
+      throw blocked("no clipboard tool on this system (xclip, Get-Clipboard, pbpaste)");
+    }
+    // Poll rather than sleep a fixed time: the copy is asynchronous (finding P-L5).
+    let clip = "";
+    try {
+      await until(() => {
+        clip = readClipboard() ?? "";
+        return norm(clip) === norm(pre);
+      }, { what: "the clipboard to hold the preview" });
+    } finally {
+      await d.keys(KEY.Escape).catch(() => {});
+    }
+    // Anything that names this computer, its user or the library (finding P-L3).
+    const needles = privateNeedles({
+      paths: [libRoot, destRoot, work, hooks],
+      names: [...new Set(lib.files.flatMap((f) => f.rel.split("/")))],
+      user: userInfo().username,
+      home: homedir(),
+    });
+    const leaks = leaksIn(clip, needles);
+    if (leaks.length) throw new Error(`the copied log holds private text: ${leaks.join(", ")}`);
     return `clipboard holds exactly the previewed text (${pre.split("\n").length} lines), scrubbed`;
   });
 
@@ -687,6 +733,7 @@ if (cfg.only.includes("chaos")) {
       const actionLog = [];
       const did = (what) => actionLog.push(`${String(actionLog.length + 1).padStart(3)} ${what}`);
       for (let i = 0; i < cfg.actions; i++) {
+        stopIfCancelled();
         const roll = r.next();
         if (i % 25 === 0) writeFileSync(join(cfg.out, "chaos-actions.txt"), actionLog.join("\n") + "\n");
         try {
