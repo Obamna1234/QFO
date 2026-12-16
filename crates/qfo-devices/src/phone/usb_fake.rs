@@ -36,6 +36,11 @@ pub struct Framing {
     pub drip: Option<Duration>,
     /// The next answer carries this transaction id instead of the right one.
     pub wrong_tid_once: bool,
+    /// GetPartialObject sends the whole file, whatever was asked for.
+    pub ignore_length: bool,
+    /// A response shares the packet the data ended in (no short packet
+    /// between them).
+    pub glue_response: bool,
     /// The control pipe fails too (the phone is gone or wedged).
     pub control_dead: bool,
     /// After a Cancel Request the phone says "busy" this many times.
@@ -156,6 +161,14 @@ impl Phone {
         u16le(&mut c, code);
         u32le(&mut c, tid);
         c.extend_from_slice(payload);
+        if kind == ptp::CT_RESPONSE && self.framing.glue_response {
+            if let Some(last) = self.inq.back_mut() {
+                if !last.is_empty() && last.len() + c.len() < PACKET {
+                    last.extend_from_slice(&c);
+                    return;
+                }
+            }
+        }
         for p in c.chunks(PACKET) {
             self.inq.push_back(p.to_vec());
         }
@@ -282,6 +295,11 @@ impl Phone {
                 };
                 match self.objects.get(&p(0)) {
                     Some(o) if !o.folder => {
+                        let len = if self.framing.ignore_length {
+                            u32::try_from(o.size).unwrap_or(u32::MAX)
+                        } else {
+                            len
+                        };
                         let d = self.read(o, off, len);
                         let n = d.len() as u32;
                         self.data(op, tid, &d);
@@ -509,6 +527,7 @@ impl FakePhone {
             phone: self.clone(),
             timeout: Duration::from_secs(1),
             current: Vec::new(),
+            current_short: false,
         })
     }
 
@@ -561,8 +580,9 @@ impl FakePhone {
 struct FakeTransport {
     phone: FakePhone,
     timeout: Duration,
-    /// What is left of the packet being read.
+    /// What is left of the packet being read, and whether it was short.
     current: Vec<u8>,
+    current_short: bool,
 }
 
 impl FakeTransport {
@@ -608,13 +628,28 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.current.is_empty() {
+            // Zero-length packets are not seen in a stream.
+            let p = self.packet()?;
+            self.current_short = p.len() < PACKET;
+            self.current = p;
+        }
+        let n = buf.len().min(self.current.len());
+        buf[..n].copy_from_slice(&self.current[..n]);
+        self.current.drain(..n);
+        Ok(n)
+    }
+
     fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()> {
+        if !self.current.is_empty() {
+            out.append(&mut self.current);
+            if self.current_short || out.len() > cap {
+                return Ok(());
+            }
+        }
         loop {
-            let p = if self.current.is_empty() {
-                self.packet()?
-            } else {
-                std::mem::take(&mut self.current)
-            };
+            let p = self.packet()?;
             out.extend_from_slice(&p);
             if p.len() < PACKET || out.len() > cap {
                 return Ok(());

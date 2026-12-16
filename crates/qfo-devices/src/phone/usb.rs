@@ -64,6 +64,18 @@ fn protocol_error(what: &str) -> io::Error {
     )
 }
 
+/// A response from its header and parameters.
+fn response_of(h: &ptp::Header, body: &[u8]) -> Response {
+    Response {
+        code: h.code,
+        transaction: h.transaction,
+        params: body
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    }
+}
+
 /// What a response code means for QFO.
 fn response_error(code: u16) -> io::Error {
     use io::ErrorKind as K;
@@ -112,6 +124,10 @@ pub(crate) trait Transport: Send {
     fn write(&mut self, data: &[u8]) -> io::Result<()>;
     /// Ends the message being sent (a short or zero-length packet).
     fn end_message(&mut self) -> io::Result<()>;
+    /// Reads from the bulk IN pipe as a stream (packet boundaries,
+    /// zero-length packets included, are not seen); never returns 0 bytes
+    /// for a non-empty `buf`.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     /// Appends what arrives on the bulk IN pipe up to the end of a short
     /// packet, stopping once `out` holds more than `cap` bytes.
     fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()>;
@@ -201,6 +217,13 @@ impl Transport for NusbTransport {
 
     fn end_message(&mut self) -> io::Result<()> {
         self.writer()?.flush_end().map_err(usb_err)
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.reader()?.read(buf).map_err(usb_err)? {
+            0 if !buf.is_empty() => Err(not_connected()),
+            n => Ok(n),
+        }
     }
 
     fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()> {
@@ -379,26 +402,52 @@ impl Session {
         self.io.end_message()
     }
 
-    /// Reads one container (up to a short packet), at most `cap` bytes.
-    fn read_message(&mut self, cap: usize) -> io::Result<Vec<u8>> {
-        let mut v = Vec::new();
-        self.io.read_to_short(&mut v, cap)?;
-        if v.len() > cap {
-            return Err(io::Error::new(
+    fn read_exact(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.io.read(buf)?;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    /// Reads one container: its header, then exactly the length the header
+    /// gives, so packet boundaries do not matter (a missing zero-length
+    /// packet, or a response straight after the data, R-M3). A length of
+    /// 0xFFFFFFFF ("more than 4 GB") is read up to a short packet. At most
+    /// `cap` bytes after the header.
+    fn read_container(&mut self, cap: usize) -> io::Result<(ptp::Header, Vec<u8>)> {
+        let mut head = [0u8; ptp::HEADER_LEN];
+        self.read_exact(&mut head)?;
+        let h = ptp::parse_header(&head)?;
+        let too_much = || {
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the phone sent more data than expected",
-            ));
+            )
+        };
+        if h.length == u32::MAX {
+            let mut v = Vec::new();
+            self.io.read_to_short(&mut v, cap)?;
+            if v.len() > cap {
+                return Err(too_much());
+            }
+            return Ok((h, v));
         }
-        Ok(v)
+        let len = h.length as usize - ptp::HEADER_LEN;
+        if len > cap {
+            return Err(too_much());
+        }
+        let mut v = vec![0u8; len];
+        self.read_exact(&mut v)?;
+        Ok((h, v))
     }
 
     fn read_response(&mut self, tid: u32) -> io::Result<Response> {
-        let msg = self.read_message(ptp::HEADER_LEN + 5 * 4)?;
-        let r = ptp::parse_response(&msg)?;
-        if r.transaction != tid {
+        let (h, body) = self.read_container(5 * 4)?;
+        if h.kind != ptp::CT_RESPONSE || h.transaction != tid {
             return Err(protocol_error("transaction id"));
         }
-        Ok(r)
+        Ok(response_of(&h, &body))
     }
 
     /// One transaction: command, optional data out, optional data in (at
@@ -422,18 +471,13 @@ impl Session {
             msg.extend_from_slice(data);
             self.send_message(&msg)?;
         }
-        let first = self.read_message(ptp::HEADER_LEN + in_cap.max(5 * 4))?;
-        let h = ptp::parse_header(&first)?;
+        let (h, body) = self.read_container(in_cap.max(5 * 4))?;
         if h.transaction != tid {
             return Err(protocol_error("transaction id"));
         }
         match h.kind {
-            ptp::CT_RESPONSE => Ok((ptp::parse_response(&first)?, Vec::new())),
-            ptp::CT_DATA if h.code == op && in_cap > 0 => {
-                let len = (h.length as usize).min(first.len());
-                let data = first[ptp::HEADER_LEN..len].to_vec();
-                Ok((self.read_response(tid)?, data))
-            }
+            ptp::CT_RESPONSE if body.len() <= 5 * 4 => Ok((response_of(&h, &body), Vec::new())),
+            ptp::CT_DATA if h.code == op && in_cap > 0 => Ok((self.read_response(tid)?, body)),
             _ => Err(protocol_error("unexpected container")),
         }
     }

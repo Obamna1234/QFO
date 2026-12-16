@@ -1,6 +1,6 @@
 //! Tests of the MTP client against a fake phone ([`super::fake`]).
 
-use super::fake::{FakePhone, STORAGE_KEY};
+use super::fake::{FakePhone, Framing, STORAGE_KEY};
 use super::*;
 use std::time::Duration;
 
@@ -291,4 +291,75 @@ fn files_of_4_gb_or_more_report_their_real_size() {
         super::super::UNKNOWN_SIZE
     );
     assert_eq!(b.info(KEY, &format!("{small:08x}")).unwrap().size, 3);
+}
+
+/// R-M3: a container is read by the length in its header, not up to a
+/// short packet. A data phase that fills its last packet with no
+/// zero-length packet after it, a response in the same packet as the end
+/// of the data, and a data phase of length 0xFFFFFFFF all read at once
+/// (they used to wait 30 s for a short packet, then fail).
+#[test]
+fn containers_are_read_by_their_length() {
+    let data: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+    for (name, framing) in [
+        ("zlp", Framing::default()),
+        (
+            "no zlp",
+            Framing {
+                no_zlp: true,
+                ..Framing::default()
+            },
+        ),
+        (
+            "glued",
+            Framing {
+                glue_response: true,
+                ..Framing::default()
+            },
+        ),
+        (
+            "unknown length",
+            Framing {
+                unknown_length: true,
+                ..Framing::default()
+            },
+        ),
+    ] {
+        let phone = FakePhone::new();
+        let h = phone.file(0, "a.mp3", &data);
+        let b = connect(&phone);
+        phone.lock().framing = framing;
+        let id = format!("{h:08x}");
+        // 500 bytes: a 512-byte container, exactly one full packet.
+        for (off, len) in [(0usize, 500usize), (10, 100), (0, 1012), (1, 4999)] {
+            let mut buf = vec![0u8; len];
+            let started = std::time::Instant::now();
+            let n = b.read_at(KEY, &id, off as u64, &mut buf).unwrap();
+            assert!(
+                started.elapsed() < Duration::from_millis(250),
+                "{name}: waited for a short packet"
+            );
+            assert_eq!(&buf[..n], &data[off..off + len], "{name} {off}+{len}");
+        }
+        assert_eq!(b.list(KEY, STORAGE_KEY, None).unwrap().len(), 1, "{name}");
+        assert!(phone.lock().cancels.is_empty(), "{name}");
+    }
+}
+
+/// More data than asked for ends the connection (it is not read away).
+#[test]
+fn a_container_longer_than_asked_for_is_refused() {
+    let phone = FakePhone::new();
+    let h = phone.file(0, "a.mp3", &[1u8; 4000]);
+    let b = connect(&phone);
+    // The phone answers GetPartialObject with the whole file.
+    let id = format!("{h:08x}");
+    let mut buf = [0u8; 100];
+    phone.lock().framing.ignore_length = true;
+    let e = b.read_at(KEY, &id, 0, &mut buf).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        b.read_at(KEY, &id, 0, &mut buf).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
 }
