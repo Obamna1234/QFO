@@ -49,7 +49,7 @@
     searchText = "";
     void q.search("");
   }
-  const selCount = $derived(q.selection.ids.size);
+  const selCount = $derived(q.selectedCount);
   const empty = $derived(q.order.length === 0);
 </script>
 

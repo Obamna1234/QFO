@@ -102,6 +102,13 @@ describe("reordering", () => {
 describe("selection", () => {
   const shown = [10, 20, 30, 40, 50];
 
+  it("acts only on shown rows while a search filters (R1)", () => {
+    const picked = new Set([10, 30, 50]);
+    expect(sel.actionable(picked, shown, null)).toEqual([10, 30, 50]);
+    expect(sel.actionable(picked, shown, [30, 40])).toEqual([30]);
+    expect(sel.actionable(picked, shown, [])).toEqual([]);
+  });
+
   it("click selects one, toggle adds and removes, shift selects a range", () => {
     let s = sel.click(sel.empty(), shown, 1, { shift: false, toggle: false });
     expect([...s.ids]).toEqual([20]);

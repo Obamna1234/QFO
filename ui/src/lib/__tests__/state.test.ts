@@ -77,3 +77,22 @@ describe("session (Q4)", () => {
     expect(calls.map((c) => c.cmd)).toContain("stopAndClose");
   });
 });
+
+describe("search and selection (R1)", () => {
+  it("Delete while searching removes only the selected tracks that are shown", async () => {
+    const app = new AppState();
+    await app.queue.apply(qs([1, 2, 3, 4, 5]));
+    app.queue.selection = { ids: new Set([1, 2, 4]), anchor: 0 };
+    replies.queueSearch = () => [2, 3, 4];
+    await app.queue.search("x");
+    expect(app.queue.selectedCount).toBe(2);
+    replies.queueRemove = (ids) => qs([1, 3, 5].concat((ids as number[]).length === 2 ? [] : [99]));
+    await app.removeSelected();
+    const call = calls.find((c) => c.cmd === "queueRemove")!;
+    expect(call.args[0]).toEqual([2, 4]);
+    // Without a search, the whole selection.
+    await app.queue.search("");
+    app.queue.selection = { ids: new Set([1, 3]), anchor: 0 };
+    expect(app.queue.selectedInOrder()).toEqual([1, 3]);
+  });
+});

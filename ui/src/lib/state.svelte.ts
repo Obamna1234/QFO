@@ -44,6 +44,10 @@ export class QueueStore {
   sortKey = $state<SortKey>("auto");
 
   shown = $derived(this.filtered ?? this.order);
+  /** How many selected tracks Delete would remove. */
+  selectedCount = $derived(
+    this.filtered ? sel.actionable(this.selection.ids, this.order, this.filtered).length : this.selection.ids.size,
+  );
   filtering = $derived(this.filtered !== null);
 
   async apply(s: QueueState): Promise<void> {
@@ -76,8 +80,9 @@ export class QueueStore {
     if (this.query === q) this.filtered = ids;
   }
 
+  /** The selected tracks an action applies to (only shown ones while searching). */
   selectedInOrder(): number[] {
-    return sel.inOrder(this.selection.ids, this.order);
+    return sel.actionable(this.selection.ids, this.order, this.filtered);
   }
 }
 

@@ -55,3 +55,15 @@ export function inOrder(sel: ReadonlySet<number>, order: readonly number[]): num
   if (sel.size === 0) return [];
   return order.filter((id) => sel.has(id));
 }
+
+/**
+ * The selected ids an action applies to, in queue order: while a search
+ * filters the list, only the selected rows that are shown (finding R1:
+ * Delete removed selected tracks the search had hidden).
+ */
+export function actionable(sel: ReadonlySet<number>, order: readonly number[], shown: readonly number[] | null): number[] {
+  const ids = inOrder(sel, order);
+  if (!shown) return ids;
+  const visible = new Set(shown);
+  return ids.filter((id) => visible.has(id));
+}
