@@ -146,6 +146,15 @@ pub struct PhoneInfo {
     pub storages: Vec<StorageInfo>,
 }
 
+/// The size of a file whose size the phone did not say.
+pub const UNKNOWN_SIZE: u64 = u64::MAX;
+
+/// Whether a reported size cannot be trusted: unknown, or 0xFFFFFFFF,
+/// which MTP's 32-bit size field uses for "4 GB or more" (R-M2).
+pub fn size_unknown(size: u64) -> bool {
+    size == UNKNOWN_SIZE || size == u64::from(u32::MAX)
+}
+
 /// A file or folder on a phone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectInfo {
@@ -153,6 +162,7 @@ pub struct ObjectInfo {
     /// The name as the phone reports it (untrusted: may be anything).
     pub name: String,
     pub is_folder: bool,
+    /// The size in bytes ([`UNKNOWN_SIZE`] if the phone did not say).
     pub size: u64,
     pub modified: Option<SystemTime>,
 }

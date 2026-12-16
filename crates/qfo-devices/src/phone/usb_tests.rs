@@ -265,3 +265,30 @@ fn files_are_renamed_through_the_object_file_name() {
         io::ErrorKind::Unsupported
     );
 }
+
+/// R-M2: a file of 4 GB or more says 0xFFFFFFFF in its object
+/// information; its real size comes from the ObjectSize property, and is
+/// unknown (never 4 GB) when the phone cannot tell.
+#[test]
+fn files_of_4_gb_or_more_report_their_real_size() {
+    let phone = FakePhone::new();
+    let h = phone.sparse_file(0, "big.flac", b"fLaC", 5 << 30);
+    let b = connect(&phone);
+    let id = format!("{h:08x}");
+    assert_eq!(b.info(KEY, &id).unwrap().size, 5 << 30);
+    assert_eq!(b.list(KEY, STORAGE_KEY, None).unwrap()[0].size, 5 << 30);
+
+    let phone = FakePhone::new();
+    phone
+        .lock()
+        .ops
+        .retain(|op| *op != ptp::OP_GET_OBJECT_PROP_VALUE);
+    let h = phone.sparse_file(0, "big.flac", b"fLaC", 5 << 30);
+    let small = phone.file(0, "small.mp3", b"abc");
+    let b = connect(&phone);
+    assert_eq!(
+        b.info(KEY, &format!("{h:08x}")).unwrap().size,
+        super::super::UNKNOWN_SIZE
+    );
+    assert_eq!(b.info(KEY, &format!("{small:08x}")).unwrap().size, 3);
+}

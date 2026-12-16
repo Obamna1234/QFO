@@ -270,6 +270,7 @@ impl PhoneFs {
         if info.is_folder {
             return Err(io::Error::new(io::ErrorKind::IsADirectory, "a folder"));
         }
+        check_size(&info)?;
         Ok(self.reader(&p, info))
     }
 
@@ -282,6 +283,19 @@ impl PhoneFs {
             can_rename: false,
         })
     }
+}
+
+/// A file whose size the phone did not tell is never read: a copy cut at
+/// the 4 GB that MTP's size field can hold would verify against itself
+/// (R-M2).
+fn check_size(info: &ObjectInfo) -> io::Result<()> {
+    if super::size_unknown(info.size) {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "the phone did not say how big this file is (4 GB or more)",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether two dates are the same to the second (MTP dates have seconds).
@@ -542,6 +556,7 @@ impl DestFs for PhoneFs {
         let mut r = self.open_file(path)?;
         // The listing may predate the last write: ask for the real size.
         r.info = self.inner.backend.info(&r.dev, &r.info.id)?;
+        check_size(&r.info)?;
         Ok(VerifyRead {
             reader: Box::new(r),
             read_back: ReadBack::Device,
@@ -833,6 +848,9 @@ impl Scan<'_> {
         if !self.seen.insert(p.clone()) {
             self.issue(ScanIssueKind::Duplicate, path, None);
             return;
+        }
+        if let Err(e) = check_size(&info) {
+            return self.issue(ScanIssueKind::Unreadable, path, Some(e.to_string()));
         }
         let mut r = self.fs.reader(&p, info.clone());
         r.budget = Some(TAG_READ_BUDGET);

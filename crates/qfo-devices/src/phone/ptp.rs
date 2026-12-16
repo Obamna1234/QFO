@@ -77,6 +77,7 @@ pub const AT_GENERIC_FOLDER: u16 = 0x0001;
 /// Properties.
 pub const OPC_DATE_MODIFIED: u16 = 0xDC09;
 pub const OPC_OBJECT_FILE_NAME: u16 = 0xDC07;
+pub const OPC_OBJECT_SIZE: u16 = 0xDC04;
 pub const DPC_DEVICE_FRIENDLY_NAME: u16 = 0xD402;
 /// Data type "string" in property descriptions.
 pub const DT_STR: u16 = 0xFFFF;

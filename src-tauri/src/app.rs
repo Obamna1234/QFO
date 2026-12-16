@@ -928,7 +928,12 @@ impl App {
                     token: inner.token(p),
                     name: clean_line(&o.name, 255),
                     folder: o.is_folder,
-                    size: o.size,
+                    // Unknown (4 GB or more without a real size): not shown.
+                    size: if qfo_devices::phone::size_unknown(o.size) {
+                        0
+                    } else {
+                        o.size
+                    },
                     audio,
                 })
             })

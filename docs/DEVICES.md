@@ -208,7 +208,9 @@ The same engine and checks as for drives (`crates/qfo-core/src/transfer.rs`,
 - **Default method for phones: Both** (numbered names and ordered dates).
 - Phone sources work the same in reverse: phone to USB stick, phone to this
   computer. A track added from a phone is refused if the file on the phone
-  changed (size or date) since it was added.
+  changed (size or date) since it was added. Files of 4 GB or more are read
+  with their real size (MTP's ObjectSize property, 64 bits); if the phone
+  can't tell it, the file is refused instead of being copied cut at 4 GB.
 - **Not from a phone to the same phone.** MTP gives one connection per phone,
   and a file being sent holds it, so the phone can't be read at the same time.
   The check refuses such tracks (QFO-E109: "Copy the music to this computer

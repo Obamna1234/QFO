@@ -113,7 +113,6 @@ const DEFAULT_OPS: &[u16] = &[
 ];
 
 const OP_GET_PARTIAL_OBJECT_64: u16 = 0x95C1;
-const OPC_OBJECT_SIZE: u16 = 0xDC04;
 const OPC_OBJECT_FILE_NAME: u16 = 0xDC07;
 
 fn u16le(v: &mut Vec<u8>, x: u16) {
@@ -316,7 +315,7 @@ impl Phone {
                 }
             }
             ptp::OP_GET_OBJECT_PROP_VALUE => match self.objects.get(&p(0)) {
-                Some(o) if p(1) == u32::from(OPC_OBJECT_SIZE) => {
+                Some(o) if p(1) == u32::from(ptp::OPC_OBJECT_SIZE) => {
                     let d = o.size.to_le_bytes();
                     self.data(op, tid, &d);
                     self.respond(ptp::RC_OK, tid, &[]);

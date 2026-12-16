@@ -1169,3 +1169,38 @@ fn pausing_mid_file_lets_go_of_the_phone() {
         assert_eq!(f.data, std::fs::read(&pf.source).unwrap());
     }
 }
+
+/// R-M2: a file on a phone whose size the phone gives only as MTP's
+/// 32-bit "4 GB or more" is refused, never copied cut at 4 GB (and then
+/// "verified" against the same cut read).
+#[test]
+fn a_phone_file_of_unknown_size_is_refused() {
+    let (m, key) = phone();
+    let mut head = TINY_MP3.to_vec();
+    head.extend_from_slice(&[0; 64]);
+    m.put_sized(&key, STORAGE, "Music", "long mix.mp3", &head, 5 << 30);
+    m.put(&key, STORAGE, "Music", "short.mp3", &mp3("short", 10));
+    m.set_faults(
+        &key,
+        MockFaults {
+            sizes_capped: true,
+            ..MockFaults::default()
+        },
+    );
+    let pfs = PhoneFs::new(Arc::clone(&m) as Arc<dyn PhoneBackend>);
+    let r = scan_phone(
+        &pfs,
+        &[folder(&key, &["Music"])],
+        &ScanOptions::default(),
+        &NullSink,
+    );
+    assert_eq!(r.files.len(), 1);
+    assert!(r.files[0].path.ends_with("short.mp3"));
+    assert!(r
+        .issues
+        .iter()
+        .any(|i| i.detail.as_deref().unwrap_or("").contains("how big")));
+    let src = MixedSource { phone: Some(pfs) };
+    let big = folder(&key, &["Music", "long mix.mp3"]);
+    assert!(qfo_core::srcfile::SourceFs::open(&src, &big, None).is_err());
+}

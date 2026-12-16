@@ -24,7 +24,7 @@
 use super::ptp::{self, Response};
 use super::{
     is_apple_mobile, is_mtp_interface, local_offset_secs, not_connected, ObjectId, ObjectInfo,
-    PhoneBackend, PhoneCaps, PhoneInfo, PhoneState, StorageInfo, Upload,
+    PhoneBackend, PhoneCaps, PhoneInfo, PhoneState, StorageInfo, Upload, UNKNOWN_SIZE,
 };
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, Direction, In, Out, Recipient};
 use nusb::MaybeFuture;
@@ -489,11 +489,27 @@ impl Session {
     fn object_info(&mut self, h: u32) -> io::Result<ObjectInfo> {
         let (_, d) = self.ok(ptp::OP_GET_OBJECT_INFO, &[h], None, 64 * 1024)?;
         let o = ptp::parse_object_info(&d)?;
+        let size = if o.compressed_size == u32::MAX && !o.is_folder() {
+            // "4 GB or more": the real size is the ObjectSize property
+            // (64 bits). Without it the size is unknown, never 4 GB (R-M2).
+            match self.ok(
+                ptp::OP_GET_OBJECT_PROP_VALUE,
+                &[h, u32::from(ptp::OPC_OBJECT_SIZE)],
+                None,
+                8,
+            ) {
+                Ok((_, v)) => ptp::Reader::new(&v).u64().unwrap_or(UNKNOWN_SIZE),
+                Err(e) if fatal(&e) => return Err(e),
+                Err(_) => UNKNOWN_SIZE,
+            }
+        } else {
+            u64::from(o.compressed_size)
+        };
         Ok(ObjectInfo {
             id: format!("{h:08x}"),
             name: o.file_name.clone(),
             is_folder: o.is_folder(),
-            size: u64::from(o.compressed_size),
+            size,
             modified: ptp::parse_datetime(&o.date_modified, local_offset_secs),
         })
     }
