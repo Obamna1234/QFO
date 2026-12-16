@@ -84,7 +84,10 @@ list above. Windows SmartScreen and macOS Gatekeeper will warn until the install
 - **qfo CLI: reproducible.** Two builds of the same commit in different folders give the same binary
   (`SOURCE_DATE_EPOCH` = commit time, build folders and the Cargo home remapped with
   `--remap-path-prefix`, LTO with one codegen unit). Checked by `reproducible.yml` on each system.
-  The `.tar.gz` around it is written with fixed names, owners and dates.
+  The `.tar.gz` around it is written with fixed names, owners and dates where GNU tar is available
+  (Linux). On macOS, `tar` is bsdtar, which cannot sort or fix owners: the binary inside is still
+  reproducible, but the `.tar.gz` bytes are not (the build log shows a notice). Compare the binary,
+  not the archive, there.
 - **Frontend (Vite build): deterministic** (two builds give identical files).
 - **Desktop app binary: not yet checked by CI.** `reproducible.yml` with *gui* builds it twice and reports
   the result as information only.

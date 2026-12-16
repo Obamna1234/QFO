@@ -50,9 +50,9 @@ if grep -q "QFO_E2E_DIR" "$app"; then
   exit 1
 fi
 
-copy() { # copy <glob pattern>
+copy() { # copy <folder> <file name pattern>; the folder is quoted, only the pattern is expanded
   local f
-  for f in $1; do
+  for f in "$1"/$2; do
     if [ -e "$f" ]; then
       cp "$f" "$out/"
       echo "  $(basename "$f")"
@@ -61,11 +61,11 @@ copy() { # copy <glob pattern>
 }
 echo "Release files in $out:"
 if [ "$bundle" = 1 ]; then
-  copy "target/release/bundle/deb/*.deb"
-  copy "target/release/bundle/rpm/*.rpm"
-  copy "target/release/bundle/nsis/*-setup.exe"
-  copy "target/release/bundle/msi/*.msi"
-  copy "target/release/bundle/dmg/*.dmg"
+  copy target/release/bundle/deb "*.deb"
+  copy target/release/bundle/rpm "*.rpm"
+  copy target/release/bundle/nsis "*-setup.exe"
+  copy target/release/bundle/msi "*.msi"
+  copy target/release/bundle/dmg "*.dmg"
 fi
 triple=$(rustc -vV | sed -n 's/^host: //p')
 cli="qfo-$version-$triple"
@@ -75,10 +75,14 @@ if [ -n "$exe" ]; then
   (cd target/dist-cli && rm -f "$out/$cli.zip" && 7z a -tzip -bd "$out/$cli.zip" "$cli" > /dev/null)
   echo "  $cli.zip"
 else
-  # Fixed owner, order and dates, so the archive itself is reproducible.
-  tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
-    -C target/dist-cli -cf - "$cli" 2> /dev/null | gzip -n > "$out/$cli.tar.gz" ||
+  # Fixed owner, order and dates, so the archive itself is reproducible (GNU tar). macOS's bsdtar
+  # lacks --sort: the fallback archive holds the same, reproducible binary, but the .tar.gz bytes
+  # differ from build to build (docs/RELEASING.md, Reproducibility).
+  if ! tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
+    -C target/dist-cli -cf - "$cli" 2> /dev/null | gzip -n > "$out/$cli.tar.gz"; then
+    echo "::notice title=Build::no GNU tar: $cli.tar.gz is not byte-identical between builds"
     tar -C target/dist-cli -czf "$out/$cli.tar.gz" "$cli"
+  fi
   echo "  $cli.tar.gz"
 fi
 ls -la "$out"

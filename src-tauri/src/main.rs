@@ -359,6 +359,14 @@ mod tests {
             e2e.contains("QFO_E2E_STRICT: \"1\""),
             "e2e runs strict in CI"
         );
+        // P-L7: only the file name pattern is expanded; the bsdtar archive caveat is documented.
+        let build = include_str!("../../.github/scripts/build-release.sh");
+        assert!(build.contains("for f in \"$1\"/$2; do"));
+        assert!(!build.contains("for f in $1;"));
+        assert!(
+            docs.contains("bsdtar"),
+            "RELEASING.md explains the macOS archive"
+        );
         // P-L6: the downloaded msedgedriver runs only if Microsoft signed it.
         let tools = include_str!("../../.github/scripts/install-e2e-tools.sh");
         let signed = tools
