@@ -1768,8 +1768,10 @@ impl App {
         // Another QFO (a second instance) sending to this folder: refused
         // here, before the start is reported, rather than only by the run
         // (finding C1-M1). The run takes the lock for itself.
-        if let Ok(None) =
-            qfo_core::journal::JournalLock::try_acquire(&self.journal_dir, &p.dest_dir)
+        if matches!(
+            qfo_core::journal::JournalLock::try_acquire(&self.journal_dir, &p.dest_dir),
+            Ok(None)
+        ) || matches!(io.dest.lock_folder(&p.dest_dir), Ok(None))
         {
             return Err(CmdError::new(
                 "QFO-E110",

@@ -703,6 +703,19 @@ impl Run<'_> {
                     "another transfer to this destination is already running",
                 )
             })?;
+        // ...and one transfer per destination folder, whatever journal
+        // folder the other one uses (finding C2-L5: two CLI runs with
+        // different --journal-dir overwrote each other's files).
+        let _folder_lock = self
+            .fs
+            .lock_folder(&plan.dest_dir)
+            .map_err(|e| self.dest_err(&e, "locking the destination folder"))?
+            .ok_or_else(|| {
+                QfoError::new(
+                    ErrorCode::E110,
+                    "another transfer into this folder is already running",
+                )
+            })?;
         let mut manifest = Manifest::load_for(&self.opts.journal_dir, &plan.dest_dir);
         let (mut journal, journal_problem) = self.open_journal(&mut manifest)?;
         let start = journal.first_unfinished().unwrap_or(journal.entries.len());

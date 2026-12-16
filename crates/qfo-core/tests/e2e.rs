@@ -1263,6 +1263,80 @@ fn second_engine_cannot_disturb_a_running_transfer() {
     assert!(Journal::load(&jdir).is_err());
 }
 
+/// C2-L5: two transfers into one folder with different journal folders
+/// (two CLI runs with different --journal-dir): the second is refused by
+/// the lock in the destination folder itself and touches nothing. The lock
+/// file is hidden, never in the playlist, and gone afterwards; one left by
+/// a crash blocks no one.
+#[test]
+fn one_transfer_per_destination_folder_whatever_the_journal_folder() {
+    use qfo_core::destfs::FOLDER_LOCK_NAME;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    for i in 0..3 {
+        let p = write_plain(&src, &format!("{i} - long.wav"));
+        let mut b = fs::read(&p).unwrap();
+        b.resize(16 * 4096, i as u8);
+        fs::write(&p, b).unwrap();
+    }
+    let q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    // A lock file left behind by a crash: not held, so it blocks no one.
+    fs::write(dest.join(FOLDER_LOCK_NAME), b"").unwrap();
+    let mut po = PlanOptions::new(OrderMethod::Both);
+    po.playlist = Some("Mix".into());
+    let p = Arc::new(plan(q.tracks(), &dest, &po, &StdFs).unwrap());
+    let jdir = t.path().join("journal-1");
+    let o = Arc::new(opts(&jdir));
+    // Paused before its first file: it holds its locks and waits.
+    let control = TransferControl::new();
+    control.pause();
+    let first = {
+        let (control, p, o) = (Arc::clone(&control), Arc::clone(&p), Arc::clone(&o));
+        std::thread::spawn(move || TransferEngine::new().run(&p, &StdFs, &o, &control, &NullSink))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while Journal::list(&jdir).map_or(true, |l| l.is_empty()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first run never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        dest.join(FOLDER_LOCK_NAME).exists(),
+        "held while the transfer runs"
+    );
+
+    let mut o2 = opts(&t.path().join("journal-2"));
+    o2.conflict = ConflictPolicy::Replace;
+    let second = TransferEngine::new().run(&p, &StdFs, &o2, &TransferControl::default(), &NullSink);
+    assert_eq!(second.unwrap_err().code, ErrorCode::E110);
+    let after: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "the refused run touched nothing");
+
+    control.resume();
+    let r = first.join().unwrap().unwrap();
+    assert_eq!(r.counts.copied_now, 3);
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+    assert!(!dest.join(FOLDER_LOCK_NAME).exists(), "removed at the end");
+    let playlist = fs::read_to_string(dest.join(r.playlist.unwrap())).unwrap();
+    assert!(!playlist.contains(FOLDER_LOCK_NAME), "{playlist}");
+    // Now the other journal folder may send there.
+    TransferEngine::new()
+        .run(&p, &StdFs, &o2, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert!(!dest.join(FOLDER_LOCK_NAME).exists());
+}
+
 /// R-M4: files from an earlier QFO transfer are recognised from the
 /// per-destination manifest, and the "replace the earlier set" option removes
 /// only those (still unchanged) after the new set is written and verified.
