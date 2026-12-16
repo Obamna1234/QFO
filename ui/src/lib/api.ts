@@ -89,6 +89,7 @@ export interface PlanSummary {
   too_large: number;
   earlier_files: number;
   recommended: OrderMethod;
+  /** The playlist's file name, with ".m3u8". */
   playlist_name: string | null;
   examples: string[];
   step_secs: number;

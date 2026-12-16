@@ -100,7 +100,7 @@ function plan(): PlanSummary {
     too_large: 0,
     earlier_files: 0,
     recommended: "both",
-    playlist_name: "Road Trip",
+    playlist_name: "Road Trip.m3u8",
     examples: order.slice(0, 2).map((id, i) => `${String(i + 1).padStart(w, "0")} - ${rows.get(id)!.file}`),
     step_secs: 2,
     blocked: false,
@@ -122,7 +122,7 @@ function startInfo(): StartInfo {
     destination: destination!,
     method: "both",
     verify: true,
-    playlist_name: "Road Trip",
+    playlist_name: "Road Trip.m3u8",
   };
 }
 

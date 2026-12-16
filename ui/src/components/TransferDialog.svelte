@@ -3,7 +3,7 @@
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { api, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
-  import { bytes, clock, eta, plural, splitPrefix, transferSeconds } from "../lib/format";
+  import { bytes, clock, eta, plural, playlistFile, splitPrefix, transferSeconds } from "../lib/format";
   import { volumeIcon } from "../lib/devices";
 
   let { onClose }: { onClose: () => void } = $props();
@@ -259,7 +259,7 @@
             </button>
             <div>
               <b id="pl-label">Also write a playlist file (.m3u8)</b>
-              <small id="pl-desc">{plan?.playlist_name ?? "Named after the folder"}.m3u8, for players that read playlists</small>
+              <small id="pl-desc">{playlistFile(plan?.playlist_name)}, for players that read playlists</small>
             </div>
           </div>
           <div class="opt-row">

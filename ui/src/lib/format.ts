@@ -81,3 +81,8 @@ export function clock(d: Date): string {
     .map((x) => String(x).padStart(2, "0"))
     .join(":");
 }
+
+/** The playlist file shown to the user: the planned name already ends in ".m3u8" (finding Q6). */
+export function playlistFile(name: string | null | undefined): string {
+  return name ?? "Named after the folder (.m3u8)";
+}

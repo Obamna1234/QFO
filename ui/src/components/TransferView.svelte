@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
-  import { bytes, eta, plural } from "../lib/format";
+  import { bytes, eta, playlistFile, plural } from "../lib/format";
   import type { OrderMethod } from "../lib/api";
 
   const p = $derived(app.progress);
@@ -76,7 +76,7 @@
     if (info.playlist_name) {
       out.push({
         title: "Write playlist",
-        sub: `${info.playlist_name}.m3u8`,
+        sub: playlistFile(info.playlist_name),
         state: p.playlistDone || finished ? "done" : "wait",
         value: p.playlistDone || finished ? "Done" : "Waiting",
       });

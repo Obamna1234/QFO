@@ -321,6 +321,8 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     assert_eq!(plan.recommended, OrderMethod::Both);
     assert_eq!(plan.examples.len(), 2);
     assert!(plan.examples[0].ends_with("one.mp3"), "{:?}", plan.examples);
+    // Q6: the playlist name is the whole file name, shown as it is.
+    assert_eq!(plan.playlist_name.as_deref(), Some("dest.m3u8"));
 
     let info = app.start(request()).unwrap();
     assert_eq!(info.files.len(), 3);
@@ -336,6 +338,8 @@ fn a_transfer_runs_end_to_end_and_verifies() {
         .collect();
     names.sort();
     assert_eq!(names.len(), 4, "{names:?}"); // three tracks and the playlist
+    assert!(names.contains(&"dest.m3u8".to_string()), "{names:?}");
+    assert_eq!(info.playlist_name.as_deref(), Some("dest.m3u8"));
     assert!(events
         .lock()
         .unwrap()

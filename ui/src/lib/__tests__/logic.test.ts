@@ -10,7 +10,7 @@ import {
 import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
-import { bytes, discTrack, eta, playTime, splitPrefix, trackTime, transferSeconds } from "../format";
+import { bytes, discTrack, eta, playTime, playlistFile, splitPrefix, trackTime, transferSeconds } from "../format";
 import { fsLabel, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
@@ -253,5 +253,13 @@ describe("formatting", () => {
     expect(resolveTheme("system", false)).toBe("light");
     expect(resolveTheme("light", true)).toBe("light");
     expect(resolveTheme("dark", false)).toBe("dark");
+  });
+});
+
+describe("playlist file (Q6)", () => {
+  it("shows the planned name as it is, without a second extension", () => {
+    expect(playlistFile("run1.m3u8")).toBe("run1.m3u8");
+    expect(playlistFile("Road Trip (2).m3u8")).toBe("Road Trip (2).m3u8");
+    expect(playlistFile(null)).toMatch(/\.m3u8\)$/);
   });
 });
