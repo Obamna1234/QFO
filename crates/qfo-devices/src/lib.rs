@@ -1,11 +1,12 @@
 //! QFO device detection: USB sticks, external drives, SD cards and phones.
 //!
-//! Milestone 3 lists plain drives (mounted volumes) and watches for drives
-//! being plugged in or removed ([`volumes`], [`watch`]). Phones (MTP) come
-//! in milestone 4. Nothing here opens files on a drive or talks to the
-//! network: it only asks the operating system which volumes are mounted and
-//! how full they are.
+//! Plain drives (mounted volumes) are listed and watched for being plugged
+//! in or removed ([`volumes`], [`watch`]). Phones and players are reached
+//! over MTP ([`phone`]): Windows Portable Devices on Windows, QFO's own
+//! small MTP client over USB on macOS and Linux. Nothing here talks to the
+//! network.
 
+pub mod phone;
 pub mod volumes;
 pub mod watch;
 

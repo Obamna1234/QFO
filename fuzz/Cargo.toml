@@ -6,6 +6,7 @@
 #   cargo +nightly fuzz run read_tags
 #   cargo +nightly fuzz run queue_json
 #   cargo +nightly fuzz run m3u_write
+#   cargo +nightly fuzz run mtp_dataset
 [package]
 name = "qfo-fuzz"
 version = "0.0.0"
@@ -19,6 +20,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 qfo-core = { path = "../crates/qfo-core" }
+qfo-devices = { path = "../crates/qfo-devices" }
 
 # Keep this crate out of the parent workspace.
 [workspace]
@@ -48,6 +50,13 @@ bench = false
 [[bin]]
 name = "m3u_write"
 path = "fuzz_targets/m3u_write.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mtp_dataset"
+path = "fuzz_targets/mtp_dataset.rs"
 test = false
 doc = false
 bench = false

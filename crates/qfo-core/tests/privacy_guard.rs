@@ -75,6 +75,13 @@ const BANNED_SOURCE_PATTERNS: &[&str] = &[
     "UnixStream",
     "UnixListener",
     "UnixDatagram",
+    // Raw sockets of any kind, e.g. netlink (device hot-plug events).
+    "libc::socket",
+    "AF_NETLINK",
+    // nusb's hot-plug watcher opens a netlink socket on Linux; phones are
+    // found by polling the USB device list instead.
+    "watch_devices",
+    "nusb::hotplug",
 ];
 
 /// tokio features that pull in networking.
