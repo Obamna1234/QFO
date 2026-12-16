@@ -289,9 +289,9 @@ impl Worker {
         if let Some(m) = &self.manager {
             return Ok(m.clone());
         }
-        // SAFETY: plain COM object creation on this COM-initialised thread.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let m: IPortableDeviceManager =
+            // SAFETY: plain COM object creation on this COM-initialised thread.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe { CoCreateInstance(&PortableDeviceManager, None, CLSCTX_INPROC_SERVER).w()? };
         self.manager = Some(m.clone());
         Ok(m)
