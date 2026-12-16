@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import Icon from "./Icon.svelte";
   import Menu, { type MenuItem } from "./Menu.svelte";
   import TrackTable from "./TrackTable.svelte";
@@ -32,7 +33,7 @@
   ];
   const destItems = $derived<MenuItem[]>([
     ...app.volumes.map((v) => ({
-      label: `${v.name}…`,
+      label: `${safeText(v.name)}…`,
       hint: v.role === "destination" ? "Current" : undefined,
       action: () => void app.chooseDestination(v.id),
     })),
@@ -60,7 +61,7 @@
     <div class="page-head">
       <div>
         <div class="crumbs">Arrange <Icon name="chev-right" size={14} /> Queue</div>
-        <h1 id="page-title">{q.name}</h1>
+        <h1 id="page-title">{safeText(q.name)}</h1>
         <p>Drag tracks into the order you want. The destination will play them in exactly this order.</p>
       </div>
     </div>
@@ -128,7 +129,7 @@
       <div class="resume-bar" role="region" aria-label="Unfinished transfer">
         <Icon name="info" size={16} />
         <span
-          >An earlier transfer to <b>{app.destination?.volume_name ?? "the destination"}</b> did not finish:
+          >An earlier transfer to <b>{safeText(app.destination?.volume_name ?? "the destination")}</b> did not finish:
           {u.done.toLocaleString("en-GB")} of {plural(u.total, "track")} sent.</span
         >
         <span class="spacer"></span>
@@ -171,9 +172,9 @@
             <small>Send to</small>
             {#if app.destination}
               <b
-                >{app.destination.volume_name}
+                >{safeText(app.destination.volume_name)}
                 {#if app.destination.folder}<em aria-hidden="true">›</em>
-                  <span class="sr-only">folder</span>{app.destination.folder}{/if}</b
+                  <span class="sr-only">folder</span>{safeText(app.destination.folder)}{/if}</b
               >
             {:else}
               <b class="choose">Choose a drive or folder</b>

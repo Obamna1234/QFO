@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import { onMount, tick, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
@@ -234,12 +235,12 @@
               <span class="radio" class:on aria-hidden="true"></span>
               <div>
                 <b id="m-{m.id}"
-                  >{m.title}
+                  >{safeText(m.title)}
                   {#if plan?.recommended === m.id}<span class="tag"
                       ><Icon name="check" size={12} stroke={2.2} />Recommended for this device</span
                     >{/if}</b
                 >
-                <p id="md-{m.id}">{m.text}</p>
+                <p id="md-{m.id}">{safeText(m.text)}</p>
                 {#if m.id !== "sequential_timestamps" && prefixExamples.length}
                   <div class="eg" aria-label="Example names">
                     {#each prefixExamples as ex (ex)}
@@ -269,7 +270,7 @@
             <Icon name={volumeIcon(plan?.destination.volume_kind ?? null)} size={14} />
             <span class="fname"
               >{destName}{#if plan?.destination.folder}{" "}<em aria-hidden="true">›</em>
-                {plan.destination.folder}{/if}</span
+                {safeText(plan.destination.folder)}{/if}</span
             >
             <button type="button" class="btn ghost" onclick={changeFolder} disabled={app.picking}>Change</button>
           </div>
@@ -389,7 +390,7 @@
             <li class="err" role="alert">
               <Icon name="err" size={14} />
               <span
-                ><b class="mono">{planError.code}</b> {planError.message}<small>{planError.fix}</small>
+                ><b class="mono">{planError.code}</b> {safeText(planError.message)}<small>{safeText(planError.fix)}</small>
                 {#if planError.index != null}
                   <button type="button" class="btn" onclick={removeNamed}>Remove from queue</button>
                 {/if}
@@ -405,7 +406,7 @@
             {#each [...errors, ...warnings].slice(0, 4) as i, n (n)}
               <li class:err={i.severity === "error"}>
                 <Icon name={i.severity === "error" ? "err" : "warn"} size={14} />
-                <span><b class="mono">{i.code}</b> {i.message}<small>{i.fix}</small></span>
+                <span><b class="mono">{i.code}</b> {safeText(i.message)}<small>{safeText(i.fix)}</small></span>
               </li>
             {/each}
           </ul>

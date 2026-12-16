@@ -1,6 +1,7 @@
 // App state. The backend owns the queue; this keeps the order, a cache of
 // display rows by id, the selection and the transfer's progress.
 
+import { safeText } from "./display";
 import {
   api,
   asError,
@@ -218,7 +219,8 @@ export class AppState {
   announce(text: string): void {
     // Re-setting the same text must still be announced.
     this.status = "";
-    queueMicrotask(() => (this.status = text));
+    const shown = safeText(text);
+    queueMicrotask(() => (this.status = shown));
   }
 
   async run<T>(f: () => Promise<T>): Promise<T | undefined> {

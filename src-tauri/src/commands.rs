@@ -69,12 +69,20 @@ fn release_dialogs<R: Runtime>(app: &AppHandle<R>) {
 /// Asks the user a yes-or-no question in a dialog of the operating
 /// system, attached to the main window (never the interface's own: the
 /// interface cannot answer it). Must not run on the main thread.
+/// Text for a native dialog: without bidi controls or invisible format
+/// characters, so a file name in it cannot reverse the question (C2-L3).
+pub fn dialog_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !qfo_core::naming::is_deceptive_char(c))
+        .collect()
+}
+
 pub fn confirm_natively<R: Runtime>(app: &AppHandle<R>, c: &Confirmation) -> bool {
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
     let mut d = app
         .dialog()
-        .message(c.message.clone())
-        .title(c.title.clone())
+        .message(dialog_text(&c.message))
+        .title(dialog_text(&c.title))
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             c.ok.clone(),
@@ -536,4 +544,14 @@ pub fn log_clear(state: Shared<'_>) {
 #[tauri::command]
 pub fn log_set_debug(state: Shared<'_>, on: bool) {
     state.log_set_debug(on);
+}
+
+#[cfg(test)]
+mod dialog_text_tests {
+    /// C2-L3: a right-to-left override in a name cannot reverse a native question.
+    #[test]
+    fn native_dialog_text_has_no_bidi_controls() {
+        let q = "Replace '\u{202e}gnp.exe' and \u{2066}x\u{2069}?\nOK";
+        assert_eq!(super::dialog_text(q), "Replace 'gnp.exe' and x?\nOK");
+    }
 }

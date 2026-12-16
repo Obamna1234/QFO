@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { discTrack, trackTime, plural } from "../lib/format";
@@ -310,13 +311,13 @@
               ><span class="check" class:on aria-hidden="true">{#if on}<Icon name="check" size={12} stroke={2.4} />{/if}</span></span
             >
             <span role="gridcell" class="pos">{v.index + 1}</span>
-            <span role="gridcell" class="title" dir="auto">{r?.title ?? ""}</span>
-            <span role="gridcell" class="muted" dir="auto">{r?.artist ?? ""}</span>
-            <span role="gridcell" class="muted c-album" dir="auto">{r?.album ?? ""}</span>
+            <span role="gridcell" class="title" dir="auto">{safeText(r?.title ?? "")}</span>
+            <span role="gridcell" class="muted" dir="auto">{safeText(r?.artist ?? "")}</span>
+            <span role="gridcell" class="muted c-album" dir="auto">{safeText(r?.album ?? "")}</span>
             <span role="gridcell" class="num">{r ? discTrack(r.disc, r.track) : ""}</span>
             <span role="gridcell" class="num">{r ? trackTime(r.duration_ms) : ""}</span>
             <span role="gridcell" class="src c-src">
-              {#if r?.source}<span class="badge"><Icon name={volumeIcon(r.source_kind)} />{r.source}</span>{/if}
+              {#if r?.source}<span class="badge"><Icon name={volumeIcon(r.source_kind)} />{safeText(r.source)}</span>{/if}
             </span>
           </div>
         {/each}
@@ -336,10 +337,10 @@
         <span class="ggrip"><Icon name="grip" size={14} /></span>
         <span class="gi"><Icon name="music" size={14} /></span>
         <div class="gt">
-          <b dir="auto">{firstDragged.title}</b><small>{[firstDragged.artist, firstDragged.album].filter(Boolean).join(" · ")}</small>
+          <b dir="auto">{safeText(firstDragged.title)}</b><small>{safeText([firstDragged.artist, firstDragged.album].filter(Boolean).join(" · "))}</small>
         </div>
         {#if dragIds.length === 2 && secondDragged}
-          <span class="gmore">+ <bdi>{secondDragged.title}</bdi></span>
+          <span class="gmore">+ <bdi>{safeText(secondDragged.title)}</bdi></span>
         {:else if dragIds.length > 2}
           <span class="gmore">+ {(dragIds.length - 1).toLocaleString("en-GB")} more</span>
         {/if}

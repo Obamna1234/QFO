@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { fsLabel, volumeIcon } from "../lib/devices";
@@ -54,9 +55,9 @@
           <li class="dev-card">
             <div class="top">
               <span class="dicon"><Icon name={volumeIcon(v.kind, v.total_bytes)} /></span>
-              <div class="t"><b>{v.name}</b><small>{meta(v)}</small></div>
+              <div class="t"><b>{safeText(v.name)}</b><small>{safeText(meta(v))}</small></div>
             </div>
-            <button type="button" class="btn" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.queue.busy} aria-label="Browse music on {v.name}">
+            <button type="button" class="btn" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.queue.busy} aria-label="Browse music on {safeText(v.name)}">
               <Icon name="folder" />Browse music
             </button>
           </li>

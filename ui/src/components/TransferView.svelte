@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { bytes, playlistFile, plural } from "../lib/format";
@@ -15,7 +16,7 @@
   const filePct = $derived(p.fileSize > 0 ? Math.round((p.fileBytes / p.fileSize) * 100) : 0);
   const left = $derived(p.speed > 0 ? (p.bytesTotal - p.bytesDone) / p.speed : NaN);
   const dest = $derived(info?.destination);
-  const destName = $derived(dest?.volume_name ?? "the destination");
+  const destName = $derived(safeText(dest?.volume_name) || "the destination");
   const active = $derived(isActive(p.phase));
   const err = $derived(p.end?.error ?? null);
   const disconnected = $derived(err?.code === "QFO-E103");
@@ -113,12 +114,12 @@
   {:else}
     <div class="page-head">
       <div>
-        <div class="crumbs">Transfers <Icon name="chev-right" size={14} /> {p.queueName}</div>
+        <div class="crumbs">Transfers <Icon name="chev-right" size={14} /> {safeText(p.queueName)}</div>
         <h1 id="page-title">
           {transferTitle(p.phase, destName)}
         </h1>
         <p>
-          {dest?.folder || destName} · {METHOD_TEXT[info.method]} · Verify {info.verify ? "on" : "off"}
+          {safeText(dest?.folder || destName)} · {METHOD_TEXT[info.method]} · Verify {info.verify ? "on" : "off"}
         </p>
       </div>
     </div>
@@ -159,8 +160,8 @@
           <section class="card current" aria-label="Current file">
             <span class="ficon"><Icon name="music" /></span>
             <div class="meta">
-              <b class="mono">{current.name}</b>
-              <small>{current.source ? `From ${current.source} · ` : ""}{bytes(current.size)} · {filePct}%</small>
+              <b class="mono">{safeText(current.name)}</b>
+              <small>{current.source ? `From ${safeText(current.source)} · ` : ""}{bytes(current.size)} · {filePct}%</small>
               <div class="mini"><i style:width="{filePct}%"></i></div>
             </div>
           </section>
@@ -172,7 +173,7 @@
             <ul>
               {#each upNext as f, i (i)}
                 <li class="un">
-                  <span class="mono">{f.name}</span><span>{f.source ? `${f.source} · ` : ""}{bytes(f.size)}</span>
+                  <span class="mono">{safeText(f.name)}</span><span>{f.source ? `${safeText(f.source)} · ` : ""}{bytes(f.size)}</span>
                 </li>
               {/each}
             </ul>
@@ -185,24 +186,24 @@
             <div>
               <b>
                 {disconnected
-                  ? `${destName} disconnected`
+                  ? `${safeText(destName)} disconnected`
                   : full
-                    ? `${destName} is full`
+                    ? `${safeText(destName)} is full`
                     : removed
                       ? "The destination folder was removed"
                       : "The transfer stopped"}
               </b>
               <p>
                 {#if removed}
-                  {dest?.folder || "The folder"} on {destName} was deleted or moved while QFO was copying into it.
-                  {destName} is still connected. Choose a folder again and start the transfer.
+                  {safeText(dest?.folder || "The folder")} on {safeText(destName)} was deleted or moved while QFO was copying into it.
+                  {safeText(destName)} is still connected. Choose a folder again and start the transfer.
                 {:else if disconnected}
                   {p.copied} of {n} copied{info.verify ? " and verified" : ""}. Nothing is damaged. Reconnect the drive to
                   resume where it stopped.
                 {:else if full}
                   {p.copied} of {n} copied. Nothing is damaged. Free up space on the drive, then resume.
                 {:else}
-                  <span class="mono">{err.code}</span> {err.message}. {err.fix}
+                  <span class="mono">{err.code}</span> {safeText(err.message)}. {safeText(err.fix)}
                 {/if}
               </p>
               <div class="acts">
@@ -243,7 +244,7 @@
               </b>
               <p>
                 {bytes(p.end?.bytes ?? 0)} written{p.end?.skipped ? `, ${p.end.skipped} skipped` : ""}. You can unplug
-                {destName} once your system says it is safe to remove.
+                {safeText(destName)} once your system says it is safe to remove.
               </p>
               <div class="acts">
                 <button type="button" class="btn primary" onclick={() => { app.dismissTransfer(); app.view = "arrange"; }}>Done</button>
