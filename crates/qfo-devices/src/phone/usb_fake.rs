@@ -90,6 +90,9 @@ pub struct Phone {
     pub status_polls: u32,
     /// Pipe resets (clear halt) by the host.
     pub resets: u32,
+    /// The next commands are answered with these response codes, in
+    /// order, and not carried out.
+    pub refuse: VecDeque<u16>,
     busy: u32,
     out: Vec<u8>,
     pending: Option<(u16, u32, Vec<u32>)>,
@@ -234,6 +237,9 @@ impl Phone {
         let p = |i: usize| params.get(i).copied().unwrap_or(0);
         if !self.ops.contains(&op) {
             return self.respond(ptp::RC_OPERATION_NOT_SUPPORTED, tid, &[]);
+        }
+        if let Some(code) = self.refuse.pop_front() {
+            return self.respond(code, tid, &[]);
         }
         match op {
             ptp::OP_OPEN_SESSION | ptp::OP_CLOSE_SESSION => self.respond(ptp::RC_OK, tid, &[]),

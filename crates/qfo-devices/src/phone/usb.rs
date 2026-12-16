@@ -106,7 +106,8 @@ fn response_error(code: u16) -> io::Error {
         | ptp::RC_OBJECT_PROP_NOT_SUPPORTED => (K::Unsupported, "the phone does not support this"),
         ptp::RC_DEVICE_BUSY => (K::ResourceBusy, "the phone is busy"),
         ptp::RC_SESSION_NOT_OPEN => (K::NotConnected, "the phone closed the connection"),
-        ptp::RC_TRANSACTION_CANCELLED => (K::Interrupted, "the phone cancelled the transfer"),
+        // Not Interrupted: readers retry that without end (R-L1).
+        ptp::RC_TRANSACTION_CANCELLED => (K::Other, "the phone cancelled the transfer"),
         _ => (K::Other, "the phone reported an error"),
     };
     io::Error::new(kind, format!("{msg} (MTP 0x{code:04X})"))

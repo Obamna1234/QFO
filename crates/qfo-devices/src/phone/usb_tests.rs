@@ -509,3 +509,41 @@ fn a_broken_connection_is_not_reopened_at_once() {
     assert_eq!(opens.load(Ordering::SeqCst), 1);
     assert!(p.conns.lock().unwrap().is_empty());
 }
+
+/// R-L1: a phone answering "transaction cancelled" gives an error that
+/// readers do not retry for ever (it used to be Interrupted, which
+/// `read_exact` and friends retry without end).
+#[test]
+fn a_cancelled_transaction_is_an_error_not_a_retry() {
+    let phone = FakePhone::new();
+    let h = phone.file(0, "a.mp3", b"hello");
+    let b = connect(&phone);
+    phone.lock().refuse.push_back(ptp::RC_TRANSACTION_CANCELLED);
+    let mut r = BackendReader {
+        b: &b,
+        id: format!("{h:08x}"),
+        pos: 0,
+    };
+    let mut buf = [0u8; 5];
+    let e = std::io::Read::read_exact(&mut r, &mut buf).unwrap_err();
+    assert_ne!(e.kind(), io::ErrorKind::Interrupted);
+    assert!(e.to_string().contains("cancelled"), "{e}");
+    // The session goes on.
+    std::io::Read::read_exact(&mut r, &mut buf).unwrap();
+    assert_eq!(&buf, b"hello");
+}
+
+/// A phone file read through `std::io::Read`, as QFO's readers do.
+struct BackendReader<'a> {
+    b: &'a UsbBackend,
+    id: String,
+    pos: u64,
+}
+
+impl std::io::Read for BackendReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.b.read_at(KEY, &self.id, self.pos, buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
