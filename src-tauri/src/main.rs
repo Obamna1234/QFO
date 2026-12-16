@@ -120,6 +120,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// Q3: every native dialog is released once it closes (a leaked GTK
+    /// file chooser froze the window during transfers).
+    #[test]
+    fn every_dialog_is_released() {
+        let src = include_str!("commands.rs");
+        let dialogs =
+            src.matches(".blocking_pick_").count() + src.matches(".blocking_save_").count();
+        let released = src.matches("release_dialogs(&app);").count();
+        assert!(dialogs >= 5);
+        assert_eq!(dialogs, released);
+    }
+
     #[test]
     fn config_uses_the_qfo_identifier() {
         let conf = include_str!("../tauri.conf.json");

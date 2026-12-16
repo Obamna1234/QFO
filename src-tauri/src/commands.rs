@@ -29,6 +29,33 @@ async fn blocking<T: Send + 'static>(
         .map_err(internal)
 }
 
+/// Frees file dialogs that have closed.
+///
+/// On Linux, rfd (which tauri-plugin-dialog uses) never releases the GTK
+/// file chooser it creates, so every closed dialog lived on as a hidden
+/// window, still watching the last folder it showed. When that folder was
+/// the destination, every copied file made GTK re-sort the hidden list on
+/// the main thread, and the window froze for up to a minute during a
+/// transfer (finding Q3). After each dialog, file-chooser windows that are
+/// no longer shown are destroyed, on the main thread.
+fn release_dialogs<R: Runtime>(app: &AppHandle<R>) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app.run_on_main_thread(|| {
+            use gtk::prelude::*;
+            for w in gtk::Window::list_toplevels() {
+                if w.is::<gtk::FileChooserDialog>() && !w.is_visible() {
+                    // SAFETY: on the GTK main thread; the dialog is closed
+                    // and nothing uses it again (rfd never reuses it).
+                    unsafe { w.destroy() };
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+}
+
 fn path_of(fp: FilePath) -> Option<PathBuf> {
     fp.into_path().ok()
 }
@@ -102,8 +129,9 @@ pub async fn add_files(
 ) -> Result<Option<AddResult>, CmdError> {
     let start = volume_id.and_then(|id| state.volume_start_dir(&id));
     let d = dialog(&app, "Add music files", start).add_filter("Audio", AUDIO_EXTENSIONS);
-    let picked: Vec<PathBuf> = blocking(move || d.blocking_pick_files())
-        .await?
+    let picked = blocking(move || d.blocking_pick_files()).await?;
+    release_dialogs(&app);
+    let picked: Vec<PathBuf> = picked
         .unwrap_or_default()
         .into_iter()
         .filter_map(path_of)
@@ -125,10 +153,9 @@ pub async fn add_folder(
 ) -> Result<Option<AddResult>, CmdError> {
     let start = volume_id.and_then(|id| state.volume_start_dir(&id));
     let d = dialog(&app, "Add a music folder", start);
-    let Some(dir) = blocking(move || d.blocking_pick_folder())
-        .await?
-        .and_then(path_of)
-    else {
+    let picked = blocking(move || d.blocking_pick_folder()).await?;
+    release_dialogs(&app);
+    let Some(dir) = picked.and_then(path_of) else {
         return Ok(None);
     };
     let me = Arc::clone(&state);
@@ -143,10 +170,9 @@ pub async fn save_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<Queu
     let d = dialog(&app, "Save queue", None)
         .set_file_name(name)
         .add_filter("QFO queue", &["json"]);
-    let Some(path) = blocking(move || d.blocking_save_file())
-        .await?
-        .and_then(path_of)
-    else {
+    let picked = blocking(move || d.blocking_save_file()).await?;
+    release_dialogs(&app);
+    let Some(path) = picked.and_then(path_of) else {
         return Ok(None);
     };
     let me = Arc::clone(&state);
@@ -158,10 +184,9 @@ pub async fn save_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<Queu
 #[tauri::command]
 pub async fn load_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<QueueState>, CmdError> {
     let d = dialog(&app, "Open queue", None).add_filter("QFO queue", &["json"]);
-    let Some(path) = blocking(move || d.blocking_pick_file())
-        .await?
-        .and_then(path_of)
-    else {
+    let picked = blocking(move || d.blocking_pick_file()).await?;
+    release_dialogs(&app);
+    let Some(path) = picked.and_then(path_of) else {
         return Ok(None);
     };
     let me = Arc::clone(&state);
@@ -178,10 +203,9 @@ pub async fn choose_destination(
 ) -> Result<Option<DestinationDto>, CmdError> {
     let start = volume_id.and_then(|id| state.volume_start_dir(&id));
     let d = dialog(&app, "Choose where to send the music", start);
-    let Some(dir) = blocking(move || d.blocking_pick_folder())
-        .await?
-        .and_then(path_of)
-    else {
+    let picked = blocking(move || d.blocking_pick_folder()).await?;
+    release_dialogs(&app);
+    let Some(dir) = picked.and_then(path_of) else {
         return Ok(None);
     };
     state.grant(std::slice::from_ref(&dir));

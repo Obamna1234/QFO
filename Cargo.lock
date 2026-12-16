@@ -2248,6 +2248,7 @@ dependencies = [
 name = "qfo"
 version = "0.1.0"
 dependencies = [
+ "gtk",
  "qfo-core",
  "qfo-devices",
  "serde",
