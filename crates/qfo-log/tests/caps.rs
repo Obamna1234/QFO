@@ -47,3 +47,72 @@ fn only_big_entries_still_fit_the_byte_cap() {
     assert!(log.len() < MAX_ENTRIES);
     assert!(!log.is_empty());
 }
+
+/// P-L3: 100,000 remembered names that share a first word cost no more
+/// than one when free text is scrubbed (a trie, not a bucket per word).
+#[test]
+fn names_sharing_a_first_word_stay_fast() {
+    use std::time::{Duration, Instant};
+    let log = Log::new(ScrubContext::default());
+    for i in 0..100_000u32 {
+        log.record(Entry::info().folder(format!("The Band {i:x}q")));
+    }
+    let text = "the ".repeat(500);
+    let t = Instant::now();
+    for _ in 0..20 {
+        log.record(Entry::error().text(text.clone()));
+    }
+    let _ = log.export(ExportOptions::default());
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    // Still matched: a remembered name in free text is hidden.
+    log.record(Entry::error().text("copy of The Band 1fq failed"));
+    let v = log.view(0, false);
+    assert_eq!(v.lines.last().unwrap().text, "copy of <folder-32> failed");
+}
+
+/// Text full of quotes or separators takes linear time.
+#[test]
+fn hostile_free_text_stays_fast() {
+    use std::time::{Duration, Instant};
+    for p in [
+        "'".repeat(2048),
+        "/a".to_string() + &" b/c".repeat(700),
+        "C:\\ ".repeat(500),
+        "~/ ".repeat(700),
+        "\"".repeat(2048),
+    ] {
+        let log = Log::new(ScrubContext::default());
+        let t = Instant::now();
+        for _ in 0..100 {
+            log.record(Entry::error().text(p.clone()).fix_text(p.clone()));
+        }
+        let _ = log.export(ExportOptions::default());
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+}
+
+/// P-L3, R11: a view or a copy scrubs without holding the entries, so a
+/// crash entry from the panic hook is never dropped while one runs.
+#[test]
+fn recording_never_waits_for_a_copy() {
+    use std::sync::Arc;
+    let log = Arc::new(Log::new(ScrubContext::new(&["/home/bob"], &["bob"])));
+    for i in 0..5_000u32 {
+        log.record(Entry::error().text(format!(
+            "{i} cannot open /home/bob/Music/Some Album {i}/Track {i}.mp3: {}",
+            "Permission denied (os error 13) ".repeat(40)
+        )));
+    }
+    let l2 = Arc::clone(&log);
+    let copier = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let _ = l2.export(ExportOptions::default());
+        }
+    });
+    for _ in 0..20 {
+        assert!(log.try_record(Entry::error().t("crash")));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    copier.join().unwrap();
+    assert!(log.view(0, false).lines.iter().any(|l| l.text == "crash"));
+}

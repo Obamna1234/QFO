@@ -39,6 +39,11 @@ const OPENERS: &str = "\"'`([{=:,;«“‘„‚「『";
 /// name on any system QFO supports, or mark up the text).
 const HARD_STOPS: &str = "\"`|‹›<>*";
 
+/// The longest quoted name and quoted path looked for (characters), so
+/// text full of quotes takes linear time.
+const MAX_QUOTED_NAME: usize = 256;
+const MAX_QUOTED_PATH: usize = 1024;
+
 /// Text as characters, with their byte offsets.
 struct Chars<'a> {
     s: &'a str,
@@ -241,15 +246,18 @@ fn group_continues(t: &Chars<'_>, k: usize) -> bool {
 /// Where a quoted span that starts at `i` ends (the index of its closing
 /// quote): the last closing quote before the clause ends, preferring one
 /// after a known file extension.
-fn quoted_end(t: &Chars<'_>, i: usize, close: char) -> Option<usize> {
+fn quoted_end(t: &Chars<'_>, i: usize, close: char, max: usize) -> Option<usize> {
     let mut last = None;
     let mut with_ext = None;
     let mut k = i;
-    while k < t.n() {
+    while k < t.n() && k - i <= max {
         let c = t.ch(k).unwrap_or(' ');
         if c == close && k > i && t.ch(k + 1).is_none_or(|d| !d.is_alphanumeric()) {
             last = Some(k);
-            if has_known_ext(t.slice(i, k)) {
+            // An extension ends in a letter or digit, at most 8 characters
+            // after the dot.
+            let ext_end = k > 0 && t.ch(k - 1).is_some_and(char::is_alphanumeric);
+            if ext_end && has_known_ext(t.slice(i.max(k.saturating_sub(12)), k)) {
                 with_ext = Some(k);
             }
         }
@@ -270,7 +278,7 @@ fn path_end(t: &Chars<'_>, i: usize) -> usize {
         .filter(|_| i < 2 || t.ch(i - 2).is_none_or(|p| !p.is_alphanumeric()))
         .and_then(closing_quote);
     if let Some(q) = quote {
-        if let Some(j) = quoted_end(t, i, q) {
+        if let Some(j) = quoted_end(t, i, q, MAX_QUOTED_PATH) {
             return j;
         }
     }
@@ -444,7 +452,7 @@ pub(crate) fn find_quoted_names(s: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let close = closing_quote(c).unwrap_or(c);
-        match quoted_end(&t, i + 1, close) {
+        match quoted_end(&t, i + 1, close, MAX_QUOTED_NAME) {
             Some(j) if j > i + 1 => {
                 let inner = t.slice(i + 1, j);
                 if !inner.contains(is_sep) && has_known_ext(inner) {

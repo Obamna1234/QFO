@@ -3,12 +3,13 @@
 //! when QFO closes, unless the user saves a scrubbed copy.
 
 use crate::entry::{Entry, Severity};
-use crate::scrub::{ScrubContext, ScrubState, Scrubber};
+use crate::scrub::{ScrubContext, ScrubState, Scrubbed, Scrubber};
 use crate::time;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 /// The most entries kept.
@@ -18,14 +19,20 @@ pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The largest text copied or saved (bytes). Older lines are left out.
 pub const MAX_EXPORT_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Stored {
     seq: u64,
     time_ms: i64,
-    entry: Entry,
+    entry: Arc<Entry>,
     weight: usize,
+    /// The scrubber state (by its generation) that learnt the entry's
+    /// names, if any.
+    learnt: Option<u64>,
 }
 
+/// The entries. Held only briefly: never while scrubbing (finding P-L3),
+/// so recording, and a crash entry from the panic hook, never wait for a
+/// view or a copy.
 #[derive(Debug, Default)]
 struct Inner {
     entries: VecDeque<Stored>,
@@ -33,11 +40,22 @@ struct Inner {
     next_seq: u64,
     generation: u64,
     counts: [usize; 4],
-    state: ScrubState,
     /// The last preview: what Copy puts on the clipboard.
     preview: Option<(u64, String)>,
     previews: u64,
 }
+
+/// What the scrubber has learnt, with a generation that changes when the
+/// log is cleared.
+#[derive(Debug, Default)]
+struct Scrub {
+    state: ScrubState,
+    generation: u64,
+}
+
+/// What an entry shows when scrubbing it failed (a bug in the scrubber):
+/// nothing of it.
+const UNSCRUBBED: &str = "(this entry could not be shown: QFO hit an internal error)";
 
 /// Entries per severity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -120,9 +138,20 @@ fn utc(_: i64) -> i64 {
     0
 }
 
+/// The entries' counters, read with the entries.
+struct Snapshot {
+    generation: u64,
+    first_seq: u64,
+    next_seq: u64,
+    counts: [usize; 4],
+    entries: usize,
+    bytes: usize,
+}
+
 /// The activity log.
 pub struct Log {
     inner: Mutex<Inner>,
+    scrub: Mutex<Scrub>,
     ctx: ScrubContext,
     debug: AtomicBool,
     max_entries: usize,
@@ -145,9 +174,10 @@ impl Log {
 
     pub fn with_limits(ctx: ScrubContext, max_entries: usize, max_bytes: usize) -> Self {
         Log {
-            inner: Mutex::new(Inner {
+            inner: Mutex::new(Inner::default()),
+            scrub: Mutex::new(Scrub {
                 state: ScrubState::new(&ctx),
-                ..Inner::default()
+                generation: 0,
             }),
             ctx,
             debug: AtomicBool::new(false),
@@ -167,6 +197,31 @@ impl Log {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_scrub(&self) -> MutexGuard<'_, Scrub> {
+        self.scrub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Learns an entry's names (so numbering follows the order of events,
+    /// and names are hidden in every entry, earlier ones too). Never waits
+    /// for a view or a copy: if one is scrubbing, the entry is learnt
+    /// before the next one scrubs. Scrubber bugs are contained.
+    fn learn(&self, scrub: &mut Scrub, e: &Entry) {
+        let st = &mut scrub.state;
+        let ctx = &self.ctx;
+        let ok = catch_unwind(AssertUnwindSafe(|| {
+            Scrubber {
+                ctx,
+                st,
+                include_names: false,
+            }
+            .learn(e)
+        }));
+        if ok.is_err() {
+            // The state may be half-updated: start afresh.
+            *st = ScrubState::new(ctx);
+        }
     }
 
     /// Debug logging: when off (the default), `Debug` entries are dropped.
@@ -202,22 +257,36 @@ impl Log {
         if e.severity == Severity::Debug && !self.debug() {
             return;
         }
+        let learnt = match self.scrub.try_lock() {
+            Ok(mut s) => {
+                self.learn(&mut s, &e);
+                Some(s.generation)
+            }
+            Err(TryLockError::Poisoned(p)) => {
+                let mut s = p.into_inner();
+                self.learn(&mut s, &e);
+                Some(s.generation)
+            }
+            Err(TryLockError::WouldBlock) => None,
+        };
         let mut inner = self.lock();
-        self.push(&mut inner, e);
+        self.push(&mut inner, e, learnt);
     }
 
-    /// Records from a panic hook: gives up instead of waiting if the log
-    /// is held (perhaps by the panicking thread itself).
+    /// Records from a panic hook: stores the entry as it is (it is
+    /// scrubbed when shown, outside the hook), and gives up instead of
+    /// waiting if the entries are held (perhaps by the panicking thread
+    /// itself, which only holds them briefly).
     pub fn try_record(&self, e: Entry) -> bool {
         for _ in 0..50 {
             match self.inner.try_lock() {
                 Ok(mut inner) => {
-                    self.push(&mut inner, e);
+                    self.push(&mut inner, e, None);
                     return true;
                 }
                 Err(TryLockError::Poisoned(p)) => {
                     let mut inner = p.into_inner();
-                    self.push(&mut inner, e);
+                    self.push(&mut inner, e, None);
                     return true;
                 }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
@@ -226,18 +295,12 @@ impl Log {
         false
     }
 
-    fn push(&self, inner: &mut Inner, mut e: Entry) {
+    fn push(&self, inner: &mut Inner, mut e: Entry, learnt: Option<u64>) {
         let time_ms = *e.time_ms.get_or_insert_with(time::now_ms);
         let weight = e.weight();
         if weight > self.max_bytes {
             return;
         }
-        Scrubber {
-            ctx: &self.ctx,
-            st: &mut inner.state,
-            include_names: false,
-        }
-        .learn(&e);
         while inner.entries.len() >= self.max_entries || inner.bytes + weight > self.max_bytes {
             match inner.entries.pop_front() {
                 Some(old) => {
@@ -254,8 +317,9 @@ impl Log {
         inner.entries.push_back(Stored {
             seq,
             time_ms,
-            entry: e,
+            entry: Arc::new(e),
             weight,
+            learnt,
         });
         self.changes.fetch_add(1, Ordering::SeqCst);
     }
@@ -270,43 +334,87 @@ impl Log {
             generation,
             next_seq,
             previews,
-            state: ScrubState::new(&self.ctx),
             ..Inner::default()
         };
         drop(inner);
+        let mut scrub = self.lock_scrub();
+        scrub.state = ScrubState::new(&self.ctx);
+        scrub.generation += 1;
+        drop(scrub);
         self.changes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The entries (from `since` on), copied out so they are scrubbed
+    /// without holding them.
+    fn snapshot(&self, since: u64) -> (Vec<Stored>, Snapshot) {
+        let inner = self.lock();
+        let entries = inner
+            .entries
+            .iter()
+            .filter(|s| s.seq >= since)
+            .cloned()
+            .collect();
+        let snap = Snapshot {
+            generation: inner.generation,
+            first_seq: inner.entries.front().map_or(inner.next_seq, |s| s.seq),
+            next_seq: inner.next_seq,
+            counts: inner.counts,
+            entries: inner.entries.len(),
+            bytes: inner.bytes,
+        };
+        (entries, snap)
+    }
+
+    /// Scrubs `entries` with names kept or not: first learns any entry
+    /// not learnt yet (crash entries, entries recorded while another view
+    /// was scrubbing, entries from before a clear). A scrubber bug hides
+    /// the entry instead of crashing.
+    fn scrub_all(&self, entries: &[Stored], include_names: bool) -> Vec<Scrubbed> {
+        let mut scrub = self.lock_scrub();
+        let generation = scrub.generation;
+        for s in entries {
+            if s.learnt != Some(generation) {
+                self.learn(&mut scrub, &s.entry);
+            }
+        }
+        let mut sc = Scrubber {
+            ctx: &self.ctx,
+            st: &mut scrub.state,
+            include_names,
+        };
+        entries
+            .iter()
+            .map(|s| {
+                catch_unwind(AssertUnwindSafe(|| sc.entry(&s.entry))).unwrap_or_else(|_| Scrubbed {
+                    text: UNSCRUBBED.to_string(),
+                    fix: None,
+                    hidden: 0,
+                })
+            })
+            .collect()
     }
 
     /// Scrubbed entries from `since` on.
     pub fn view(&self, since: u64, include_names: bool) -> LogView {
-        let mut inner = self.lock();
-        let inner = &mut *inner;
-        let mut sc = Scrubber {
-            ctx: &self.ctx,
-            st: &mut inner.state,
-            include_names,
-        };
-        let lines = inner
-            .entries
+        let (entries, snap) = self.snapshot(since);
+        let scrubbed = self.scrub_all(&entries, include_names);
+        let lines = entries
             .iter()
-            .filter(|s| s.seq >= since)
-            .map(|s| {
-                let r = sc.entry(&s.entry);
-                LogLine {
-                    seq: s.seq,
-                    time: time::clock(s.time_ms, self.offset),
-                    severity: s.entry.severity,
-                    code: s.entry.code,
-                    text: r.text,
-                    fix: r.fix,
-                }
+            .zip(scrubbed)
+            .map(|(s, r)| LogLine {
+                seq: s.seq,
+                time: time::clock(s.time_ms, self.offset),
+                severity: s.entry.severity,
+                code: s.entry.code,
+                text: r.text,
+                fix: r.fix,
             })
             .collect();
-        let c = inner.counts;
+        let c = snap.counts;
         LogView {
-            generation: inner.generation,
-            first_seq: inner.entries.front().map_or(inner.next_seq, |s| s.seq),
-            next_seq: inner.next_seq,
+            generation: snap.generation,
+            first_seq: snap.first_seq,
+            next_seq: snap.next_seq,
             lines,
             counts: Counts {
                 debug: c[0],
@@ -314,8 +422,8 @@ impl Log {
                 warning: c[2],
                 error: c[3],
             },
-            entries: inner.entries.len(),
-            bytes: inner.bytes,
+            entries: snap.entries,
+            bytes: snap.bytes,
             max_entries: self.max_entries,
             max_bytes: self.max_bytes,
             debug: self.debug(),
@@ -324,21 +432,13 @@ impl Log {
 
     /// The scrubbed text to copy or save.
     pub fn export(&self, opts: ExportOptions) -> Export {
-        let mut inner = self.lock();
-        let inner = &mut *inner;
-        let mut sc = Scrubber {
-            ctx: &self.ctx,
-            st: &mut inner.state,
-            include_names: opts.include_names,
-        };
+        let (mut entries, _) = self.snapshot(0);
+        entries.retain(|s| opts.severities[s.entry.severity.index()]);
+        let scrubbed = self.scrub_all(&entries, opts.include_names);
         let indent = " ".repeat(15);
         let mut hidden = 0;
         let mut blocks: Vec<String> = Vec::new();
-        for s in &inner.entries {
-            if !opts.severities[s.entry.severity.index()] {
-                continue;
-            }
-            let r = sc.entry(&s.entry);
+        for (s, r) in entries.iter().zip(scrubbed) {
             hidden += r.hidden;
             let mut b = format!(
                 "{} {:<5} {}{}",

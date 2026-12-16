@@ -285,24 +285,71 @@ enum Kind {
     User,
 }
 
-#[derive(Debug)]
-struct Secret {
-    chars: Vec<char>,
-    kind: Kind,
-    placeholder: String,
+/// The longest remembered name matched in free text, in tokens (words and
+/// the characters between them). Longer names are rare, and are hidden by
+/// the other rules (paths, unknown words) anyway.
+const MAX_MATCH_TOKENS: usize = 128;
+
+/// The end of the token at `i`: a run of letters and digits, or one other
+/// character.
+fn token_end(low: &[char], i: usize) -> usize {
+    if low[i].is_alphanumeric() {
+        let mut j = i + 1;
+        while j < low.len() && low[j].is_alphanumeric() {
+            j += 1;
+        }
+        j
+    } else {
+        i + 1
+    }
+}
+
+fn token_hash(t: &[char]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
 }
 
 /// Names already hidden somewhere, so they are hidden in free text too.
-#[derive(Debug, Default)]
+///
+/// A trie of tokens (finding P-L3): matching at a word walks one edge per
+/// token, however many names share a first word, so 100,000 names that
+/// start with "The" cost no more than one.
+#[derive(Debug)]
 struct Sweep {
-    secrets: Vec<Secret>,
-    by_first_word: HashMap<String, Vec<u32>>,
-    seen: HashSet<(Kind, String)>,
+    /// (parent node, token hash) to child node. Node 0 is the root.
+    edges: HashMap<(u32, u64), u32>,
+    /// Each node's token, to check a hash match.
+    tokens: Vec<Box<[char]>>,
+    /// The names that end at a node: their kind and placeholder.
+    ends: HashMap<u32, Vec<(Kind, Box<str>)>>,
+    count: usize,
+}
+
+impl Default for Sweep {
+    fn default() -> Self {
+        Sweep {
+            edges: HashMap::new(),
+            tokens: vec![Box::new([])],
+            ends: HashMap::new(),
+            count: 0,
+        }
+    }
 }
 
 impl Sweep {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn child(&self, node: u32, tok: &[char]) -> Option<u32> {
+        let c = *self.edges.get(&(node, token_hash(tok)))?;
+        (*self.tokens[c as usize] == *tok).then_some(c)
+    }
+
     fn add(&mut self, raw: &str, kind: Kind, placeholder: &str) {
-        if self.secrets.len() >= MAX_SECRETS {
+        if self.count >= MAX_SECRETS {
             return;
         }
         let key: Vec<char> = raw
@@ -321,19 +368,62 @@ impl Sweep {
         if kind != Kind::User && GENERIC_NAMES.contains(&s.as_str()) {
             return;
         }
-        if !self.seen.insert((kind, s)) {
-            return;
+        let mut node = 0u32;
+        let mut i = 0;
+        while i < key.len() {
+            let e = token_end(&key, i);
+            let tok = &key[i..e];
+            node = match self.child(node, tok) {
+                Some(c) => c,
+                None => {
+                    let c = self.tokens.len() as u32;
+                    self.tokens.push(tok.into());
+                    self.edges.insert((node, token_hash(tok)), c);
+                    c
+                }
+            };
+            i = e;
         }
-        let first: String = key.iter().take_while(|c| c.is_alphanumeric()).collect();
-        self.by_first_word
-            .entry(first)
-            .or_default()
-            .push(self.secrets.len() as u32);
-        self.secrets.push(Secret {
-            chars: key,
-            kind,
-            placeholder: placeholder.to_string(),
-        });
+        let at = self.ends.entry(node).or_default();
+        if at.iter().all(|(k, _)| *k != kind) {
+            at.push((kind, placeholder.into()));
+            self.count += 1;
+        }
+    }
+
+    /// The longest remembered name that starts at `i` (a word start), as
+    /// (end, kind, placeholder): hidden kinds before kept ones.
+    fn longest_at<'a>(
+        &'a self,
+        low: &[char],
+        i: usize,
+        skip: &dyn Fn(Kind) -> bool,
+        keep: &dyn Fn(Kind) -> bool,
+    ) -> Option<(usize, Kind, &'a str)> {
+        let mut node = 0u32;
+        let mut pos = i;
+        let mut best = None;
+        for _ in 0..MAX_MATCH_TOKENS {
+            if pos >= low.len() {
+                break;
+            }
+            let e = token_end(low, pos);
+            match self.child(node, &low[pos..e]) {
+                Some(c) => node = c,
+                None => break,
+            }
+            pos = e;
+            if let Some(v) = self.ends.get(&node) {
+                let pick = v
+                    .iter()
+                    .filter(|(k, _)| !skip(*k))
+                    .min_by_key(|(k, _)| keep(*k));
+                if let Some((k, p)) = pick {
+                    best = Some((pos, *k, &**p));
+                }
+            }
+        }
+        best
     }
 
     /// A name kept with "Include full file names": still without links,
@@ -356,7 +446,7 @@ impl Sweep {
     /// them; when a kept and a hidden secret match the same text, it is
     /// hidden.
     fn apply(&self, segs: &mut Segs, skip: &dyn Fn(Kind) -> bool, keep: &dyn Fn(Kind) -> bool) {
-        if self.secrets.is_empty() {
+        if self.is_empty() {
             return;
         }
         segs.replace(|s| {
@@ -372,46 +462,18 @@ impl Sweep {
                     i += 1;
                     continue;
                 }
-                let mut j = i;
-                while j < n && low[j].is_alphanumeric() {
-                    j += 1;
-                }
-                let word: String = low[i..j].iter().collect();
-                let mut best: Option<&Secret> = None;
-                for &k in self.by_first_word.get(&word).into_iter().flatten() {
-                    let sec = &self.secrets[k as usize];
-                    let l = sec.chars.len();
-                    if skip(sec.kind)
-                        || i + l > n
-                        || low[i..i + l] != sec.chars[..]
-                        || (i + l < n && low[i + l].is_alphanumeric())
-                    {
-                        continue;
-                    }
-                    let better = match best {
-                        None => true,
-                        Some(b) => {
-                            l > b.chars.len()
-                                || (l == b.chars.len() && keep(b.kind) && !keep(sec.kind))
-                        }
-                    };
-                    if better {
-                        best = Some(sec);
-                    }
-                }
-                match best {
-                    Some(sec) => {
-                        let end = byte(i + sec.chars.len());
+                match self.longest_at(&low, i, skip, keep) {
+                    Some((end, kind, placeholder)) => {
                         out.push((s[last..byte(i)].to_string(), false));
-                        if keep(sec.kind) {
-                            out.push((self.kept(&s[byte(i)..end]), true));
+                        if keep(kind) {
+                            out.push((self.kept(&s[byte(i)..byte(end)]), true));
                         } else {
-                            out.push((sec.placeholder.clone(), true));
+                            out.push((placeholder.to_string(), true));
                         }
-                        i += sec.chars.len();
-                        last = end;
+                        i = end;
+                        last = byte(end);
                     }
-                    None => i = j,
+                    None => i = token_end(&low, i),
                 }
             }
             if out.is_empty() {
