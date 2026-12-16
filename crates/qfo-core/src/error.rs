@@ -40,6 +40,8 @@ pub enum ErrorCode {
     E115,
     /// The destination is not a folder or cannot be read.
     E116,
+    /// Files from an earlier transfer are in the destination folder.
+    E117,
     /// Another input/output error.
     E199,
 }
@@ -64,6 +66,7 @@ impl ErrorCode {
             ErrorCode::E114 => "QFO-E114",
             ErrorCode::E115 => "QFO-E115",
             ErrorCode::E116 => "QFO-E116",
+            ErrorCode::E117 => "QFO-E117",
             ErrorCode::E199 => "QFO-E199",
         }
     }
@@ -87,6 +90,7 @@ impl ErrorCode {
             ErrorCode::E114 => "Rebuild the list by adding the music again.",
             ErrorCode::E115 => "Fix the problems listed in the check before transferring.",
             ErrorCode::E116 => "Choose a folder on a connected drive as the destination.",
+            ErrorCode::E117 => "Choose to replace the earlier QFO files (they are removed only after the new ones are verified), or pick an empty folder.",
             ErrorCode::E199 => "Try again. If it keeps happening, copy the log and ask for help.",
         }
     }
@@ -238,6 +242,7 @@ mod tests {
             ErrorCode::E114,
             ErrorCode::E115,
             ErrorCode::E116,
+            ErrorCode::E117,
             ErrorCode::E199,
         ];
         let mut seen = std::collections::HashSet::new();

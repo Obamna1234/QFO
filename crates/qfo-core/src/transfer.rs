@@ -17,6 +17,7 @@ use crate::destfs::{DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
 use crate::journal::{EntryStatus, Journal, JournalLock};
+use crate::manifest::Manifest;
 use crate::naming::{fold_key, with_counter};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
 use crate::srcfile::{open_source, SourceError};
@@ -66,6 +67,13 @@ pub struct TransferOptions {
     pub journal_dir: PathBuf,
     /// "Now", for the timestamp base (tests set it).
     pub now: Option<SystemTime>,
+    /// Replace the set of files an earlier QFO transfer wrote into this
+    /// folder (finding R-M4; see [`crate::manifest`]): a same-named earlier
+    /// file is replaced instead of kept beside the new one, and once every
+    /// new file is written and verified, earlier files that are not part of
+    /// this transfer are removed. Only files in the manifest whose contents
+    /// still match the recorded hash are touched. Needs `verify`.
+    pub replace_earlier: bool,
 }
 
 impl TransferOptions {
@@ -76,6 +84,7 @@ impl TransferOptions {
             chunk_size: CHUNK_SIZE,
             journal_dir: journal_dir.into(),
             now: None,
+            replace_earlier: false,
         }
     }
 }
@@ -161,6 +170,8 @@ pub struct TransferReport {
     pub resumed_from: usize,
     pub files: Vec<FileOutcome>,
     pub playlist: Option<String>,
+    /// Earlier QFO files removed (with `replace_earlier`).
+    pub removed_earlier: Vec<String>,
     pub journal: Journal,
 }
 
@@ -288,7 +299,7 @@ impl Run<'_> {
 
     /// Loads a matching unfinished journal, or starts a new one. Leftover
     /// partial files recorded in any old journal for this folder are removed.
-    fn open_journal(&self) -> Result<Journal, QfoError> {
+    fn open_journal(&self, manifest: &mut Manifest) -> Result<Journal, QfoError> {
         let plan = self.plan;
         let id = plan.id();
         let old = Journal::load_for(&self.opts.journal_dir, &plan.dest_dir).unwrap_or(None);
@@ -298,6 +309,9 @@ impl Run<'_> {
                 if let Some(o) = other {
                     if o.dest_dir == plan.dest_dir {
                         self.clean_parts(&o);
+                        // What the old transfer wrote stays known.
+                        manifest.record_journal(&o);
+                        let _ = manifest.save(&self.opts.journal_dir);
                     }
                 }
                 let now = self.opts.now.unwrap_or_else(SystemTime::now);
@@ -359,7 +373,8 @@ impl Run<'_> {
                     "another transfer to this destination is already running",
                 )
             })?;
-        let mut journal = self.open_journal()?;
+        let mut manifest = Manifest::load_for(&self.opts.journal_dir, &plan.dest_dir);
+        let mut journal = self.open_journal(&mut manifest)?;
         let start = journal.first_unfinished().unwrap_or(journal.entries.len());
 
         // Space for what is left, now (some files may already be there).
@@ -413,6 +428,7 @@ impl Run<'_> {
             match self.copy_one(
                 i,
                 &mut journal,
+                &manifest,
                 &planned,
                 times,
                 &mut buf,
@@ -442,6 +458,20 @@ impl Run<'_> {
         };
         journal.completed = true;
         self.save(&journal)?;
+
+        // Every new file is in place and verified: now, and only now, the
+        // earlier set may go. Then the manifest records the new set.
+        let removed_earlier = if self.opts.replace_earlier && self.opts.verify {
+            self.remove_earlier(&journal, playlist.as_ref(), &mut manifest, &mut buf)
+        } else {
+            Vec::new()
+        };
+        manifest.record_journal(&journal);
+        if let Some((name, size, hash)) = &playlist {
+            manifest.record(name, *size, hash);
+        }
+        let _ = manifest.save(&self.opts.journal_dir);
+        let playlist = playlist.map(|(name, _, _)| name);
 
         let files: Vec<FileOutcome> = journal
             .entries
@@ -477,6 +507,7 @@ impl Run<'_> {
             resumed_from: start,
             files,
             playlist,
+            removed_earlier,
             journal,
         })
     }
@@ -486,6 +517,7 @@ impl Run<'_> {
         &self,
         i: usize,
         journal: &mut Journal,
+        manifest: &Manifest,
         planned: &HashSet<String>,
         times: Option<Times>,
         buf: &mut [u8],
@@ -559,7 +591,14 @@ impl Run<'_> {
             }
         }
         if exists(&name)? {
-            match self.opts.conflict {
+            // A file an earlier QFO transfer wrote, unchanged since: with
+            // `replace_earlier` it is replaced (after verification).
+            let policy = if self.replaceable_earlier(&name, manifest, buf) {
+                ConflictPolicy::Replace
+            } else {
+                self.opts.conflict
+            };
+            match policy {
                 ConflictPolicy::Skip => {
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Skipped;
@@ -723,7 +762,90 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn write_playlist(&self, name: &str, journal: &Journal) -> Result<String, QfoError> {
+    /// Whether `name` in the destination is a file an earlier QFO transfer
+    /// wrote, unchanged since (same BLAKE3 as recorded), and the user asked
+    /// to replace the earlier set.
+    fn replaceable_earlier(&self, name: &str, manifest: &Manifest, buf: &mut [u8]) -> bool {
+        if !self.opts.replace_earlier || !self.opts.verify {
+            return false;
+        }
+        let Some(entry) = manifest
+            .by_name()
+            .get(&fold_key(name))
+            .map(|e| (*e).clone())
+        else {
+            return false;
+        };
+        let path = self.plan.dest_dir.join(name);
+        self.fs
+            .open_verify(&path)
+            .and_then(|mut v| hash_reader(&mut v.reader, buf))
+            .map(|h| h.to_hex().as_str() == entry.hash)
+            .unwrap_or(false)
+    }
+
+    /// Removes the earlier QFO files that are not part of this transfer and
+    /// still match their recorded hash. Files that changed are forgotten
+    /// (never touched again); files that cannot be removed stay listed.
+    fn remove_earlier(
+        &self,
+        journal: &Journal,
+        playlist: Option<&(String, u64, String)>,
+        manifest: &mut Manifest,
+        buf: &mut [u8],
+    ) -> Vec<String> {
+        let dest = &self.plan.dest_dir;
+        let mut current: HashSet<String> = journal
+            .entries
+            .iter()
+            .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+            .map(|e| fold_key(e.final_name.as_deref().unwrap_or(&e.planned_name)))
+            .collect();
+        if let Some((name, _, _)) = playlist {
+            current.insert(fold_key(name));
+        }
+        let mut removed = Vec::new();
+        for entry in manifest.files.clone() {
+            if current.contains(&fold_key(&entry.name)) {
+                continue;
+            }
+            let path = dest.join(&entry.name);
+            if !self.fs.exists(&path).unwrap_or(true) {
+                manifest.forget(&entry.name);
+                continue;
+            }
+            let same = self
+                .fs
+                .open_verify(&path)
+                .and_then(|mut v| hash_reader(&mut v.reader, buf))
+                .map(|h| h.to_hex().as_str() == entry.hash);
+            match same {
+                Ok(true) => {
+                    if self.fs.remove_file(&path).is_ok() {
+                        manifest.forget(&entry.name);
+                        self.sink.emit(Event::EarlierFileRemoved {
+                            name: entry.name.clone(),
+                        });
+                        removed.push(entry.name);
+                    }
+                }
+                // Changed since QFO wrote it: not QFO's any more.
+                Ok(false) => manifest.forget(&entry.name),
+                Err(_) => {}
+            }
+        }
+        if !removed.is_empty() {
+            let _ = self.fs.sync_dir(dest);
+        }
+        removed
+    }
+
+    /// Writes the playlist; returns its name, size and BLAKE3 hash.
+    fn write_playlist(
+        &self,
+        name: &str,
+        journal: &Journal,
+    ) -> Result<(String, u64, String), QfoError> {
         let dest = &self.plan.dest_dir;
         let entries: Vec<PlaylistEntry<'_>> = journal
             .entries
@@ -763,7 +885,11 @@ impl Run<'_> {
         self.sink.emit(Event::PlaylistWritten {
             name: name.to_string(),
         });
-        Ok(name.to_string())
+        Ok((
+            name.to_string(),
+            text.len() as u64,
+            blake3::hash(text.as_bytes()).to_hex().to_string(),
+        ))
     }
 }
 

@@ -927,6 +927,108 @@ fn second_engine_cannot_disturb_a_running_transfer() {
     assert!(Journal::load(&jdir).is_err());
 }
 
+/// R-M4: files from an earlier QFO transfer are recognised from the
+/// per-destination manifest, and the "replace the earlier set" option removes
+/// only those (still unchanged) after the new set is written and verified.
+#[test]
+fn earlier_transfer_files_can_be_replaced() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    for n in ["a", "b", "c", "d"] {
+        write_plain(&src, &format!("{n}.wav"));
+    }
+    let all = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    let pick = |names: &[&str]| {
+        let mut q = all.clone();
+        let order: Vec<_> = names
+            .iter()
+            .map(|n| {
+                q.tracks()
+                    .iter()
+                    .find(|t| t.file_name() == format!("{n}.wav"))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        let others: Vec<_> = q.ids().into_iter().filter(|i| !order.contains(i)).collect();
+        q.remove(&others);
+        q.reorder(&order);
+        q
+    };
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let mut po = PlanOptions::new(OrderMethod::NumberedPrefix);
+    po.journal_dir = Some(jdir.clone());
+    let run = |q: &Queue, replace: bool| {
+        let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+        let mut o = opts(&jdir);
+        o.replace_earlier = replace;
+        let r = TransferEngine::new()
+            .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+            .unwrap();
+        (p, r)
+    };
+
+    // Week 1: a, b, c.
+    let (p, _) = run(&pick(&["a", "b", "c"]), false);
+    assert!(p.earlier_files.is_empty());
+    // The user's own files, and an earlier file they changed.
+    fs::write(dest.join("notes.txt"), b"mine").unwrap();
+    fs::write(dest.join("001 - mine.wav"), b"mine").unwrap();
+    let mut c = fs::read(dest.join("003 - c.wav")).unwrap();
+    c[0] ^= 1;
+    fs::write(dest.join("003 - c.wav"), &c).unwrap();
+
+    // Week 2: d, a. The plan names the earlier files and warns.
+    let q2 = pick(&["d", "a"]);
+    let p2 = plan(q2.tracks(), &dest, &po, &StdFs).unwrap();
+    assert_eq!(
+        p2.earlier_files,
+        vec!["001 - a.wav", "002 - b.wav", "003 - c.wav"]
+    );
+    assert!(p2
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117 && i.message.starts_with("3 file(s) from an earlier")));
+    assert!(p2
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117 && i.message.starts_with("1 other numbered")));
+
+    let (_, r) = run(&q2, true);
+    assert_eq!(r.copied, 2);
+    // Removed: the unchanged earlier files not in the new set. Kept: the
+    // user's files and the earlier file that changed since.
+    assert_eq!(r.removed_earlier, vec!["001 - a.wav", "002 - b.wav"]);
+    assert_eq!(
+        dir_names(&dest),
+        vec![
+            "001 - d.wav",
+            "001 - mine.wav",
+            "002 - a.wav",
+            "003 - c.wav",
+            "notes.txt"
+        ]
+    );
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+
+    // Running week 2 again: same-named earlier files are replaced, not
+    // copied again as "(2)"; without the option they are kept beside.
+    let (_, r) = run(&q2, true);
+    assert_eq!(r.copied, 2);
+    assert!(!dir_names(&dest).iter().any(|n| n.contains("(2)")));
+    let (_, r) = run(&q2, false);
+    assert_eq!(r.copied, 2);
+    assert!(dir_names(&dest).iter().any(|n| n.contains("(2)")));
+    // The manifest only lists files QFO wrote.
+    let m = qfo_core::manifest::Manifest::load_for(&jdir, &p2.dest_dir);
+    assert!(m
+        .files
+        .iter()
+        .all(|f| !f.name.contains("mine") && f.name != "notes.txt"));
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();

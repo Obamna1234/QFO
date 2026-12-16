@@ -86,6 +86,10 @@ pub enum Event {
     PlaylistWritten {
         name: String,
     },
+    /// A file from an earlier QFO transfer was removed (replace option).
+    EarlierFileRemoved {
+        name: String,
+    },
     TransferFailed {
         code: ErrorCode,
         message: String,

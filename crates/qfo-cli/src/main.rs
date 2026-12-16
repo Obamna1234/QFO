@@ -23,10 +23,10 @@ Usage:
   qfo scan <file-or-folder>... [--out <queue.json>] [--no-tags] [--json]
   qfo sort <queue.json> [--by auto|title|artist|filename] [--ignore-the] [--out <file>] [--json]
   qfo plan <queue.json> --dest <folder> [--method both|numbered-prefix|timestamps]
-           [--playlist <name>] [--json]
+           [--playlist <name>] [--journal-dir <folder>] [--json]
   qfo transfer <queue.json> --dest <folder> --journal-dir <folder>
            [--method both|numbered-prefix|timestamps] [--conflict keep-both|skip|replace]
-           [--playlist <name>] [--no-verify] [--events] [--json]
+           [--replace-earlier] [--playlist <name>] [--no-verify] [--events] [--json]
   qfo verify --journal-dir <folder> [--dest <folder>] [--json]
   qfo --help | --version
 
@@ -52,6 +52,7 @@ struct Args {
     ignore_the: bool,
     no_tags: bool,
     no_verify: bool,
+    replace_earlier: bool,
     events: bool,
     json: bool,
 }
@@ -94,6 +95,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             "--ignore-the" => a.ignore_the = true,
             "--no-tags" => a.no_tags = true,
             "--no-verify" => a.no_verify = true,
+            "--replace-earlier" => a.replace_earlier = true,
             "--events" => a.events = true,
             "--json" => a.json = true,
             "--" => a.positional.extend(it.by_ref().cloned()),
@@ -185,6 +187,7 @@ fn make_plan(a: &Args) -> Result<Plan, Failure> {
     let q = Queue::load(&path).map_err(Failure::Qfo)?;
     let mut po = PlanOptions::new(a.method.unwrap_or(OrderMethod::Both));
     po.playlist = a.playlist.clone();
+    po.journal_dir = a.journal_dir.clone();
     plan(q.tracks(), &dest, &po, &StdFs).map_err(Failure::Qfo)
 }
 
@@ -233,14 +236,16 @@ fn cmd_transfer(a: &Args) -> Result<Output, Failure> {
     let mut o = TransferOptions::new(journal_dir);
     o.conflict = a.conflict.unwrap_or_default();
     o.verify = !a.no_verify;
+    o.replace_earlier = a.replace_earlier;
     let sink: &dyn EventSink = if a.events { &StderrEvents } else { &NullSink };
     let report = TransferEngine::new()
         .run(&p, &StdFs, &o, &TransferControl::default(), sink)
         .map_err(Failure::Qfo)?;
     let text = format!(
-        "{} copied, {} skipped, {} bytes{}\n",
+        "{} copied, {} skipped, {} earlier file(s) removed, {} bytes{}\n",
         report.copied,
         report.skipped,
+        report.removed_earlier.len(),
         report.bytes_copied,
         if report.resumed_from > 0 {
             format!(" (resumed at file {})", report.resumed_from + 1)

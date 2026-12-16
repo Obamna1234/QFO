@@ -23,6 +23,7 @@ pub mod error;
 pub mod events;
 pub mod fsinfo;
 pub mod journal;
+pub mod manifest;
 pub mod naming;
 pub mod plan;
 pub mod queue;

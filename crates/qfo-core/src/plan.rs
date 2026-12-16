@@ -7,6 +7,7 @@ use crate::audio::{has_audio_extension, sniff_reader};
 use crate::destfs::DestFs;
 use crate::error::{ErrorCode, QfoError};
 use crate::fsinfo::{self, FsInfo};
+use crate::manifest::Manifest;
 use crate::naming::{
     clean_line, fold_key, numbered_prefix, sanitize_name_with_limit, with_counter, NameLimit,
 };
@@ -99,6 +100,10 @@ pub struct PlanOptions {
     pub fs_override: Option<FsInfo>,
     /// Also write a `.m3u8` playlist with this name (without extension).
     pub playlist: Option<String>,
+    /// The app's journal folder, where the per-destination manifests of
+    /// files QFO wrote are kept (see [`crate::manifest`]). Without it,
+    /// earlier QFO files cannot be recognised.
+    pub journal_dir: Option<PathBuf>,
 }
 
 impl PlanOptions {
@@ -107,6 +112,7 @@ impl PlanOptions {
             method,
             fs_override: None,
             playlist: None,
+            journal_dir: None,
         }
     }
 }
@@ -122,6 +128,11 @@ pub struct Plan {
     /// Bytes kept free on top of the files (a small margin for the file system).
     pub margin_bytes: u64,
     pub playlist_name: Option<String>,
+    /// Files in the destination folder that an earlier QFO transfer wrote
+    /// (listed in its manifest, same size). The transfer option
+    /// `replace_earlier` removes those not part of this transfer, after it
+    /// has verified every new file.
+    pub earlier_files: Vec<String>,
     pub issues: Vec<PlanIssue>,
 }
 
@@ -390,6 +401,50 @@ pub fn plan(
         }
     }
 
+    // Files from earlier transfers (finding R-M4).
+    let mut earlier_files = Vec::new();
+    let mut foreign_numbered = 0usize;
+    if let Ok(listing) = fs.list(&dest_dir) {
+        let manifest = opts
+            .journal_dir
+            .as_ref()
+            .map(|d| Manifest::load_for(d, &dest_dir));
+        let recorded = manifest.as_ref().map(|m| m.by_name()).unwrap_or_default();
+        for f in &listing {
+            let key = fold_key(&f.name);
+            match recorded.get(&key) {
+                Some(e) if e.size == f.size => earlier_files.push(f.name.clone()),
+                _ => {
+                    if !used.contains(&key) && looks_numbered(&f.name) {
+                        foreign_numbered += 1;
+                    }
+                }
+            }
+        }
+    }
+    earlier_files.sort();
+    if !earlier_files.is_empty() {
+        issues.push(issue(
+            Severity::Warning,
+            ErrorCode::E117,
+            None,
+            format!(
+                "{} file(s) from an earlier QFO transfer are in this folder",
+                earlier_files.len()
+            ),
+        ));
+    }
+    if foreign_numbered > 0 && opts.method.renames() {
+        issues.push(issue(
+            Severity::Warning,
+            ErrorCode::E117,
+            None,
+            format!(
+                "{foreign_numbered} other numbered file(s) are in this folder; players may mix them into the order"
+            ),
+        ));
+    }
+
     let playlist_name = opts.playlist.as_ref().map(|p| {
         let mut name = sanitize_name_with_limit(&format!("{p}.m3u8"), limit);
         let mut n = 2;
@@ -412,8 +467,16 @@ pub fn plan(
         total_bytes,
         margin_bytes,
         playlist_name,
+        earlier_files,
         issues,
     })
+}
+
+/// Whether a name starts like a numbered prefix: three or more digits, then
+/// " - " (QFO's own pattern, from this or another tool).
+fn looks_numbered(name: &str) -> bool {
+    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+    digits >= 3 && name[digits..].starts_with(" - ")
 }
 
 /// One playlist entry.
