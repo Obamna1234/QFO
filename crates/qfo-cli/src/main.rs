@@ -443,7 +443,7 @@ fn err(text: &str) {
 
 fn main() -> ExitCode {
     // Arguments only select a subcommand and paths, never a security decision.
-    // nosemgrep: rust.lang.security.args.args
+    // nosemgrep: rust.lang.security.args-os.args-os
     let raw: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())

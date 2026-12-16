@@ -51,8 +51,13 @@ fn track(delta: isize) {
     });
 }
 
+// SAFETY: every call is passed straight to the system allocator; only
+// counters are added around it.
+// nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
 unsafe impl GlobalAlloc for Meter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract for `alloc` is passed on unchanged.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             track(layout.size() as isize);
@@ -60,10 +65,14 @@ unsafe impl GlobalAlloc for Meter {
         p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System` with `layout` (see `alloc`).
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { System.dealloc(ptr, layout) };
         track(-(layout.size() as isize));
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `ptr` came from `System` with `layout` (see `alloc`).
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             track(new_size as isize - layout.size() as isize);
@@ -1013,6 +1022,7 @@ fn destination_fifos_and_device_links_do_not_hang() {
     let fifo = dest.join("050 - fifo.wav");
     let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: `c` is a valid NUL-terminated path.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
     let zero = dest.join("051 - zero.wav");
     std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
@@ -1221,6 +1231,7 @@ fn source_swapped_for_a_fifo_does_not_hang() {
     fs::remove_file(&a).unwrap();
     let c = std::ffi::CString::new(a.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: `c` is a valid NUL-terminated path.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
 
     let journal = t.path().join("j");

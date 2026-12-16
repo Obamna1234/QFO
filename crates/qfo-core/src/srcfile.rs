@@ -212,6 +212,7 @@ mod platform {
         let fd = file.as_raw_fd();
         // SAFETY: `fd` is a valid open descriptor owned by `file` for the
         // duration of these calls; F_GETFL/F_SETFL take and return ints.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0 {
@@ -252,7 +253,9 @@ mod platform {
     pub(super) fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid; the handle
         // is open for the duration of the call; the call fills `info`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -274,6 +277,7 @@ mod platform {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         // SAFETY: the handle is open for the duration of the call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         if unsafe { GetFileType(file.as_raw_handle() as _) } != FILE_TYPE_DISK {
             return Err(SourceError::NotRegular);
         }

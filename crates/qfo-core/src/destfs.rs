@@ -272,6 +272,7 @@ mod uncached {
     #[cfg(target_os = "macos")]
     pub fn no_cache(f: &File) {
         // SAFETY: valid descriptor; F_NOCACHE takes an int argument.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe {
             libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1);
         }
@@ -287,6 +288,7 @@ mod uncached {
         fn new(f: &File, len: usize) -> io::Result<Mapping> {
             // SAFETY: mapping a valid descriptor read-only; the result is
             // checked and only used for msync/mincore (never dereferenced).
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let addr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -306,11 +308,13 @@ mod uncached {
         /// How many of the file's pages are in the page cache.
         fn resident_pages(&self) -> io::Result<usize> {
             // SAFETY: sysconf has no memory effects.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             let page = usize::try_from(page).unwrap_or(4096).max(1);
             let mut vec = vec![0u8; self.len.div_ceil(page)];
             // SAFETY: `addr..addr+len` is our mapping; `vec` has one byte
             // per page of it, as mincore requires.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let rc = unsafe { libc::mincore(self.addr as _, self.len, vec.as_mut_ptr() as _) };
             if rc != 0 {
                 return Err(io::Error::last_os_error());
@@ -322,6 +326,7 @@ mod uncached {
     impl Drop for Mapping {
         fn drop(&mut self) {
             // SAFETY: unmapping exactly the mapping made in `new`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 libc::munmap(self.addr, self.len);
             }
@@ -334,6 +339,7 @@ mod uncached {
         {
             // SAFETY: valid descriptor; offset 0 and length 0 mean the
             // whole file.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
             }
@@ -342,6 +348,7 @@ mod uncached {
         {
             no_cache(f);
             // SAFETY: `_map` is a live mapping of the whole file.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             unsafe {
                 libc::msync(_map.addr, _map.len, libc::MS_INVALIDATE);
             }
@@ -601,14 +608,16 @@ mod uncached {
         let w = wide(path);
         let mut root = [0u16; 1024];
         // SAFETY: `w` is NUL-terminated; `root` holds `root.len()` u16s.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         if unsafe { GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let (mut spc, mut bps, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+        let (s, b, f, t) = (&mut spc, &mut bps, &mut free, &mut total);
         // SAFETY: `root` is NUL-terminated by the call above; the out
         // pointers are valid u32s.
-        let ok =
-            unsafe { GetDiskFreeSpaceW(root.as_ptr(), &mut spc, &mut bps, &mut free, &mut total) };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let ok = unsafe { GetDiskFreeSpaceW(root.as_ptr(), s, b, f, t) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }

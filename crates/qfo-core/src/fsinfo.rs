@@ -170,7 +170,9 @@ mod platform {
         let c = c_path(path)?;
         // SAFETY: `c` is a valid NUL-terminated string; `st` is a zeroed
         // statvfs that the call fills in.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -183,7 +185,9 @@ mod platform {
     pub fn fs_name(path: &Path) -> io::Result<String> {
         let c = c_path(path)?;
         // SAFETY: as above, with statfs.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -201,7 +205,9 @@ mod platform {
     pub fn fs_name(path: &Path) -> io::Result<String> {
         let c = c_path(path)?;
         // SAFETY: as above, with statfs.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -280,6 +286,7 @@ mod platform {
         let w = wide(path);
         let mut free: u64 = 0;
         // SAFETY: `w` is NUL-terminated; the out pointers are valid or null.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             GetDiskFreeSpaceExW(
                 w.as_ptr(),
@@ -298,6 +305,7 @@ mod platform {
         let w = wide(path);
         let mut root = [0u16; 1024];
         // SAFETY: `w` is NUL-terminated; `root` holds `root.len()` u16s.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe { GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -305,6 +313,7 @@ mod platform {
         let mut name = [0u16; 64];
         // SAFETY: `root` is NUL-terminated by the previous call; `name` holds
         // `name.len()` u16s; unused outputs are null.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let ok = unsafe {
             GetVolumeInformationW(
                 root.as_ptr(),
@@ -426,8 +435,8 @@ mod tests {
 
     #[test]
     fn detects_the_temp_folder() {
-        let dir = std::env::temp_dir();
-        let info = detect(&dir).expect("detect");
+        let dir = tempfile::tempdir().unwrap();
+        let info = detect(dir.path()).expect("detect");
         assert!(!info.name.is_empty());
         assert!(info.free_bytes.is_some());
     }
