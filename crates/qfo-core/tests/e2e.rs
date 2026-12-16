@@ -869,7 +869,15 @@ fn cancel_pause_and_single_transfer() {
 #[test]
 fn second_engine_cannot_disturb_a_running_transfer() {
     let t = tempfile::tempdir().unwrap();
-    let q = simple_queue(t.path(), 3);
+    // Files of 16 chunks each, so the first transfer is easy to hold mid-file.
+    let src = t.path().join("src");
+    for i in 0..3 {
+        let p = write_plain(&src, &format!("{i} - long.wav"));
+        let mut b = fs::read(&p).unwrap();
+        b.resize(16 * 4096, i as u8);
+        fs::write(&p, b).unwrap();
+    }
+    let q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
     let dest = t.path().join("dest");
     let other = t.path().join("other");
     fs::create_dir(&dest).unwrap();
@@ -878,7 +886,7 @@ fn second_engine_cannot_disturb_a_running_transfer() {
     let p = Arc::new(plan(q.tracks(), &dest, &po, &StdFs).unwrap());
     let p_other = plan(q.tracks(), &other, &po, &StdFs).unwrap();
     let slow = Arc::new(FaultyFs::new(Faults {
-        write_delay: Some(Duration::from_millis(20)),
+        write_delay: Some(Duration::from_millis(10)),
         ..Faults::default()
     }));
     let jdir = t.path().join("j");
@@ -895,15 +903,27 @@ fn second_engine_cannot_disturb_a_running_transfer() {
         );
         std::thread::spawn(move || TransferEngine::new().run(&p, &*slow, &o, &control, &NullSink))
     };
-    // Let it write part of the first file, then hold it there.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while slow.bytes_written() == 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    control.pause();
-    std::thread::sleep(Duration::from_millis(50));
-    let live = part_files(&dest);
-    assert_eq!(live.len(), 1, "{live:?}");
+    // Let it write part of a file, then hold it there (if the pause lands
+    // between two files, let it go on and try again).
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let live = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never paused mid-file"
+        );
+        if slow.bytes_written() == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        control.pause();
+        std::thread::sleep(Duration::from_millis(150));
+        let live = part_files(&dest);
+        if live.len() == 1 {
+            break live;
+        }
+        control.resume();
+        std::thread::sleep(Duration::from_millis(5));
+    };
 
     // A second engine (as another process would) is refused, touches nothing.
     let second = TransferEngine::new().run(&p, &StdFs, &o, &TransferControl::default(), &NullSink);
