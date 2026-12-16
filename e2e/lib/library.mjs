@@ -99,7 +99,7 @@ export function makeLibrary(root, { seed = 20261216, extra = 0 } = {}) {
   const put = (rel, bytes, audio = true) => {
     const p = join(root, rel);
     mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, bytes);
+    writeFileSync(p, bytes, { flag: "wx" }); // a new file in the run's own folder, never an existing one
     files.push({ rel: relative(root, p).split("\\").join("/"), sha256: sha256(bytes), audio });
   };
   const song = (rel, tags) => put(rel, Buffer.concat([id3(tags), mp3]));

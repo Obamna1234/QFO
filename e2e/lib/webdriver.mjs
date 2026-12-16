@@ -5,6 +5,8 @@
 // tree and the privacy guard's npm rules stay as they are. This is test
 // code; it is not part of the app.
 
+import { pngFromBase64 } from "./files.mjs";
+
 const ELEMENT = "element-6066-11e4-a52e-4f735466cecf";
 
 export const KEY = {
@@ -99,8 +101,9 @@ export class Driver {
     return this.call("GET", this.s("/title"));
   }
 
+  /** The window as PNG bytes, checked (a real PNG of bounded size) before anyone writes it. */
   async screenshot() {
-    return Buffer.from(await this.call("GET", this.s("/screenshot")), "base64");
+    return pngFromBase64(await this.call("GET", this.s("/screenshot")));
   }
 
   setRect(rect) {

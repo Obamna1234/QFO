@@ -24,12 +24,13 @@
 // Exit code: 0 if no step failed (and, when strict, none was blocked), 1 otherwise.
 
 import { spawn, spawnSync } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { Driver, KEY, sleep } from "./lib/webdriver.mjs";
 import { makeLibrary, rng, sha256 } from "./lib/library.mjs";
+import { createFile, filesUnder, makeWorkDir, readRegularFile, replaceFile, writeReportFile } from "./lib/files.mjs";
 import { leaksIn, privateNeedles, runOutcome, wholeNumber } from "./lib/outcome.mjs";
 
 const env = process.env;
@@ -69,7 +70,8 @@ const MAC = process.platform === "darwin";
 const MOD = MAC ? KEY.Meta : KEY.Control;
 
 mkdirSync(cfg.out, { recursive: true });
-const work = join(realpathSync(env.QFO_E2E_WORK || tmpdir()), `qfo-e2e-${process.pid}`);
+// One private, unpredictable work folder (mkdtemp); everything the run makes is inside it.
+const work = makeWorkDir(realpathSync(env.QFO_E2E_WORK || tmpdir()));
 const hooks = join(work, "hooks");
 const libRoot = join(work, "library");
 const destRoot = join(work, "dest");
@@ -96,7 +98,7 @@ function shotName(n, name) {
 
 async function screenshot(file) {
   try {
-    writeFileSync(join(cfg.out, file), await d.screenshot());
+    writeReportFile(cfg.out, file, await d.screenshot());
     return file;
   } catch {
     return null;
@@ -156,13 +158,13 @@ async function step(name, fn, { critical = false, timeoutMs = 180_000 } = {}) {
 function writeReport() {
   const icon = { pass: "PASS", fail: "FAIL", blocked: "BLOCKED", skipped: "SKIPPED" };
   const sys = `${process.platform} ${process.arch}, node ${process.version}, seed ${cfg.seed}, ${cfg.actions} difficult-user actions`;
-  writeFileSync(join(cfg.out, "report.json"), JSON.stringify({ system: sys, seed: cfg.seed, steps, consoleErrors }, null, 1));
+  writeReportFile(cfg.out, "report.json", JSON.stringify({ system: sys, seed: cfg.seed, steps, consoleErrors }, null, 1));
   const rows = steps.map(
     (s) => `| ${s.n} | ${s.step} | ${icon[s.status]} | ${s.detail.replace(/\|/g, "/").replace(/\n/g, " ").slice(0, 300)} | ${s.screenshot ?? ""} |`,
   );
   const md = `| # | Step | Result | Details | Screenshot |\n|---|---|---|---|---|\n${rows.join("\n")}\n\n${sys}\n`;
-  writeFileSync(join(cfg.out, "report.md"), md);
-  if (consoleErrors.length) writeFileSync(join(cfg.out, "errors.txt"), consoleErrors.join("\n") + "\n");
+  writeReportFile(cfg.out, "report.md", md);
+  if (consoleErrors.length) writeReportFile(cfg.out, "errors.txt", consoleErrors.join("\n") + "\n");
 }
 
 // -------------------------------------------------------- driver and app
@@ -232,7 +234,7 @@ async function waitForExit(ms = 30_000) {
 
 /** Answers the next file dialog (no paths: cancel). */
 function answer(...paths) {
-  writeFileSync(join(hooks, "pick.txt"), paths.join("\n") + "\n");
+  replaceFile(join(hooks, "pick.txt"), paths.join("\n") + "\n");
 }
 
 async function until(fn, { ms = 15_000, what = "condition" } = {}) {
@@ -318,9 +320,8 @@ function audioFiles(dir) {
   return readdirSync(dir)
     .filter((n) => AUDIO.has(extname(n).toLowerCase()))
     .map((n) => {
-      const p = join(dir, n);
-      const st = statSync(p);
-      return { name: n, mtime: st.mtimeMs, hash: sha256(readFileSync(p)) };
+      const { bytes, mtimeMs } = readRegularFile(join(dir, n));
+      return { name: n, mtime: mtimeMs, hash: sha256(bytes) };
     });
 }
 
@@ -330,14 +331,7 @@ function leftovers(dir) {
 
 function libraryHashes() {
   const out = {};
-  const walk = (dir) => {
-    for (const n of readdirSync(dir)) {
-      const p = join(dir, n);
-      if (statSync(p).isDirectory()) walk(p);
-      else out[relative(libRoot, p)] = sha256(readFileSync(p));
-    }
-  };
-  walk(libRoot);
+  for (const p of filesUnder(libRoot)) out[relative(libRoot, p)] = sha256(readRegularFile(p).bytes);
   return out;
 }
 
@@ -546,13 +540,13 @@ if (cfg.only.includes("journey")) {
     const dir = join(work, "swapped");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, "zz swapped.mp3");
-    writeFileSync(file, readFileSync(finalOrder?.[0] ?? join(libRoot, "missing")));
+    createFile(file, readFileSync(finalOrder?.[0] ?? join(libRoot, "missing")));
     const n0 = (await queue()).order.length;
     answer(file);
     await click("Add files");
     await until(async () => (await queue()).order.length === n0 + 1, { what: "the new track" });
     const outside = join(work, "outside.mp3");
-    writeFileSync(outside, readFileSync(file));
+    createFile(outside, readFileSync(file));
     rmSync(file);
     symlinkSync(outside, file);
     await click("Transfer", { exact: true });
@@ -621,7 +615,7 @@ if (cfg.only.includes("journey")) {
   await step("Close the window", async () => {
     beforeClose = { q: await queue(), dest: await d.invoke("destination") };
     await click("Arrange").catch(() => {});
-    writeFileSync(join(hooks, "close.request"), "");
+    replaceFile(join(hooks, "close.request"), "");
     if (!(await waitForExit())) throw new Error("the app was still running 30 s after its window was closed");
     await stopDriver();
     const s = join(hooks, "data", "session", "session.json");
@@ -688,7 +682,7 @@ if (cfg.only.includes("journey")) {
       // Closing while the read-back still runs would ask first: ask again until it closes.
       let asked = 0;
       await until(() => {
-        if (asked++ % 10 === 0) writeFileSync(join(hooks, "close.request"), "");
+        if (asked++ % 10 === 0) replaceFile(join(hooks, "close.request"), "");
         return !alive();
       }, { ms: 60_000, what: "the app to close" });
       await stopDriver();
@@ -722,7 +716,7 @@ if (cfg.only.includes("chaos")) {
       const sub = readdirSync(join(libRoot, "Music")).map((n) => join(libRoot, "Music", n));
       const someFile = join(libRoot, "Music", "Garden Party", "Untitled sessions", "Moss.mp3");
       const bad = join(hooks, "not-a-queue.qfo.json");
-      writeFileSync(bad, "{ this is not json");
+      replaceFile(bad, "{ this is not json");
       const chaosDest = join(destRoot, "chaos");
       mkdirSync(chaosDest, { recursive: true });
       const done = { clicks: 0, keys: 0, typed: 0, resizes: 0, dialogs: 0 };
@@ -737,7 +731,7 @@ if (cfg.only.includes("chaos")) {
       for (let i = 0; i < cfg.actions; i++) {
         stopIfCancelled();
         const roll = r.next();
-        if (i % 25 === 0) writeFileSync(join(cfg.out, "chaos-actions.txt"), actionLog.join("\n") + "\n");
+        if (i % 25 === 0) writeReportFile(cfg.out, "chaos-actions.txt", actionLog.join("\n") + "\n");
         try {
           if (roll < 0.45) {
             // Click any visible, enabled button, menu item or switch.
@@ -754,7 +748,7 @@ if (cfg.only.includes("chaos")) {
               ? [[join(hooks, `chaos-${i}.txt`)], [join(hooks, `chaos-${i}.qfo.json`)], []]
               : [[r.pick(sub)], [someFile], [], [join(work, "does-not-exist")], [bad], [chaosDest], [libRoot]];
             answer(...r.pick(opts));
-            writeFileSync(join(hooks, "confirm.txt"), r.next() < 0.5 ? "ok" : "cancel");
+            replaceFile(join(hooks, "confirm.txt"), r.next() < 0.5 ? "ok" : "cancel");
             did(`click "${label}"`);
             await d.click(Object.values(el)[0]).catch(() => {});
             done.clicks += 1;
@@ -801,7 +795,7 @@ if (cfg.only.includes("chaos")) {
           if (errs.length) throw new Error(`after action ${i + 1}: ${errs[0]}`);
         }
       }
-      writeFileSync(join(cfg.out, "chaos-actions.txt"), actionLog.join("\n") + "\n");
+      writeReportFile(cfg.out, "chaos-actions.txt", actionLog.join("\n") + "\n");
       await d.setRect({ width: 1180, height: 780 }).catch(() => {});
       await d.keys(KEY.Escape).catch(() => {});
       return `${done.clicks} clicks (${done.dialogs} opening dialogs), ${done.keys} key presses, ${done.typed} junk texts, ${done.resizes} resizes; no hang, no console error`;
@@ -826,7 +820,7 @@ if (cfg.only.includes("chaos")) {
   await step("Close and restart after the difficult user", async () => {
     if (!lastState) throw blocked("needs the previous step");
     await d.keys(KEY.Escape).catch(() => {});
-    writeFileSync(join(hooks, "close.request"), "");
+    replaceFile(join(hooks, "close.request"), "");
     if (!(await waitForExit())) throw new Error("the app did not close");
     await stopDriver();
     await startApp();
@@ -845,14 +839,14 @@ if (cfg.only.includes("chaos")) {
 
 try {
   if (d.session) {
-    writeFileSync(join(hooks, "close.request"), "");
+    replaceFile(join(hooks, "close.request"), "");
     await waitForExit(15_000);
   }
 } finally {
   await stopDriver();
 }
 writeReport();
-if (existsSync(join(hooks, "dialogs.log"))) writeFileSync(join(cfg.out, "dialogs.log"), readFileSync(join(hooks, "dialogs.log")));
+if (existsSync(join(hooks, "dialogs.log"))) writeReportFile(cfg.out, "dialogs.log", readFileSync(join(hooks, "dialogs.log")));
 const outcome = runOutcome(steps, { strict: cfg.strict, mayBlock: MAY_BLOCK });
 console.log(`\n${steps.filter((s) => s.status === "pass").length} passed, ${outcome.failed.length} failed, ${outcome.blocked.length} blocked, ${steps.filter((s) => s.status === "skipped").length} skipped. Report: ${join(cfg.out, "report.md")}`);
 if (outcome.blockedFails.length) console.log(`Strict mode: the run fails because ${outcome.blockedFails.length} step(s) were blocked: ${outcome.blockedFails.join("; ")}`);

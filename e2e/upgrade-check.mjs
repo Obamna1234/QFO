@@ -10,10 +10,11 @@
 // Environment: QFO_E2E_PORT (default 4444), TAURI_DRIVER (default tauri-driver)
 
 import { spawn, spawnSync } from "node:child_process";
-import { createWriteStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createWriteStream, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Driver, sleep } from "./lib/webdriver.mjs";
+import { writeReportFile } from "./lib/files.mjs";
 
 const [app, queueFile, dest, out] = process.argv.slice(2).map((a) => a && resolve(a));
 if (!out) {
@@ -45,7 +46,7 @@ try {
   await d.waitFor(".app", { ms: 30_000 });
   await sleep(25_000);
   const title = await d.title();
-  writeFileSync(join(out, "upgrade-after-25s.png"), await d.screenshot());
+  writeReportFile(out, "upgrade-after-25s.png", await d.screenshot());
   note("Opens and keeps running for 25 s", title === "QFO" ? "pass" : "fail", `window title ${JSON.stringify(title)}`);
 
   let q = await d.invoke("queue_state");
@@ -68,7 +69,7 @@ try {
     await sleep(500);
     if (!(await d.invoke("transfer_status")).running) break;
   }
-  writeFileSync(join(out, "upgrade-after-transfer.png"), await d.screenshot());
+  writeReportFile(out, "upgrade-after-transfer.png", await d.screenshot());
   const check = spawnSync(process.execPath, [join(HERE, "check-dest.mjs"), queueFile, dest, "both"], { encoding: "utf8" });
   note("A real transfer is byte-identical and in order", check.status === 0 ? "pass" : "fail", (check.stdout + check.stderr).trim());
 } catch (e) {
@@ -77,5 +78,5 @@ try {
   await d.quit().catch(() => {});
   driver.kill();
 }
-writeFileSync(join(out, "upgrade-report.json"), JSON.stringify(results, null, 1));
+writeReportFile(out, "upgrade-report.json", JSON.stringify(results, null, 1));
 process.exit(results.some((r) => r.status === "fail") ? 1 : 0);
