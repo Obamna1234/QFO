@@ -32,10 +32,18 @@ QFO is in development; these are design rules, enforced as each feature lands.
     capability, or a Content Security Policy that connects anywhere but Tauri's
     own IPC or allows `unsafe-*` sources.
 - **Reads and writes only the files and devices you select** (planned).
-- **Clipboard** (planned): QFO will only write to the clipboard when you press a
-  Copy button, and never read from it. No clipboard permission is granted yet.
-- **Logs** (planned): kept on your device, in memory, size-limited, and scrubbed
-  of personal details before you copy them.
+- **Clipboard**: QFO writes to the clipboard only when you press **Copy to
+  clipboard** in the troubleshooting log's preview, and never reads from it.
+  The window is granted no clipboard permission.
+- **Troubleshooting log** (Settings > Troubleshooting): kept on your device, in
+  memory only, size-limited, and cleared when QFO closes. Everything you see,
+  copy or save is scrubbed: user names, home folders, this computer's name,
+  file and folder names (`<file-1>.mp3`, `<folder-1>`), music tags, device names,
+  serial numbers, links, e-mail addresses and secrets are replaced by
+  placeholders. Error text from the system is scrubbed conservatively: paths
+  and quoted names are hidden, and any word QFO does not know shows as
+  `<text>`. With "Include full file names" on, only file and folder names are
+  kept. Copy shows you the exact text first.
 
 ## Building from source
 
