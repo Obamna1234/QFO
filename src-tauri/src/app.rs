@@ -1563,6 +1563,7 @@ impl App {
                 .map(|f| f.dest_name.clone())
                 .collect(),
             step_secs: p.time_step().as_secs(),
+            first_date_secs: p.first_date_secs(std::time::SystemTime::now()),
             blocked: p.is_blocked(),
             resume: p.resume.map(resume_dto),
             issues: p

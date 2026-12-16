@@ -187,6 +187,9 @@ pub struct PlanSummary {
     pub examples: Vec<String>,
     /// Seconds between file times on this destination.
     pub step_secs: u64,
+    /// The first file's date if the transfer starts now (seconds since
+    /// 1970), as the transfer computes it.
+    pub first_date_secs: u64,
     pub blocked: bool,
     /// Set when starting resumes an unfinished run of this transfer.
     pub resume: Option<ResumeDto>,

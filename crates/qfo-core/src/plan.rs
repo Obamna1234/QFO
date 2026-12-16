@@ -103,6 +103,9 @@ pub struct ResumeInfo {
     pub total: usize,
     /// Bytes of those files.
     pub bytes: u64,
+    /// The first file's date in that run (seconds since 1970): resuming
+    /// keeps it, so the dates stay in one sequence.
+    pub base_time_secs: u64,
 }
 
 /// One file of a plan.
@@ -207,6 +210,20 @@ impl Plan {
     /// The modification-time step between files on this destination.
     pub fn time_step(&self) -> Duration {
         Duration::from_secs(self.fs.kind.mtime_step_secs())
+    }
+
+    /// The date the first file gets if this plan starts at `now` (seconds
+    /// since 1970): the same base the transfer uses, or the unfinished
+    /// run's when resuming (finding C1-L8: the dialog's preview did not
+    /// match the real dates).
+    pub fn first_date_secs(&self, now: SystemTime) -> u64 {
+        match self.resume {
+            Some(r) => r.base_time_secs,
+            None => timestamp_base(now, self.files.len(), self.time_step())
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        }
     }
 
     /// The name limit used for planned names (room is left for [`PART_SUFFIX`]).
@@ -611,6 +628,7 @@ pub fn plan_from(
             done: finished().count(),
             total: j.entries.len(),
             bytes: finished().map(|e| e.size).sum(),
+            base_time_secs: j.base_time_secs,
         }
     });
     let existing = existing

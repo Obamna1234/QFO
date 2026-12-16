@@ -127,6 +127,8 @@ export interface PlanSummary {
   playlist_name: string | null;
   examples: string[];
   step_secs: number;
+  /** The first file's date if the transfer starts now (seconds since 1970). */
+  first_date_secs: number;
   blocked: boolean;
   /** Set when starting resumes an unfinished run of this transfer. */
   resume: ResumeInfo | null;

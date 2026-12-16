@@ -211,6 +211,7 @@ function plan(): PlanSummary {
     playlist_name: "Road Trip.m3u8",
     examples: order.slice(0, 2).map((id, i) => `${String(i + 1).padStart(w, "0")} - ${rows.get(id)!.file}`),
     step_secs: phoneScene ? 1 : 2,
+    first_date_secs: (Math.floor(Date.now() / 1000) - order.length * 2 - 2) & ~1,
     blocked: false,
     resume: scene === "resume" ? { done: 47, total: order.length, bytes: 47 * 7_400_000 } : null,
     issues: [],

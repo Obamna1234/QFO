@@ -10,7 +10,7 @@ import {
 import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
-import { bytes, discTrack, eta, playTime, playlistFile, splitPrefix, trackTime, transferSeconds } from "../format";
+import { bytes, clock, discTrack, eta, playTime, playlistFile, previewDates, splitPrefix, trackTime, transferSeconds } from "../format";
 import { finishedTitle, isActive, mixWarnings, timeLeftText, transferTitle } from "../transfer";
 import { fsLabel, isPhone, isPlugged, kindLabel, phoneReady, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
@@ -341,5 +341,14 @@ describe("drive kinds (R10)", () => {
     expect(volumeIcon("external", 2e12)).toBe("hdd");
     expect(isPlugged("external") && isPlugged("removable")).toBe(true);
     expect(isPlugged("home") || isPlugged("internal") || isPlugged(null)).toBe(false);
+  });
+});
+
+describe("date preview (C1-L8)", () => {
+  it("starts at the plan's own first date and steps by its step", () => {
+    const first = Date.UTC(2026, 11, 16, 9, 0, 0) / 1000;
+    const want = [0, 2, 4].map((s) => clock(new Date((first + s) * 1000)));
+    expect(previewDates(first, 2)).toEqual(want);
+    expect(previewDates(first, 1, 2)).toEqual([clock(new Date(first * 1000)), clock(new Date((first + 1) * 1000))]);
   });
 });

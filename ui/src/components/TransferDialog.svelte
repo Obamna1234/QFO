@@ -3,7 +3,7 @@
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { api, asError, type CmdError, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
-  import { bytes, clock, eta, plural, playlistFile, splitPrefix, transferSeconds } from "../lib/format";
+  import { bytes, eta, plural, playlistFile, previewDates, splitPrefix, transferSeconds } from "../lib/format";
   import { isPlugged, volumeIcon } from "../lib/devices";
   import { mixWarnings } from "../lib/transfer";
 
@@ -166,12 +166,7 @@
     { id: "replace", label: "Replace" },
   ];
 
-  const dates = $derived.by(() => {
-    const step = (plan?.step_secs ?? 1) * 1000;
-    const n = plan?.tracks ?? 0;
-    const base = new Date(Math.floor((Date.now() - n * step) / 2000) * 2000);
-    return [0, 1, 2].map((i) => clock(new Date(base.getTime() + i * step)));
-  });
+  const dates = $derived(plan ? previewDates(plan.first_date_secs, plan.step_secs) : []);
   const stepText = $derived((plan?.step_secs ?? 1) === 1 ? "one second apart" : `${plan?.step_secs} seconds apart`);
   const tracks = $derived(plan?.tracks ?? app.queue.order.length);
   const destName = $derived(plan?.destination.volume_name ?? app.destination?.volume_name ?? "the destination");

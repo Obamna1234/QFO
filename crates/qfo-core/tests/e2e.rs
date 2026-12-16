@@ -2221,3 +2221,33 @@ fn cancelling_clears_pause() {
     c.cancel();
     assert!(c.is_cancelled() && !c.is_paused());
 }
+
+/// C1-L8: the plan's first date is the one the transfer gives the first
+/// file (the dialog previews it), and a resumed transfer keeps its own.
+#[test]
+fn the_planned_first_date_is_the_real_one() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 5);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let mut po = PlanOptions::new(OrderMethod::Both);
+    po.journal_dir = Some(jdir.clone());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_001);
+    let mut o = opts(&jdir);
+    o.now = Some(now);
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(p.first_date_secs(now), r.journal.base_time_secs);
+    let first = dest.join(&r.journal.entries[0].planned_name);
+    let mtime = fs::metadata(first)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(mtime, p.first_date_secs(now));
+}
