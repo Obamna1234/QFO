@@ -726,6 +726,80 @@ fn a_transfer_cancelled_while_paused_is_not_paused() {
     );
 }
 
+/// C2-L2: a queued file replaced by a link after the queue changed is not a
+/// dead end: "Skip this file" takes out that file (not the one that had its
+/// place in the last transfer), and "Remove missing files from the queue"
+/// takes out replaced and missing files in one undoable step.
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_link_can_be_skipped_or_removed() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["a", "b", "c", "d", "e"]);
+    let outside = music(t.path(), "outside", &["x"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.sort(SortKey::FileName, false);
+    app.set_destination(&dest).unwrap();
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+
+    // The queue changes ("a" goes), then "c" is replaced by a link.
+    let first = app.queue_state().order[0];
+    app.remove(&[first]);
+    let swap = |name: &str| {
+        std::fs::remove_file(src.join(name)).unwrap();
+        std::os::unix::fs::symlink(outside.join("x.mp3"), src.join(name)).unwrap();
+    };
+    swap("c.mp3");
+    let e = app.start(request()).unwrap_err();
+    assert_eq!((e.code.as_str(), e.index), ("QFO-E107", Some(1)), "{e:?}");
+    let names = |app: &App| -> Vec<String> {
+        let order = app.queue_state().order;
+        app.rows(&order).into_iter().map(|r| r.file).collect()
+    };
+    let state = app.skip_file(1).unwrap();
+    assert_eq!(state.order.len(), 3);
+    assert_eq!(
+        names(&app),
+        ["b.mp3", "d.mp3", "e.mp3"],
+        "the replaced file was skipped"
+    );
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+
+    // "Remove missing files": a replaced one and a missing one, one step.
+    swap("d.mp3");
+    std::fs::remove_file(src.join("e.mp3")).unwrap();
+    assert_eq!(app.start(request()).unwrap_err().code, "QFO-E107");
+    let r = app.remove_unavailable().unwrap();
+    assert_eq!(r.removed, 2);
+    assert_eq!(names(&app), ["b.mp3"]);
+    assert_eq!(app.undo().order.len(), 3, "one undo brings both back");
+    app.redo();
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+
+    // Only replaced files, which leave the queue empty: still removed.
+    swap("b.mp3");
+    let r = app.remove_unavailable().unwrap();
+    assert_eq!((r.removed, r.state.order.len()), (1, 0));
+}
+
 /// C1-M2: a queued file that is gone blocks the transfer with an error
 /// naming its position; "Remove missing files from the queue" and "Skip
 /// this file" take tracks out (undoably) so the transfer can go on.

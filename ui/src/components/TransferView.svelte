@@ -3,7 +3,7 @@
   import { app } from "../lib/state.svelte";
   import { bytes, playlistFile, plural } from "../lib/format";
   import type { OrderMethod } from "../lib/api";
-  import { finishedTitle, isActive, timeLeftText, transferTitle } from "../lib/transfer";
+  import { finishedTitle, isActive, stoppedActions, timeLeftText, transferTitle } from "../lib/transfer";
 
   const p = $derived(app.progress);
   const info = $derived(app.transferInfo);
@@ -22,14 +22,13 @@
   const full = $derived(err?.code === "QFO-E104");
   /** The folder was deleted or moved, the drive is still there (finding Q11). */
   const removed = $derived(err?.code === "QFO-E119");
-  /** A source file is missing, changed or unusable: offer to go on without it (C1-M2). */
-  const sourceProblem = $derived(
-    !!err && (err.code === "QFO-E101" || err.code === "QFO-E102" || (err.code === "QFO-E115" && err.index != null)),
-  );
-  /** A file the transfer cannot copy (its source, or its name on this drive): it can be skipped. */
-  const skipIndex = $derived(
-    (sourceProblem || err?.code === "QFO-E106") && err?.index != null ? err.index : null,
-  );
+  /**
+   * A source file is missing, changed, unusable or replaced by a link: offer
+   * to go on without it (C1-M2, C2-L2); a file the transfer cannot copy can be skipped.
+   */
+  const actions = $derived(stoppedActions(err));
+  const sourceProblem = $derived(actions.removeUnusable);
+  const skipIndex = $derived(actions.skipIndex);
 
   const METHOD_TEXT: Record<OrderMethod, string> = {
     numbered_prefix: "Numbered names",

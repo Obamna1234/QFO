@@ -1,11 +1,28 @@
 // What the transfer screen says in each phase, kept out of the component
 // so it can be tested (findings Q7, Q9).
-import type { Issue, PlanSummary, VerifyResult } from "./api";
+import type { CmdError, Issue, PlanSummary, VerifyResult } from "./api";
 import { eta, plural } from "./format";
 
 export type Phase = "idle" | "running" | "paused" | "finished" | "failed" | "cancelled";
 
 /** A transfer is under way (running or paused): no second one may start. */
+/**
+ * What a stopped transfer can offer besides Resume / Retry / Stop:
+ * `skipIndex`, the file "Skip this file" takes out of the queue, and
+ * `removeUnusable`, whether "Remove missing files from the queue" helps.
+ * A file that is missing, changed, unusable (E101, E102, E115 with a file)
+ * or no longer the one the user added (E107 with a file: replaced by a
+ * link, finding C2-L2) gets both, so the transfer is never a dead end.
+ */
+export function stoppedActions(err: CmdError | null | undefined): { skipIndex: number | null; removeUnusable: boolean } {
+  if (!err) return { skipIndex: null, removeUnusable: false };
+  const withFile = err.index != null;
+  const removeUnusable =
+    err.code === "QFO-E101" || err.code === "QFO-E102" || ((err.code === "QFO-E115" || err.code === "QFO-E107") && withFile);
+  const skipIndex = (removeUnusable || err.code === "QFO-E106") && withFile ? err.index! : null;
+  return { skipIndex, removeUnusable };
+}
+
 export function isActive(phase: Phase): boolean {
   return phase === "running" || phase === "paused";
 }

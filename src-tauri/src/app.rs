@@ -1508,7 +1508,7 @@ impl App {
     /// path is one the user chose.
     fn make_plan(&self, req: &TransferRequest) -> Result<(Plan, DestinationDto, Io), CmdError> {
         let (tracks, dest, dest_dto) = {
-            let inner = self.lock();
+            let mut inner = self.lock();
             let dest = inner.dest.clone().ok_or_else(CmdError::no_destination)?;
             if !inner.grants.allows(&dest) {
                 return Err(CmdError::not_granted());
@@ -1523,18 +1523,24 @@ impl App {
             // A queued file that is no longer one the user chose (it was
             // replaced by a link to somewhere else): named, with its
             // position, so the interface can offer to remove it (C1-L5).
-            if let Some((i, t)) = inner
+            let replaced = inner
                 .queue
                 .tracks()
                 .iter()
-                .enumerate()
-                .find(|(_, t)| !inner.grants.allows(&t.path))
-            {
+                .position(|t| !inner.grants.allows(&t.path));
+            if let Some(i) = replaced {
+                let name = inner.queue.tracks()[i].file_name();
+                // "Skip this file" names files by their place in the last
+                // transfer: make that this queue, so the right one is
+                // skipped even if the queue changed since (C2-L2).
+                if !self.engine.is_running() {
+                    inner.transfer_tracks = inner.queue.tracks().iter().map(|t| t.id).collect();
+                }
                 return Err(CmdError::new(
                     "QFO-E107",
                     qfo_core::Msg::new()
                         .t("'")
-                        .file(t.file_name())
+                        .file(name)
                         .t("' (track ")
                         .n(i + 1)
                         .t(") is no longer the file you added: it was moved, or replaced by a link to somewhere else"),
@@ -1861,31 +1867,54 @@ impl App {
             conflict: qfo_core::transfer::ConflictPolicy::KeepBoth,
             replace_earlier: false,
         });
-        let (p, _, _) = self.make_plan(&req)?;
-        let ids: Vec<TrackId> = p
-            .errors()
-            .filter(|i| i.code == ErrorCode::E101)
-            .filter_map(|i| i.index)
-            .filter_map(|i| p.files.get(i).map(|f| f.track_id))
-            .collect();
-        let mut inner = self.lock();
-        if !ids.is_empty() {
-            inner.queue.remove(&ids);
+        // Files that are no longer the ones the user added (replaced by a
+        // link): the plan refuses to look at them (QFO-E107), so they are
+        // taken out before it runs (C2-L2).
+        let replaced: Vec<TrackId> = {
+            let inner = self.lock();
+            inner
+                .queue
+                .tracks()
+                .iter()
+                .filter(|t| !inner.grants.allows(&t.path))
+                .map(|t| t.id)
+                .collect()
+        };
+        if !replaced.is_empty() {
+            self.lock().queue.remove(&replaced);
         }
+        let missing: Vec<TrackId> = match self.make_plan(&req) {
+            Ok((p, _, _)) => p
+                .errors()
+                .filter(|i| i.code == ErrorCode::E101)
+                .filter_map(|i| i.index)
+                .filter_map(|i| p.files.get(i).map(|f| f.track_id))
+                .collect(),
+            // Nothing left to check (the queue is empty now).
+            Err(_) if !replaced.is_empty() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut inner = self.lock();
+        if !missing.is_empty() {
+            // One undoable step for all of them.
+            if !replaced.is_empty() {
+                inner.queue.undo();
+            }
+            let all: Vec<TrackId> = replaced.iter().chain(&missing).copied().collect();
+            inner.queue.remove(&all);
+        }
+        let removed = replaced.len() + missing.len();
         let state = Self::state_of(&inner);
         drop(inner);
-        if !ids.is_empty() {
+        if removed > 0 {
             self.log.record(
                 qfo_log::Entry::info()
                     .t("Removed ")
-                    .n(ids.len())
+                    .n(removed)
                     .t(" missing or unusable files from the queue"),
             );
         }
-        Ok(RemovedResult {
-            state,
-            removed: ids.len(),
-        })
+        Ok(RemovedResult { state, removed })
     }
 
     /// Starts again with the last request (after a disconnect, a full disk

@@ -11,7 +11,7 @@ import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
 import { bytes, clock, discTrack, eta, playTime, playlistFile, previewDates, splitPrefix, trackTime, transferSeconds } from "../format";
-import { finishedTitle, isActive, mixWarnings, timeLeftText, transferTitle } from "../transfer";
+import { finishedTitle, isActive, mixWarnings, stoppedActions, timeLeftText, transferTitle } from "../transfer";
 import { fsLabel, isPhone, isPlugged, kindLabel, phoneReady, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
@@ -350,5 +350,23 @@ describe("date preview (C1-L8)", () => {
     const want = [0, 2, 4].map((s) => clock(new Date((first + s) * 1000)));
     expect(previewDates(first, 2)).toEqual(want);
     expect(previewDates(first, 1, 2)).toEqual([clock(new Date(first * 1000)), clock(new Date((first + 1) * 1000))]);
+  });
+});
+
+describe("a stopped transfer's choices (C1-M2, C2-L2)", () => {
+  const e = (code: string, index?: number) => ({ code, message: "m", fix: "f", index });
+  it("a file replaced by a link (E107) can be skipped or removed, like E115", () => {
+    expect(stoppedActions(e("QFO-E107", 3))).toEqual({ skipIndex: 3, removeUnusable: true });
+    expect(stoppedActions(e("QFO-E115", 0))).toEqual({ skipIndex: 0, removeUnusable: true });
+  });
+  it("missing or changed files too; a name the drive refuses can only be skipped", () => {
+    expect(stoppedActions(e("QFO-E101", 1))).toEqual({ skipIndex: 1, removeUnusable: true });
+    expect(stoppedActions(e("QFO-E102"))).toEqual({ skipIndex: null, removeUnusable: true });
+    expect(stoppedActions(e("QFO-E106", 2))).toEqual({ skipIndex: 2, removeUnusable: false });
+  });
+  it("errors not about one file offer neither", () => {
+    expect(stoppedActions(e("QFO-E107"))).toEqual({ skipIndex: null, removeUnusable: false });
+    expect(stoppedActions(e("QFO-E103", 4))).toEqual({ skipIndex: null, removeUnusable: false });
+    expect(stoppedActions(null)).toEqual({ skipIndex: null, removeUnusable: false });
   });
 });
