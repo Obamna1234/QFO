@@ -359,6 +359,18 @@ mod tests {
             e2e.contains("QFO_E2E_STRICT: \"1\""),
             "e2e runs strict in CI"
         );
+        // P-L6: the downloaded msedgedriver runs only if Microsoft signed it.
+        let tools = include_str!("../../.github/scripts/install-e2e-tools.sh");
+        let signed = tools
+            .find("Get-AuthenticodeSignature")
+            .expect("signature check");
+        assert!(tools.contains("\"Valid|CN=Microsoft Corporation,\"*)"));
+        assert!(
+            signed
+                < tools
+                    .find("msedgedriver.exe\" --version")
+                    .expect("first run")
+        );
     }
 
     #[test]

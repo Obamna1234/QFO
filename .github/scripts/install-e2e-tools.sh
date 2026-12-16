@@ -25,8 +25,22 @@ case "$(uname -s)" in
     mkdir -p "$dir"
     curl -sSfL --retry 3 -o "$dir/edgedriver.zip" "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip"
     unzip -q -o "$dir/edgedriver.zip" -d "$dir"
+    # Microsoft publishes no checksums for these downloads, so check the
+    # driver's Authenticode signature instead: it must be valid and Microsoft's
+    # before it runs. (The job holds no secrets; this guards the test result.)
+    exe=$(cygpath -w "$dir/msedgedriver.exe")
+    # shellcheck disable=SC2016 # PowerShell expands these, not bash
+    signer=$(QFO_EXE="$exe" powershell -NoProfile -Command \
+      '$s = Get-AuthenticodeSignature -LiteralPath $env:QFO_EXE; "$($s.Status)|$($s.SignerCertificate.Subject)"' | tr -d '\r')
+    case "$signer" in
+      "Valid|CN=Microsoft Corporation,"*) echo "msedgedriver signature: valid, Microsoft Corporation" ;;
+      *)
+        echo "::error title=e2e tools::msedgedriver.exe is not validly signed by Microsoft (got '$signer')"
+        exit 1
+        ;;
+    esac
     "$dir/msedgedriver.exe" --version
-    echo "QFO_NATIVE_DRIVER=$(cygpath -w "$dir/msedgedriver.exe")" >> "${GITHUB_ENV:-/dev/null}"
+    echo "QFO_NATIVE_DRIVER=$exe" >> "${GITHUB_ENV:-/dev/null}"
     ;;
   *)
     echo "::error title=e2e tools::no WebDriver for the system webview on $(uname -s)"
