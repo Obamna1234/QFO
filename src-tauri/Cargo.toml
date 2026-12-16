@@ -1,5 +1,8 @@
 [package]
-name = "qfo"
+# The desktop app. Its binary is `qfo-app`, so it never overwrites the
+# command-line tool's `qfo` in target/ (finding Q13); installers still call
+# the app QFO (productName in tauri.conf.json).
+name = "qfo-app"
 description = "QFO (Quick File Organiser): order-preserving music transfer"
 version.workspace = true
 edition.workspace = true

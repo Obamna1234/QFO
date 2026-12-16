@@ -89,7 +89,7 @@ Add `--json` for machine-readable output.
 | `crates/qfo-log` | In-memory activity log and privacy scrubber |
 | `crates/qfo-cli` | Command-line interface (`qfo`) |
 | `fuzz` | cargo-fuzz targets (nightly; not part of the workspace) |
-| `src-tauri` | Desktop app shell (Tauri 2) |
+| `src-tauri` | Desktop app shell (Tauri 2; package and binary `qfo-app`, shown as QFO) |
 | `ui` | Interface (Svelte 5 + TypeScript + Vite) |
 
 ## Security

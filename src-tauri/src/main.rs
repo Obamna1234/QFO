@@ -141,6 +141,18 @@ mod tests {
         }
     }
 
+    /// Q13: the app and the command-line tool build different binaries,
+    /// so neither overwrites the other in target/.
+    #[test]
+    fn the_app_binary_is_not_the_cli_binary() {
+        let app = include_str!("../Cargo.toml");
+        let cli = include_str!("../../crates/qfo-cli/Cargo.toml");
+        assert!(app.contains("name = \"qfo-app\""));
+        assert!(!app.contains("[[bin]]"));
+        assert!(cli.contains("[[bin]]\nname = \"qfo\"\n"));
+        assert!(include_str!("../tauri.conf.json").contains("\"productName\": \"QFO\""));
+    }
+
     #[test]
     fn config_uses_the_qfo_identifier() {
         let conf = include_str!("../tauri.conf.json");

@@ -2245,7 +2245,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qfo"
+name = "qfo-app"
 version = "0.1.0"
 dependencies = [
  "gtk",
