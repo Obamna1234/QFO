@@ -1046,6 +1046,10 @@ impl Scrubber<'_> {
         let mut text = String::new();
         let mut hidden = 0;
         for p in &e.parts {
+            #[cfg(test)]
+            if matches!(p, Part::Lit(s) if *s == TEST_PANIC) {
+                panic!("scrubber test panic");
+            }
             match p {
                 Part::Lit(s) => text.push_str(&neutralize(s, MAX_LINE_CHARS)),
                 Part::Field(f) => {
@@ -1070,6 +1074,10 @@ impl Scrubber<'_> {
         Scrubbed { text, fix, hidden }
     }
 }
+
+/// An entry with this text makes the scrubber panic (unit tests only).
+#[cfg(test)]
+pub(crate) const TEST_PANIC: &str = "\u{0}scrubber-test-panic";
 
 /// "212 MB": decimal units, three significant digits at most.
 pub fn format_bytes(n: u64) -> String {

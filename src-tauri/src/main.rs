@@ -60,12 +60,21 @@ fn spawn_log_pump(log: Arc<qfo_log::Log>, emit: Emit) {
 }
 
 fn main() {
+    // The activity log, first of all: in memory only, scrubbed before it
+    // is shown, copied or saved. Crashes are recorded in it from here on,
+    // so not even a panic while Tauri starts prints its message (which
+    // may hold a path) to the terminal (finding R11).
+    let log = Arc::new(
+        qfo_log::Log::new(qfo_log::ScrubContext::from_env())
+            .with_local_offset(qfo_devices::phone::local_offset_secs),
+    );
+    qfo_log::install_panic_hook(Arc::clone(&log));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         // Used only from the Copy log command; the webview has no
         // clipboard permission (see capabilities/default.json).
         .plugin(tauri_plugin_clipboard_manager::init())
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             // The resume journals live in the app's own data folder.
             let journal_dir = app.path().app_data_dir()?.join("journals");
@@ -78,18 +87,11 @@ fn main() {
             // seen).
             qfo_core::phonepath::set_install_salt(app::install_salt(&app.path().app_data_dir()?));
             let asker = app.handle().clone();
-            // The activity log: in memory only, scrubbed before it is shown,
-            // copied or saved. Crashes are recorded in it.
-            let log = Arc::new(
-                qfo_log::Log::new(qfo_log::ScrubContext::from_env())
-                    .with_local_offset(qfo_devices::phone::local_offset_secs),
-            );
-            qfo_log::install_panic_hook(Arc::clone(&log));
             log.record(qfo_log::Entry::info().t("QFO started. Debug logging off"));
             log.record(qfo_log::Entry::info().t("Watching for devices"));
             spawn_log_pump(Arc::clone(&log), Arc::clone(&emit));
             let mut state = App::new(journal_dir, Arc::clone(&emit))
-                .with_log(log)
+                .with_log(Arc::clone(&log))
                 .with_session_dir(session_dir)
                 .with_confirm(Arc::new(move |c| commands::confirm_natively(&asker, c)));
             let phones = phone_backend();

@@ -614,6 +614,28 @@ mod tests {
     }
 
     #[test]
+    fn a_scrubber_bug_hides_the_entry_and_the_log_goes_on() {
+        // R11: a panic while scrubbing is contained (the entry shows
+        // nothing of itself), and the log is not left locked.
+        let l = log();
+        l.record(Entry::info().t("before ").file("a.mp3"));
+        l.record(
+            Entry::error()
+                .t(crate::scrub::TEST_PANIC)
+                .file("Secret.mp3"),
+        );
+        l.record(Entry::info().t("after"));
+        // (The test harness's own panic hook prints "scrubber test panic".)
+        let v = l.view(0, false);
+        let e = l.export(ExportOptions::default());
+        let texts: Vec<&str> = v.lines.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(texts, ["before <file-1>.mp3", UNSCRUBBED, "after"]);
+        assert!(!e.text.contains("Secret"));
+        l.record(Entry::info().t("still recording"));
+        assert_eq!(l.len(), 4);
+    }
+
+    #[test]
     fn export_filters_severities_and_indents_fixes() {
         let l = log();
         l.record(Entry::info().t("fine").at(0));
