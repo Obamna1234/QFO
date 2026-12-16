@@ -137,6 +137,9 @@ fn main() {
                     watched.set_phones(p)
                 }));
             }
+            // The last session is read now, before the interface can ask
+            // for anything; changes to the queue wait for it (C2-M1).
+            state.start_restore();
             app.manage(state);
             app.manage(Watcher(watches));
             if let Some(w) = app.get_webview_window("main") {

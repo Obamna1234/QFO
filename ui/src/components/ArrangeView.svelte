@@ -65,10 +65,10 @@
       </div>
     </div>
     <div class="toolbar" role="toolbar" aria-label="Queue tools">
-      <button type="button" class="btn" onclick={() => app.addFiles()} disabled={q.busy || app.picking} aria-label="Add files" title="Add files">
+      <button type="button" class="btn" onclick={() => app.addFiles()} disabled={q.busy || app.picking || app.restoring} aria-label="Add files" title="Add files">
         <Icon name="file-plus" /><span class="lbl">Add files</span>
       </button>
-      <button type="button" class="btn" onclick={() => app.addFolder()} disabled={q.busy || app.picking} aria-label="Add folder" title="Add folder">
+      <button type="button" class="btn" onclick={() => app.addFolder()} disabled={q.busy || app.picking || app.restoring} aria-label="Add folder" title="Add folder">
         <Icon name="folder-plus" /><span class="lbl">Add folder</span>
       </button>
       <span class="vsep" aria-hidden="true"></span>

@@ -13,6 +13,15 @@
   }
 </script>
 
+{#if app.restoring}
+  <div class="page-head" aria-busy="true">
+    <div>
+      <h1 id="page-title">Restoring your queue…</h1>
+      <p>QFO is opening the queue and destination from last time. A big queue takes a few seconds.</p>
+    </div>
+  </div>
+  <div class="restoring" role="status"><span class="spinner" aria-hidden="true"></span>Restoring your queue…</div>
+{:else}
 <div class="page-head">
   <div>
     <h1 id="page-title">Welcome to QFO</h1>
@@ -56,8 +65,34 @@
     </section>
   {/if}
 </div>
+{/if}
 
 <style>
+  .restoring {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 32px 0;
+    color: var(--text-2, inherit);
+  }
+  .spinner {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner {
+      animation: none;
+    }
+  }
   .empty-wrap {
     flex: 1;
     padding: 0 32px 32px;

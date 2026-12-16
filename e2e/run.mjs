@@ -644,6 +644,61 @@ if (cfg.only.includes("journey")) {
     return "none";
   });
 
+  // C2-M1: a click during start-up (Add folder while a big saved queue is
+  // still being read) must not drop the restored queue, and the window says
+  // it is restoring instead of showing an empty Welcome page.
+  await step("Add a folder while a big saved queue is being restored", async () => {
+    if (!beforeClose || !finalOrder) throw blocked("needs the restored queue");
+    const MANY = 2000;
+    const tiny = readFileSync(finalOrder[0]);
+    const many = join(work, "restore-many");
+    const late = join(work, "restore-late");
+    for (const dir of [many, late]) mkdirSync(dir);
+    for (let i = 0; i < MANY; i++) createFile(join(many, `m${String(i).padStart(4, "0")}.mp3`), Buffer.concat([tiny, Buffer.from(`many ${i}`)]));
+    for (let i = 0; i < 3; i++) createFile(join(late, `late ${i}.mp3`), Buffer.concat([tiny, Buffer.from(`late ${i}`)]));
+    const n0 = (await queue()).order.length;
+    answer(many);
+    await click("Add folder");
+    const saved = await until(async () => {
+      const q = await queue();
+      return q.order.length === n0 + MANY && q;
+    }, { ms: 120_000, what: `${MANY} more tracks` });
+    replaceFile(join(hooks, "close.request"), "");
+    if (!(await waitForExit())) throw new Error("the app did not close");
+    await stopDriver();
+
+    answer(late);
+    await startApp();
+    // Click Add folder as soon as it can be clicked; note what the window showed meanwhile.
+    let sawRestoring = false;
+    await until(async () => {
+      const shown = await d.exec(`
+        const t = document.querySelector("#page-title")?.textContent ?? "";
+        const b = [...document.querySelectorAll("button")].find((x) => /Add folder/.test(x.textContent + (x.getAttribute("aria-label") ?? "")) && x.getBoundingClientRect().width > 0);
+        if (b && !b.disabled) b.click();
+        return { title: t, clicked: !!(b && !b.disabled) };`);
+      if (/Restoring/.test(shown.title)) sawRestoring = true;
+      if (/Welcome/.test(shown.title) && !shown.clicked) throw new Error("an empty Welcome page was shown while the queue was being restored");
+      return shown.clicked;
+    }, { ms: 60_000, what: "Add folder to be clickable" });
+    const q = await until(async () => {
+      const s = await queue();
+      return s.order.length === saved.order.length + 3 && s;
+    }, { ms: 60_000, what: "the restored queue plus the added folder" });
+    const problems = [];
+    if (JSON.stringify(q.order.slice(0, saved.order.length)) !== JSON.stringify(saved.order)) problems.push("the restored part of the queue changed");
+    if (!q.can_undo) problems.push("the addition cannot be undone");
+    // Put the queue back as it was for the next steps (and check undo only takes back the addition).
+    const undone = await d.invoke("queue_undo");
+    if (undone.order.length !== saved.order.length) problems.push(`undo left ${undone.order.length} tracks, not ${saved.order.length}`);
+    const back = await d.invoke("queue_remove", { ids: saved.order.slice(n0) });
+    if (JSON.stringify(back.order) !== JSON.stringify(beforeClose.q.order)) problems.push("the queue could not be put back");
+    if (problems.length) throw new Error(problems.join("; "));
+    const errs = await takeConsoleErrors();
+    if (errs.length) throw new Error(errs[0]);
+    return `${saved.order.length} tracks restored intact, 3 added on top${sawRestoring ? ' ("Restoring your queue…" was shown)' : ""}; undo takes back only the addition`;
+  });
+
   // C1-M3: the window's web content process stops (out of memory, crash)
   // mid-transfer. QFO reloads the interface, which finds the transfer again.
   // WebKitWebDriver ends its session when the page crashes, so the reloaded

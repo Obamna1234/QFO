@@ -860,6 +860,76 @@ fn the_session_is_kept_and_an_unfinished_transfer_resumes() {
     assert!(fresh.restore_session().is_none());
 }
 
+/// C2-M1: acting during start-up (Add folder within a second of opening a
+/// big saved session) neither drops the restored queue nor overwrites the
+/// saved session: the change waits for the restore and applies on top.
+#[test]
+fn a_change_during_start_up_waits_for_the_restored_session() {
+    let t = tempfile::tempdir().unwrap();
+    let journal = t.path().join("journal");
+    let session = t.path().join("session");
+    std::fs::create_dir_all(&journal).unwrap();
+    let saved = music(t.path(), "saved", &["one", "two", "three", "four"]);
+    let later = music(t.path(), "later", &["five", "six"]);
+    let emit: Emit = Arc::new(|_, _| {});
+    {
+        let app = App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone());
+        assert!(app.restore_session().is_none(), "nothing saved yet");
+        app.grant(std::slice::from_ref(&saved));
+        app.add_paths(std::slice::from_ref(&saved)).unwrap();
+        app.save_session().unwrap();
+    }
+    let session_file = std::fs::read(session.join("session-queue.qfo.json")).unwrap();
+
+    // Closing before the session was read keeps it as it was.
+    let early = App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone());
+    early.save_session().unwrap();
+    assert_eq!(
+        std::fs::read(session.join("session-queue.qfo.json")).unwrap(),
+        session_file,
+        "an unread session is never overwritten"
+    );
+
+    // The user adds a folder before the interface asked for the session.
+    let app =
+        Arc::new(App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone()));
+    app.grant(std::slice::from_ref(&later));
+    let added = app.add_paths(std::slice::from_ref(&later)).unwrap();
+    assert_eq!(added.added, 2);
+    assert_eq!(app.queue_state().order.len(), 6, "restored 4 + added 2");
+    let s = app
+        .restore_session()
+        .expect("the restored session is still offered");
+    assert_eq!(s.state.order.len(), 6, "shown as it is now");
+    // Undo takes back the user's addition, not the restored queue.
+    assert!(s.state.can_undo);
+    assert_eq!(app.undo().order.len(), 4);
+    assert_eq!(app.redo().order.len(), 6);
+    app.save_session().unwrap();
+    drop(app);
+    let next = App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone());
+    assert_eq!(next.restore_session().unwrap().state.order.len(), 6);
+
+    // Restoring in the background while changes arrive from other threads:
+    // every change lands after the restore, none is lost.
+    let app = Arc::new(App::new(journal, emit).with_session_dir(session));
+    app.grant(std::slice::from_ref(&later));
+    app.start_restore();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let app = Arc::clone(&app);
+            let later = later.clone();
+            std::thread::spawn(move || app.add_paths(&[later]).unwrap())
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    let s = app.restore_session().expect("restored");
+    assert!(s.state.order.len() >= 6, "{} tracks", s.state.order.len());
+    assert!(app.restore_session().is_none(), "offered once");
+}
+
 // ---------------------------------------------------------------- phones
 
 use qfo_devices::phone::mock::MockPhone;

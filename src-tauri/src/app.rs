@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Sends a named event with a JSON payload to the interface.
@@ -185,6 +185,30 @@ impl Inner {
     }
 }
 
+/// Where restoring the last session is (finding C2-M1).
+#[derive(Default)]
+enum RestorePhase {
+    /// No session is kept (no session folder).
+    #[default]
+    NotKept,
+    /// A session may be waiting on disk; nothing has been restored yet.
+    Pending,
+    /// Being restored (a big queue takes a while).
+    Running,
+    /// Restored; the result waits for the interface to take it, once.
+    Done(Option<SessionDto>),
+}
+
+/// Restoring the session comes before anything that changes the queue or
+/// the destination: such a change waits for the restore and then applies
+/// on top of it, so a click during start-up cannot make QFO drop the saved
+/// queue, and the session on disk is never overwritten before it was read.
+#[derive(Default)]
+struct RestoreGate {
+    phase: Mutex<RestorePhase>,
+    changed: Condvar,
+}
+
 /// The app. Shared between commands and background threads.
 pub struct App {
     inner: Mutex<Inner>,
@@ -217,6 +241,8 @@ pub struct App {
     phone_dest_confirmed: AtomicBool,
     /// The activity log (in memory only; scrubbed before it is shown).
     log: Arc<qfo_log::Log>,
+    /// Restoring the last session (C2-M1).
+    restore: RestoreGate,
 }
 
 /// Where a transfer reads from and writes to.
@@ -355,6 +381,7 @@ impl App {
             confirm: Arc::new(|_| false),
             phone_dest_confirmed: AtomicBool::new(false),
             log: Arc::new(qfo_log::Log::new(qfo_log::ScrubContext::from_env())),
+            restore: RestoreGate::default(),
         }
     }
 
@@ -542,7 +569,61 @@ impl App {
     /// runs of the app.
     pub fn with_session_dir(mut self, dir: PathBuf) -> Self {
         self.session_dir = Some(dir);
+        *self.restore_phase() = RestorePhase::Pending;
         self
+    }
+
+    fn restore_phase(&self) -> MutexGuard<'_, RestorePhase> {
+        self.restore.phase.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts restoring the last session in the background, at start-up,
+    /// before the interface can ask for anything (C2-M1).
+    pub fn start_restore(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        std::thread::spawn(move || me.ensure_restored());
+    }
+
+    /// Restores the last session now if that has not happened yet, or
+    /// waits for the restore in progress. Everything that changes the
+    /// queue or the destination calls this first (C2-M1).
+    fn ensure_restored(&self) {
+        let mut phase = self.restore_phase();
+        loop {
+            match *phase {
+                RestorePhase::Pending => break,
+                RestorePhase::Running => {
+                    phase = self
+                        .restore
+                        .changed
+                        .wait(phase)
+                        .unwrap_or_else(|p| p.into_inner());
+                }
+                RestorePhase::NotKept | RestorePhase::Done(_) => return,
+            }
+        }
+        *phase = RestorePhase::Running;
+        drop(phase);
+        /// Ends the restore even if reading the session panics, so that
+        /// nothing waits for it forever.
+        struct Finish<'a>(&'a App, Option<SessionDto>);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                *self.0.restore_phase() = RestorePhase::Done(self.1.take());
+                self.0.restore.changed.notify_all();
+            }
+        }
+        let mut finish = Finish(self, None);
+        finish.1 = self.restore_now();
+    }
+
+    /// The session has been read (or none is kept): saving it now cannot
+    /// overwrite a saved session that was never restored.
+    fn restore_finished(&self) -> bool {
+        matches!(
+            *self.restore_phase(),
+            RestorePhase::NotKept | RestorePhase::Done(_)
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -587,30 +668,35 @@ impl App {
     }
 
     pub fn move_items(&self, ids: &[u64], to: usize) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.move_items(&Self::ids(ids), to);
         Self::state_of(&inner)
     }
 
     pub fn remove(&self, ids: &[u64]) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.remove(&Self::ids(ids));
         Self::state_of(&inner)
     }
 
     pub fn undo(&self) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.undo();
         Self::state_of(&inner)
     }
 
     pub fn redo(&self) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.redo();
         Self::state_of(&inner)
     }
 
     pub fn sort(&self, key: SortKey, ignore_the: bool) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.sort(SortOptions {
             by: key.into(),
@@ -645,6 +731,7 @@ impl App {
     /// Adds files and folders to the end of the queue. Every path must have
     /// been granted (chosen by the user); otherwise nothing is added.
     pub fn add_paths(&self, paths: &[PathBuf]) -> Result<AddResult, CmdError> {
+        self.ensure_restored();
         {
             let inner = self.lock();
             if paths.is_empty() || paths.iter().any(|p| !inner.grants.allows(p)) {
@@ -687,6 +774,7 @@ impl App {
     /// Grants and adds paths from a drag and drop onto the window, then
     /// tells the interface.
     pub fn add_dropped(&self, paths: &[PathBuf]) {
+        self.ensure_restored();
         self.grant(paths);
         (self.emit)(EV_DROP, serde_json::json!({ "state": "busy" }));
         match self.add_paths(paths) {
@@ -727,6 +815,7 @@ impl App {
     /// Opens a queue file the user chose. Exactly the files it lists become
     /// granted (the user chose this list of files earlier).
     pub fn load_queue(&self, path: &Path) -> Result<QueueState, CmdError> {
+        self.ensure_restored();
         if !self.lock().grants.allows(path) {
             return Err(CmdError::not_granted());
         }
@@ -757,6 +846,10 @@ impl App {
         let Some(dir) = &self.session_dir else {
             return Ok(());
         };
+        if !self.restore_finished() {
+            // The saved session was not read yet: keep it as it is (C2-M1).
+            return Ok(());
+        }
         let err = |e: std::io::Error| {
             CmdError::new(
                 "QFO-E199",
@@ -778,11 +871,28 @@ impl App {
         qfo_core::journal::write_atomic(&dir.join(SESSION_FILE), &json).map_err(err)
     }
 
-    /// Restores the last session, once, into an empty app: the queue (its
-    /// files become usable again: the user chose them before), the
-    /// destination if it is still there, and whether a transfer to it is
-    /// unfinished. `None` if there is nothing to restore.
+    /// The restored last session, for the interface, once (waits while it
+    /// is being restored): the queue, the destination, whether a transfer
+    /// to it is unfinished. `None` if there is nothing (more) to show.
     pub fn restore_session(&self) -> Option<SessionDto> {
+        self.ensure_restored();
+        let mut session = match &mut *self.restore_phase() {
+            RestorePhase::Done(result) => result.take()?,
+            _ => return None,
+        };
+        // Shown as it is now: a change that waited for the restore is in
+        // it, and the drives found since start-up name the destination.
+        let inner = self.lock();
+        session.state = Self::state_of(&inner);
+        session.destination = inner.dest.as_ref().map(|d| destination_dto(d, &inner));
+        Some(session)
+    }
+
+    /// Restores the last session into an empty app: the queue (its files
+    /// become usable again: the user chose them before), the destination
+    /// if it is still there, and whether a transfer to it is unfinished.
+    /// `None` if there is nothing to restore.
+    fn restore_now(&self) -> Option<SessionDto> {
         let dir = self.session_dir.as_ref()?;
         let bytes = std::fs::File::open(dir.join(SESSION_FILE))
             .ok()
@@ -971,6 +1081,7 @@ impl App {
 
     /// Sets the destination to a folder the user chose.
     pub fn set_destination(&self, dir: &Path) -> Result<DestinationDto, CmdError> {
+        self.ensure_restored();
         if !self.lock().grants.allows(dir) {
             return Err(CmdError::not_granted());
         }
@@ -1211,6 +1322,7 @@ impl App {
     /// the system that names the phone and what was picked; that grants
     /// them. Declined: nothing is added (`stopped`).
     pub fn phone_add(&self, items: &[String]) -> Result<AddResult, CmdError> {
+        self.ensure_restored();
         let (picked, places) = {
             let inner = self.lock();
             let mut v = Vec::new();
@@ -1333,6 +1445,7 @@ impl App {
     /// the user has agreed in a dialog of the system that names the phone
     /// and the folder (that grants it). `None`: declined.
     pub fn phone_set_destination(&self, folder: &str) -> Result<Option<DestinationDto>, CmdError> {
+        self.ensure_restored();
         let (p, place) = {
             let inner = self.lock();
             let p = inner
@@ -1536,6 +1649,7 @@ impl App {
     }
 
     pub fn plan(&self, req: &TransferRequest) -> Result<PlanSummary, CmdError> {
+        self.ensure_restored();
         let (p, destination, _io) = self.make_plan(req)?;
         let fat32 = p.fs.kind == FsKind::Fat32;
         let limit = p.fs.kind.max_file_size();
@@ -1596,6 +1710,7 @@ impl App {
     /// thread. Progress goes out as [`EV_TRANSFER`] events and the end as
     /// one [`EV_TRANSFER_END`] event.
     pub fn start(self: &Arc<Self>, req: TransferRequest) -> Result<StartInfo, CmdError> {
+        self.ensure_restored();
         self.start_checked(req, false)
     }
 
@@ -1707,6 +1822,7 @@ impl App {
     /// (undoable), so the transfer can go on without it ("Skip this file",
     /// finding C1-M2).
     pub fn skip_file(&self, index: usize) -> Result<QueueState, CmdError> {
+        self.ensure_restored();
         if self.status().running {
             return Err(already_running());
         }
@@ -1734,6 +1850,7 @@ impl App {
     /// the destination check) out of the queue, in one undoable step
     /// ("Remove missing files from the queue", finding C1-M2).
     pub fn remove_unavailable(&self) -> Result<RemovedResult, CmdError> {
+        self.ensure_restored();
         if self.status().running {
             return Err(already_running());
         }

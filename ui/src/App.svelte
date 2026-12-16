@@ -40,14 +40,17 @@
       }),
       events.closeRequested(() => (app.closeAsk = true)),
     ];
-    void app.run(async () => {
-      await app.queue.apply(await api.queueState());
-      app.volumes = await api.listVolumes();
-      app.destination = await api.destination();
-      // After the window's content was reloaded, a transfer may be running.
-      await app.restoreTransfer();
+    void (async () => {
+      await app.run(async () => {
+        await app.queue.apply(await api.queueState());
+        app.volumes = await api.listVolumes();
+        app.destination = await api.destination();
+        // After the window's content was reloaded, a transfer may be running.
+        await app.restoreTransfer();
+      });
+      // Always asked, so "Restoring your queue…" always ends (C2-M1).
       await app.restoreSession();
-    });
+    })();
     return () => {
       mq?.removeEventListener("change", onScheme);
       for (const s of subs) void s.then((un) => un());

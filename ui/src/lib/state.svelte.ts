@@ -240,8 +240,22 @@ export class AppState {
    */
   picking = $state(false);
 
+  /**
+   * The last session is still being restored (finding C2-M1). The window
+   * says so instead of showing an empty Welcome page, and actions that
+   * change the queue or the destination wait until it is done (the backend
+   * makes such a change wait for the restore as well).
+   */
+  restoring = $state(true);
+
+  /** True (and says why) while the session is being restored. */
+  private stillRestoring(): boolean {
+    if (this.restoring) this.announce("Still restoring your queue. One moment.");
+    return this.restoring;
+  }
+
   private async pick<T>(f: () => Promise<T>): Promise<T | undefined> {
-    if (this.picking) return undefined;
+    if (this.picking || this.stillRestoring()) return undefined;
     this.picking = true;
     try {
       return await this.run(f);
@@ -271,6 +285,7 @@ export class AppState {
    * added (source) or a folder was chosen (destination).
    */
   openPhone(mode: "source" | "destination", volumeId: string): Promise<boolean> {
+    if (this.stillRestoring()) return Promise.resolve(false);
     if (this.picking) return Promise.resolve(false);
     const v = this.volumes.find((x) => x.id === volumeId);
     if (v?.problem) {
@@ -343,6 +358,7 @@ export class AppState {
   }
 
   async op(f: () => Promise<QueueState>): Promise<void> {
+    if (this.stillRestoring()) return;
     const s = await this.run(f);
     if (s) await this.queue.apply(s);
   }
@@ -355,6 +371,7 @@ export class AppState {
 
   /** Takes every track whose file is missing or unusable out of the queue (undoable). */
   async removeMissingFromQueue(): Promise<number> {
+    if (this.stillRestoring()) return 0;
     const r = await this.run(api.removeUnavailable);
     if (!r) return 0;
     await this.queue.apply(r.state);
@@ -437,18 +454,27 @@ export class AppState {
 
   // ---------------------------------------------------------------- session
 
-  /** Restores the last session's queue and destination at start-up. */
+  /**
+   * Restores the last session's queue and destination at start-up. The
+   * backend hands it over once (after a reload of the window: nothing), as
+   * it is now; until then `restoring` is set (C2-M1).
+   */
   async restoreSession(): Promise<void> {
-    if (this.queue.order.length || this.destination) return;
-    const s = await this.run(api.restoreSession);
-    if (!s) return;
-    await this.queue.apply(s.state);
-    this.destination = s.destination;
-    this.lastRequest = s.request;
-    this.unfinished = s.unfinished;
-    if (s.unfinished) {
-      const left = s.unfinished.total - s.unfinished.done;
-      this.announce(`An unfinished transfer can be resumed: ${plural(left, "track")} left`);
+    try {
+      const s = await this.run(api.restoreSession);
+      if (!s) return;
+      await this.queue.apply(s.state);
+      this.destination = s.destination;
+      this.lastRequest = s.request;
+      this.unfinished = s.unfinished;
+      if (s.unfinished) {
+        const left = s.unfinished.total - s.unfinished.done;
+        this.announce(`An unfinished transfer can be resumed: ${plural(left, "track")} left`);
+      } else if (s.state.order.length) {
+        this.announce(`Restored your queue: ${plural(s.state.order.length, "track")}`);
+      }
+    } finally {
+      this.restoring = false;
     }
   }
 

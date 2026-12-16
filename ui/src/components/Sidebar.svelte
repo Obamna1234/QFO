@@ -93,8 +93,8 @@
             <p class="fix">{v.problem.fix} <span class="mono">{v.problem.code}</span></p>
           {:else if phoneReady(v)}
             <div class="acts">
-              <button type="button" class="link" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.queue.busy}>Add music</button>
-              <button type="button" class="link" onclick={() => app.chooseDestination(v.id)} disabled={app.picking || transferActive}>Send here</button>
+              <button type="button" class="link" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.restoring || app.queue.busy}>Add music</button>
+              <button type="button" class="link" onclick={() => app.chooseDestination(v.id)} disabled={app.picking || app.restoring || transferActive}>Send here</button>
             </div>
           {/if}
           {#if !v.problem}
