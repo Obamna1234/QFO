@@ -20,6 +20,8 @@
   const err = $derived(p.end?.error ?? null);
   const disconnected = $derived(err?.code === "QFO-E103");
   const full = $derived(err?.code === "QFO-E104");
+  /** The folder was deleted or moved, the drive is still there (finding Q11). */
+  const removed = $derived(err?.code === "QFO-E119");
 
   const METHOD_TEXT: Record<OrderMethod, string> = {
     numbered_prefix: "Numbered names",
@@ -171,14 +173,23 @@
         {/if}
 
         {#if p.phase === "failed" && err}
-          <section class="alert" class:err={!disconnected && !full} role="alert">
+          <section class="alert" class:err={!disconnected && !full && !removed} role="alert">
             <span class="ai"><Icon name={disconnected ? "unplug" : full ? "hdd" : "err"} size={20} /></span>
             <div>
               <b>
-                {disconnected ? `${destName} disconnected` : full ? `${destName} is full` : "The transfer stopped"}
+                {disconnected
+                  ? `${destName} disconnected`
+                  : full
+                    ? `${destName} is full`
+                    : removed
+                      ? "The destination folder was removed"
+                      : "The transfer stopped"}
               </b>
               <p>
-                {#if disconnected}
+                {#if removed}
+                  {dest?.folder || "The folder"} on {destName} was deleted or moved while QFO was copying into it.
+                  {destName} is still connected. Choose a folder again and start the transfer.
+                {:else if disconnected}
                   {p.copied} of {n} copied{info.verify ? " and verified" : ""}. Nothing is damaged. Reconnect the drive to
                   resume where it stopped.
                 {:else if full}
@@ -188,9 +199,13 @@
                 {/if}
               </p>
               <div class="acts">
-                <button type="button" class="btn primary" onclick={() => app.retryTransfer()}><Icon name="play" size={14} />Resume</button>
-                <button type="button" class="btn" onclick={() => app.retryTransfer()}><Icon name="retry" size={14} />Retry last file</button>
-                <button type="button" class="btn ghost" onclick={() => app.dismissTransfer()}><Icon name="stop" size={14} />Stop</button>
+                {#if removed}
+                  <button type="button" class="btn primary" onclick={() => { app.dismissTransfer(); app.view = "arrange"; }}>Back to Arrange</button>
+                {:else}
+                  <button type="button" class="btn primary" onclick={() => app.retryTransfer()}><Icon name="play" size={14} />Resume</button>
+                  <button type="button" class="btn" onclick={() => app.retryTransfer()}><Icon name="retry" size={14} />Retry last file</button>
+                  <button type="button" class="btn ghost" onclick={() => app.dismissTransfer()}><Icon name="stop" size={14} />Stop</button>
+                {/if}
               </div>
             </div>
           </section>

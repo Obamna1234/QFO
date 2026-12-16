@@ -202,10 +202,11 @@ fn secs(t: SystemTime) -> u64 {
 }
 
 /// Maps a destination I/O error to a QFO error, checking whether the drive
-/// is still there.
-fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoError {
-    let gone = !fs.is_dir(dest);
+/// is still there. `removed` says the destination folder is gone while its
+/// drive is still there (finding Q11).
+fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &str) -> QfoError {
     let code = match classify_io(e) {
+        _ if removed => ErrorCode::E119,
         _ if gone => ErrorCode::E103,
         IoClass::Disconnected => ErrorCode::E103,
         IoClass::Full => ErrorCode::E104,
@@ -215,6 +216,7 @@ fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoErr
         IoClass::NotFound | IoClass::Other => ErrorCode::E199,
     };
     let msg = match code {
+        ErrorCode::E119 => format!("the destination folder was deleted or moved while {what}"),
         ErrorCode::E103 => format!("the destination was disconnected while {what}"),
         ErrorCode::E104 => format!("the destination is full ({what})"),
         _ => format!("{what}: {e}"),
@@ -288,6 +290,7 @@ impl TransferEngine {
             sink,
             log: RefCell::new(None),
             bytes_before: std::cell::Cell::new(0),
+            dest_volume: fs.volume_id(&plan.dest_dir),
         }
         .go();
         if let Err(e) = &result {
@@ -311,9 +314,41 @@ struct Run<'a> {
     /// earlier run, or skipped), so progress continues where it stopped
     /// instead of starting at 0 again (finding Q8).
     bytes_before: std::cell::Cell<u64>,
+    /// The volume holding the destination when the run started.
+    dest_volume: Option<u64>,
 }
 
 impl Run<'_> {
+    /// A destination I/O error, telling an unplugged drive from a removed
+    /// folder.
+    fn dest_err(&self, e: &io::Error, what: &str) -> QfoError {
+        let gone = !self.fs.is_dir(&self.plan.dest_dir);
+        dest_error(e, gone, gone && self.folder_removed(), what)
+    }
+
+    /// Whether the destination folder is gone while its drive is still
+    /// there: its parent folder exists on the same volume as the
+    /// destination was (finding Q11). Without volume ids (Windows), a
+    /// parent that is still there means the same: drive letters vanish
+    /// with the drive. A drive's own root folder is never "removed".
+    fn folder_removed(&self) -> bool {
+        let Some(parent) = self.plan.dest_dir.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() || !self.fs.is_dir(parent) {
+            return false;
+        }
+        match (self.dest_volume, self.fs.volume_id(parent)) {
+            (Some(was), Some(now)) => was == now,
+            (Some(_), None) => false,
+            // Gone before this run started: the parent's file system is
+            // the kind the plan found for the destination.
+            (None, Some(_)) => crate::fsinfo::detect(parent)
+                .map(|i| i.name == self.plan.fs.name)
+                .unwrap_or(false),
+            (None, None) => cfg!(windows),
+        }
+    }
     /// Saves the whole journal (a new snapshot; the first call starts the
     /// journal's log).
     fn save(&self, journal: &mut Journal) -> Result<(), QfoError> {
@@ -400,7 +435,7 @@ impl Run<'_> {
             let present: HashMap<String, u64> = self
                 .fs
                 .list(&plan.dest_dir)
-                .map_err(|e| dest_error(&e, self.fs, &plan.dest_dir, "listing the destination"))?
+                .map_err(|e| self.dest_err(&e, "listing the destination"))?
                 .into_iter()
                 .map(|f| (f.name.nfc().collect::<String>(), f.size))
                 .collect();
@@ -517,6 +552,12 @@ impl Run<'_> {
             ));
         }
         if !self.fs.is_dir(&plan.dest_dir) {
+            if self.folder_removed() {
+                return Err(QfoError::new(
+                    ErrorCode::E119,
+                    "the destination folder is gone",
+                ));
+            }
             return Err(QfoError::new(
                 ErrorCode::E103,
                 "the destination is not connected",
@@ -669,9 +710,7 @@ impl Run<'_> {
                 let res = self.fs.set_times(&plan.dest_dir.join(name), &times);
                 // A skipped file that refuses new times was reported already.
                 if e.status == EntryStatus::Done {
-                    res.map_err(|e| {
-                        dest_error(&e, self.fs, &plan.dest_dir, "setting the file time").at(i)
-                    })?;
+                    res.map_err(|e| self.dest_err(&e, "setting the file time").at(i))?;
                 }
             }
         }
@@ -780,7 +819,7 @@ impl Run<'_> {
         let exists = |n: &str| {
             self.fs
                 .exists(&dest.join(n))
-                .map_err(|e| dest_error(&e, self.fs, dest, "checking the destination"))
+                .map_err(|e| self.dest_err(&e, "checking the destination"))
         };
         if let Some(prev) = journal.entries[i].final_name.clone() {
             // An earlier run may have renamed this file into place just before
@@ -802,7 +841,7 @@ impl Run<'_> {
                     if let Some(t) = &times {
                         self.fs
                             .set_times(&dest.join(&prev), t)
-                            .map_err(|e| dest_error(&e, self.fs, dest, "setting the file time"))?;
+                            .map_err(|e| self.dest_err(&e, "setting the file time"))?;
                     }
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Done;
@@ -914,7 +953,7 @@ impl Run<'_> {
             Err(e) => {
                 journal.entries[i].part_name = None;
                 journal.entries[i].part_id = None;
-                return Err(dest_error(&e, self.fs, dest, "creating a file"));
+                return Err(self.dest_err(&e, "creating a file"));
             }
         };
         // Record which file is ours before writing anything into it.
@@ -936,7 +975,7 @@ impl Run<'_> {
             };
             hasher.update(&buf[..n]);
             out.write_all(&buf[..n])
-                .map_err(|e| dest_error(&e, self.fs, dest, "writing"))?;
+                .map_err(|e| self.dest_err(&e, "writing"))?;
             copied += n as u64;
             *done_bytes += n as u64;
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -951,7 +990,7 @@ impl Run<'_> {
         }
         out.flush()
             .and_then(|_| out.sync_all())
-            .map_err(|e| dest_error(&e, self.fs, dest, "saving"))?;
+            .map_err(|e| self.dest_err(&e, "saving"))?;
         drop(out);
 
         // The source must not have changed while it was read (checked on
@@ -974,10 +1013,10 @@ impl Run<'_> {
             let mut v = self
                 .fs
                 .open_verify(&part)
-                .map_err(|e| dest_error(&e, self.fs, dest, "reading back"))?;
+                .map_err(|e| self.dest_err(&e, "reading back"))?;
             let back = self
                 .hash(&mut v.reader, buf)
-                .map_err(|e| self.or_cancelled(dest_error(&e, self.fs, dest, "reading back")))?;
+                .map_err(|e| self.or_cancelled(self.dest_err(&e, "reading back")))?;
             if back != hash {
                 return Err(QfoError::new(
                     ErrorCode::E108,
@@ -989,14 +1028,14 @@ impl Run<'_> {
         if let Some(t) = &times {
             self.fs
                 .set_times(&part, t)
-                .map_err(|e| dest_error(&e, self.fs, dest, "setting the file time"))?;
+                .map_err(|e| self.dest_err(&e, "setting the file time"))?;
         }
         self.fs
             .rename(&part, &target)
-            .map_err(|e| dest_error(&e, self.fs, dest, "renaming"))?;
+            .map_err(|e| self.dest_err(&e, "renaming"))?;
         self.fs
             .sync_dir(dest)
-            .map_err(|e| dest_error(&e, self.fs, dest, "saving the folder"))?;
+            .map_err(|e| self.dest_err(&e, "saving the folder"))?;
 
         let e = &mut journal.entries[i];
         e.status = EntryStatus::Done;
@@ -1153,7 +1192,7 @@ impl Run<'_> {
             .collect();
         let text = m3u8(&entries);
         let part = dest.join(format!("{name}{PART_SUFFIX}"));
-        let err = |e: io::Error| dest_error(&e, self.fs, dest, "writing the playlist");
+        let err = |e: io::Error| self.dest_err(&e, "writing the playlist");
         if self.fs.exists(&part).unwrap_or(false) {
             return Err(QfoError::new(
                 ErrorCode::E112,

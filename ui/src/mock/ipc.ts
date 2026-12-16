@@ -2,7 +2,7 @@
 // browser for screenshots (`npm run dev:mock`, or `vite build --mode mock`).
 // It is loaded only when Vite's mode is "mock"; production builds drop it.
 //
-// URL parameters: ?scene=arrange|empty|options|progress|disconnect|settings|scroll|resume|close
+// URL parameters: ?scene=arrange|empty|options|progress|disconnect|removed|settings|scroll|resume|close
 //                 &theme=dark|light  &rows=120 (up to 200000)
 
 import { mockIPC } from "@tauri-apps/api/mocks";
@@ -297,7 +297,7 @@ async function playScene() {
     await emit("qfo://close-requested", null);
     return;
   }
-  if (scene === "options" || scene === "progress" || scene === "disconnect") {
+  if (scene === "options" || scene === "progress" || scene === "disconnect" || scene === "removed") {
     const btn = await until(() =>
       Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((b) => b.textContent?.trim() === "Transfer"),
     );
@@ -312,7 +312,7 @@ async function playScene() {
     await wait(100);
     const info = startInfo();
     const total = info.total_bytes;
-    const done = scene === "disconnect" ? 47 : 58;
+    const done = scene === "progress" ? 58 : 47;
     await emit("qfo://transfer", { event: "transfer_started", files: info.files.length, total_bytes: total, resume_from: 0, bytes_done: 0 });
     let bytes = 0;
     for (let i = 0; i < done; i++) {
@@ -337,6 +337,20 @@ async function playScene() {
           code: "QFO-E103",
           message: "the destination was disconnected while copying",
           fix: "Reconnect the destination drive, then resume. Files already copied are kept.",
+        },
+        copied: 0,
+        skipped: 0,
+        bytes: 0,
+        verify: null,
+      });
+    }
+    if (scene === "removed") {
+      await emit("qfo://transfer-end", {
+        outcome: "failed",
+        error: {
+          code: "QFO-E119",
+          message: "the destination folder was deleted or moved while creating a file",
+          fix: "The drive is still connected, but the folder QFO was copying into is gone. Choose a folder again and start the transfer.",
         },
         copied: 0,
         skipped: 0,

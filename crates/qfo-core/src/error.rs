@@ -44,6 +44,8 @@ pub enum ErrorCode {
     E117,
     /// The path is on a network drive or share.
     E118,
+    /// The destination folder was deleted or moved during the transfer.
+    E119,
     /// Another input/output error.
     E199,
 }
@@ -70,6 +72,7 @@ impl ErrorCode {
             ErrorCode::E116 => "QFO-E116",
             ErrorCode::E117 => "QFO-E117",
             ErrorCode::E118 => "QFO-E118",
+            ErrorCode::E119 => "QFO-E119",
             ErrorCode::E199 => "QFO-E199",
         }
     }
@@ -95,6 +98,7 @@ impl ErrorCode {
             ErrorCode::E116 => "Choose a folder on a connected drive as the destination.",
             ErrorCode::E117 => "Choose to replace the earlier QFO files (they are removed only after the new ones are verified), or pick an empty folder.",
             ErrorCode::E118 => "QFO works only with drives on this computer. Copy the music onto this computer first, or choose a drive that is plugged into it.",
+            ErrorCode::E119 => "The drive is still connected, but the folder QFO was copying into is gone. Choose a folder again and start the transfer.",
             ErrorCode::E199 => "Try again. If it keeps happening, copy the log and ask for help.",
         }
     }
@@ -248,6 +252,7 @@ mod tests {
             ErrorCode::E116,
             ErrorCode::E117,
             ErrorCode::E118,
+            ErrorCode::E119,
             ErrorCode::E199,
         ];
         let mut seen = std::collections::HashSet::new();

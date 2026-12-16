@@ -422,6 +422,100 @@ impl qfo_core::destfs::DestFs for Unplugged {
     }
 }
 
+/// Deletes the destination folder when the third file is created.
+struct RemovesFolder {
+    dest: PathBuf,
+    created: std::sync::atomic::AtomicUsize,
+}
+
+impl qfo_core::destfs::DestFs for RemovesFolder {
+    fn create_new(&self, p: &Path) -> std::io::Result<Box<dyn qfo_core::destfs::DestFile>> {
+        if self
+            .created
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 2
+        {
+            fs::remove_dir_all(&self.dest).unwrap();
+        }
+        StdFs.create_new(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        StdFs.open_read(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        StdFs.rename(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.remove_file(p)
+    }
+    fn exists(&self, p: &Path) -> std::io::Result<bool> {
+        StdFs.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        StdFs.is_dir(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.sync_dir(p)
+    }
+    fn set_times(&self, p: &Path, t: &qfo_core::destfs::Times) -> std::io::Result<()> {
+        StdFs.set_times(p, t)
+    }
+    fn list(&self, p: &Path) -> std::io::Result<Vec<qfo_core::destfs::ListedFile>> {
+        StdFs.list(p)
+    }
+    fn free_bytes(&self, p: &Path) -> std::io::Result<u64> {
+        StdFs.free_bytes(p)
+    }
+    fn volume_id(&self, p: &Path) -> Option<u64> {
+        StdFs.volume_id(p)
+    }
+}
+
+/// Q11: a destination folder deleted mid-transfer is reported as removed
+/// (QFO-E119), not as a disconnected drive; an unplugged drive still says
+/// QFO-E103 (see `resume_after_unplug_and_replug`).
+#[test]
+fn a_removed_destination_folder_is_not_a_disconnect() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    let jdir = t.path().join("journal");
+    let removes = RemovesFolder {
+        dest: p.dest_dir.clone(),
+        created: Default::default(),
+    };
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &removes,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E119, "{err}");
+    assert!(err.message.contains("deleted or moved"), "{}", err.message);
+    // Starting again while it is still gone says the same.
+    let again = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(again.code, ErrorCode::E119);
+}
+
 /// Q1: after a real unplug and replug, resume removes QFO's own partial
 /// file even though the drive said it was gone when the copy failed, and
 /// even though the file now has another identity (a new device number, or
