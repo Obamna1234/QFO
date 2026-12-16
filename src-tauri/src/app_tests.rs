@@ -206,6 +206,92 @@ fn only_one_dialog_at_a_time() {
     assert!(app.begin_dialog().is_some());
 }
 
+/// R11: a queue file that lists a non-audio file or a link is refused as a
+/// whole, and grants nothing it lists.
+#[cfg(unix)]
+#[test]
+fn a_hostile_queue_file_is_refused_and_grants_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let src = music(t.path(), "src", &["a"]);
+    let good = src.join("a.mp3");
+    let evil = src.join("evil.mp3");
+    std::fs::write(&evil, b"#!/bin/sh\necho not music\n").unwrap();
+    let link = src.join("link.mp3");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    let saved = t.path().join("good.qfo.json");
+    {
+        let (plain, _) = app(t.path());
+        plain.grant(&[good.clone(), saved.clone()]);
+        plain.add_paths(std::slice::from_ref(&good)).unwrap();
+        plain.save_queue(&saved).unwrap();
+    }
+    let text = std::fs::read_to_string(&saved).unwrap();
+    let good_json = serde_json::to_string(&good).unwrap();
+    assert!(text.contains(&good_json));
+    for (name, bad) in [("evil", &evil), ("link", &link)] {
+        let qf = t.path().join(format!("{name}.qfo.json"));
+        let bad_json = serde_json::to_string(bad).unwrap();
+        std::fs::write(&qf, text.replace(&good_json, &bad_json)).unwrap();
+        let (app, _) = app(t.path());
+        app.grant(std::slice::from_ref(&qf));
+        let e = app.load_queue(&qf).unwrap_err();
+        assert_eq!(e.code, "QFO-E114", "{name}: {e:?}");
+        assert!(app.queue_state().order.is_empty(), "{name}");
+        // Nothing it listed became usable.
+        for p in [bad, &good] {
+            assert_eq!(
+                app.add_paths(std::slice::from_ref(p)).unwrap_err().code,
+                "QFO-E107",
+                "{name}: {}",
+                p.display()
+            );
+        }
+    }
+}
+
+/// R11: two starts at the same moment: one runs, the other is refused.
+#[test]
+fn two_concurrent_starts_run_one_transfer() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v.clone());
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["one", "two", "three"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(&[src]).unwrap();
+    app.set_destination(&dest).unwrap();
+
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let (a, g) = (Arc::clone(&app), Arc::clone(&gate));
+            std::thread::spawn(move || {
+                g.wait();
+                a.start(request()).map(|_| ()).map_err(|e| e.code)
+            })
+        })
+        .collect();
+    let starts: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok = starts.iter().filter(|r| r.is_ok()).count();
+    assert_eq!(ok, 1, "{starts:?}");
+    assert!(starts.contains(&Err("QFO-E110".to_string())), "{starts:?}");
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 3);
+    // Only one end: only one transfer ran.
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 4);
+}
+
 #[test]
 fn the_interface_works_with_ids_only() {
     let t = tempfile::tempdir().unwrap();
