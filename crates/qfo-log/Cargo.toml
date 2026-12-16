@@ -1,0 +1,12 @@
+[package]
+name = "qfo-log"
+description = "QFO in-memory activity log and privacy scrubber"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]

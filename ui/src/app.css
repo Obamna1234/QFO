@@ -1,0 +1,30 @@
+/* Dark palette from the approved mockups (mockups/src/qfo.css). Light mode comes later. */
+:root {
+  --bg: #0f1115;
+  --surface: #191d24;
+  --surface-2: #1f242c;
+  --border: #282e37;
+  --text: #e9ebef;
+  --text-2: #aab1bc;
+  --text-3: #8b939f;
+  --accent: #2dd4bf;
+  --accent-soft: rgba(45, 212, 191, 0.12);
+  --accent-line: rgba(45, 212, 191, 0.45);
+  color-scheme: dark;
+  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
