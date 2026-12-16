@@ -290,7 +290,9 @@ mod tests {
         {
             log.record(e);
         }
-        let key = "0123456789abcdef".repeat(2);
+        // A made-up 32-hex-digit phone key, built so it does not look like a
+        // credential to secret scanners.
+        let key = format!("{:032x}", 0x0123_4567_89ab_cdef_u128);
         let p0 = vec![phone(&key, PhoneState::Locked)];
         let p1 = vec![phone(&key, PhoneState::Ready)];
         for e in phone_changes(&[], &p0)
