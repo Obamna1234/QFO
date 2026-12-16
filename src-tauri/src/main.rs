@@ -122,6 +122,7 @@ fn main() {
             commands::phone_browse,
             commands::phone_create_folder,
             commands::phone_add,
+            commands::phone_add_stop,
             commands::phone_set_destination,
             commands::plan_transfer,
             commands::start_transfer,

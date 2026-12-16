@@ -294,7 +294,9 @@ function handle(cmd: string, a: Args): unknown {
       return phoneFolder([...chain, made]);
     }
     case "phone_add":
-      return { state: state(), added: 0, skipped: 0 };
+      return { state: state(), added: 0, skipped: 0, stopped: false };
+    case "phone_add_stop":
+      return undefined;
     case "phone_set_destination": {
       const chain = tokens.get(a.folder as number)!;
       destination = {

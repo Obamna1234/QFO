@@ -49,6 +49,8 @@ export interface AddResult {
   state: QueueState;
   added: number;
   skipped: number;
+  /** The user stopped adding: nothing was added. */
+  stopped?: boolean;
 }
 
 export interface Volume {
@@ -224,6 +226,7 @@ export const api = {
     invoke<PhoneFolder>("phone_browse", { volumeId, folder }),
   phoneCreateFolder: (folder: number, name: string) => invoke<PhoneFolder>("phone_create_folder", { folder, name }),
   phoneAdd: (items: number[]) => invoke<AddResult>("phone_add", { items }),
+  phoneAddStop: () => invoke<void>("phone_add_stop"),
   phoneSetDestination: (folder: number) => invoke<Destination>("phone_set_destination", { folder }),
   planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
   startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
@@ -245,6 +248,8 @@ export const events = {
   transferEnd: (f: (e: TransferEnd) => void): Promise<UnlistenFn> =>
     listen<TransferEnd>("qfo://transfer-end", (e) => f(e.payload)),
   drop: (f: (e: DropEvent) => void): Promise<UnlistenFn> => listen<DropEvent>("qfo://drop", (e) => f(e.payload)),
+  phoneAdd: (f: (e: { found: number }) => void): Promise<UnlistenFn> =>
+    listen<{ found: number }>("qfo://phone-add", (e) => f(e.payload)),
   closeRequested: (f: () => void): Promise<UnlistenFn> => listen("qfo://close-requested", () => f()),
 };
 

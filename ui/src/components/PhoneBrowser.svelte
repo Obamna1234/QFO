@@ -5,7 +5,7 @@
   import { onMount, tick } from "svelte";
   import Icon from "./Icon.svelte";
   import { app, type PhoneBrowserState } from "../lib/state.svelte";
-  import { api, asError, type CmdError, type PhoneFolder } from "../lib/api";
+  import { api, asError, events, type CmdError, type PhoneFolder } from "../lib/api";
   import { bytes, plural } from "../lib/format";
 
   let { browser }: { browser: PhoneBrowserState } = $props();
@@ -18,6 +18,8 @@
   let naming = $state(false);
   let newName = $state("");
   let working = $state(false);
+  let adding = $state(false);
+  let found = $state(0);
   let box: HTMLDivElement | undefined = $state();
   let nameInput: HTMLInputElement | undefined = $state();
 
@@ -59,9 +61,21 @@
     const list = picked.size ? [...picked] : level?.folder != null ? [level.folder] : [];
     if (!list.length) return;
     working = true;
-    const ok = await app.addFromPhone(list);
-    working = false;
-    if (ok) browser.done(true);
+    adding = true;
+    found = 0;
+    const off = await events.phoneAdd((e) => (found = e.found)).catch(() => null);
+    try {
+      const ok = await app.addFromPhone(list);
+      if (ok) browser.done(true);
+    } finally {
+      off?.();
+      working = false;
+      adding = false;
+    }
+  }
+
+  function stopAdding() {
+    void api.phoneAddStop().catch(() => {});
   }
 
   async function sendHere() {
@@ -99,6 +113,7 @@
     if (e.key === "Escape") {
       e.preventDefault();
       if (naming) naming = false;
+      else if (adding) stopAdding();
       else browser.done(false);
       return;
     }
@@ -131,7 +146,7 @@
         <h2 id="phone-title">{title}</h2>
         <p>{level?.phone_name ?? ""}{source ? " · Pick folders or tracks, or add the whole folder you are in." : " · The music goes into the folder you are in."}</p>
       </div>
-      <button type="button" class="btn icon ghost" aria-label="Close" onclick={() => browser.done(false)}><Icon name="x" /></button>
+      <button type="button" class="btn icon ghost" aria-label="Close" onclick={() => (adding ? stopAdding() : browser.done(false))}><Icon name="x" /></button>
     </div>
 
     <nav class="path" aria-label="Folder">
@@ -200,7 +215,12 @@
         {/if}
       {/if}
       <span class="spacer"></span>
-      <button type="button" class="btn" onclick={() => browser.done(false)} disabled={working}>Cancel</button>
+      {#if adding}
+        <span class="hint" role="status">{found ? `${plural(found, "track")} found…` : "Looking for music…"}</span>
+        <button type="button" class="btn" onclick={stopAdding}>Stop</button>
+      {:else}
+        <button type="button" class="btn" onclick={() => browser.done(false)} disabled={working}>Cancel</button>
+      {/if}
       {#if source}
         <button type="button" class="btn primary" onclick={addPicked} disabled={working || loading || (!picked.size && level?.folder == null)}>
           {working ? "Adding…" : picked.size ? `Add ${plural(picked.size, "item")}` : "Add this folder"}

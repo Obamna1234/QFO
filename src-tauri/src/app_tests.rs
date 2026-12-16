@@ -689,6 +689,48 @@ fn the_phone_browser_works_with_tokens_only() {
     assert!(made.entries.is_empty());
 }
 
+/// SM1: adding from a slow (or hostile) phone can be stopped, and then
+/// adds nothing.
+#[test]
+fn adding_from_a_phone_can_be_stopped() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, phone, key, _rx) = phone_app(t.path());
+    for i in 0..20 {
+        phone.put(&key, STORAGE, "Music", &format!("{i:02}.mp3"), MP3);
+    }
+    phone.set_faults(
+        &key,
+        qfo_devices::phone::mock::MockFaults {
+            read_delay: Some(Duration::from_millis(50)),
+            ..Default::default()
+        },
+    );
+    let vid = format!("phone:{key}");
+    let top = app.phone_browse(&vid, None).unwrap();
+    let music = top
+        .entries
+        .iter()
+        .find(|e| e.name == "Music")
+        .unwrap()
+        .token;
+    let a = Arc::clone(&app);
+    let adding = std::thread::spawn(move || a.phone_add(&[music]));
+    std::thread::sleep(Duration::from_millis(150));
+    app.phone_add_stop();
+    let started = std::time::Instant::now();
+    let r = adding.join().unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(r.stopped);
+    assert_eq!(r.added, 0);
+    assert!(app.queue_state().order.is_empty());
+    // Stopping when nothing is being added does nothing; the next add works.
+    app.phone_add_stop();
+    phone.set_faults(&key, Default::default());
+    let r = app.phone_add(&[music]).unwrap();
+    assert!(!r.stopped);
+    assert_eq!(r.added, 20);
+}
+
 #[test]
 fn music_goes_from_the_computer_to_a_phone_and_back() {
     let t = tempfile::tempdir().unwrap();

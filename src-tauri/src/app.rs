@@ -19,7 +19,7 @@ use qfo_core::sort::SortOptions;
 use qfo_core::transfer::{TransferControl, TransferEngine, TransferOptions};
 use qfo_core::verify::verify_destination;
 use qfo_core::ErrorCode;
-use qfo_devices::phone::fs::{scan_phone, MixedSource, PhoneFs};
+use qfo_devices::phone::fs::{scan_phone_with, MixedSource, PhoneFs};
 use qfo_devices::phone::{PhoneBackend, PhoneInfo, PhoneState};
 use qfo_devices::{volume_for, Volume, VolumeKind};
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ pub const EV_TRANSFER_END: &str = "qfo://transfer-end";
 pub const EV_DROP: &str = "qfo://drop";
 /// The user asked to close QFO while a transfer runs.
 pub const EV_CLOSE_REQUESTED: &str = "qfo://close-requested";
+/// Adding from a phone: how many tracks were found so far.
+pub const EV_PHONE_ADD: &str = "qfo://phone-add";
 
 /// The most rows sent in one call.
 pub const MAX_ROWS_PER_CALL: usize = 250_000;
@@ -134,6 +136,8 @@ pub struct App {
     places: Option<Places>,
     /// Phones (None: phones are not used).
     phones: Option<Arc<dyn PhoneBackend>>,
+    /// Set to stop the phone add in progress.
+    phone_adding: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 /// Where a transfer reads from and writes to.
@@ -255,6 +259,7 @@ impl App {
             control: Mutex::new(None),
             places: None,
             phones: None,
+            phone_adding: Mutex::new(None),
         }
     }
 
@@ -416,6 +421,7 @@ impl App {
             state,
             added,
             skipped: report.issues.len(),
+            stopped: false,
         })
     }
 
@@ -924,12 +930,40 @@ impl App {
             return Err(CmdError::not_granted());
         }
         let fs = self.phone_fs()?;
-        let report = scan_phone(
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut a) = self.phone_adding.lock() {
+            *a = Some(Arc::clone(&cancel));
+        }
+        let last = Mutex::new(Instant::now());
+        let progress = |found: usize| {
+            if let Ok(mut t) = last.lock() {
+                if t.elapsed() >= PROGRESS_EVERY {
+                    *t = Instant::now();
+                    (self.emit)(EV_PHONE_ADD, serde_json::json!({ "found": found }));
+                }
+            }
+        };
+        let report = scan_phone_with(
             &fs,
             &paths,
             &ScanOptions::default(),
             &qfo_core::events::NullSink,
+            Arc::clone(&cancel),
+            &progress,
         );
+        if let Ok(mut a) = self.phone_adding.lock() {
+            *a = None;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            // Stopped: nothing is added.
+            let inner = self.lock();
+            return Ok(AddResult {
+                state: Self::state_of(&inner),
+                added: 0,
+                skipped: 0,
+                stopped: true,
+            });
+        }
         let mut inner = self.lock();
         let added = report.files.len();
         inner
@@ -942,7 +976,15 @@ impl App {
             state,
             added,
             skipped: report.issues.len(),
+            stopped: false,
         })
+    }
+
+    /// Stops the phone add in progress (it adds nothing).
+    pub fn phone_add_stop(&self) {
+        if let Some(c) = self.phone_adding.lock().ok().and_then(|a| a.clone()) {
+            c.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Sends the music to the phone browser folder the user picked.

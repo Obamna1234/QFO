@@ -243,6 +243,10 @@ export class AppState {
     try {
       const r = await this.run(() => api.phoneAdd(items));
       if (!r) return false;
+      if (r.stopped) {
+        this.announce("Stopped adding");
+        return false;
+      }
       await this.queue.apply(r.state);
       this.announce(this.addedText(r.added, r.skipped));
       this.view = "arrange";

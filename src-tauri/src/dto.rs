@@ -88,6 +88,8 @@ pub struct AddResult {
     pub added: usize,
     /// Paths that were not added (links outside, unreadable, not audio...).
     pub skipped: usize,
+    /// The user stopped adding: nothing was added.
+    pub stopped: bool,
 }
 
 /// How a volume is used right now.

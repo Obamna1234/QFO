@@ -58,6 +58,8 @@ pub struct MockFaults {
     pub full_after_bytes: Option<u64>,
     /// Every upload write sleeps this long.
     pub write_delay: Option<Duration>,
+    /// Every read sleeps this long.
+    pub read_delay: Option<Duration>,
     /// The phone does not keep dates QFO sends or sets.
     pub ignore_mtime: bool,
     /// The phone accepts "set date" but silently keeps its own.
@@ -787,6 +789,9 @@ impl PhoneBackend for MockPhone {
     }
 
     fn read_at(&self, dev: &str, id: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(t) = self.with(dev, |d| Ok(d.faults.read_delay))? {
+            std::thread::sleep(t);
+        }
         self.with(dev, |d| {
             d.check()?;
             let (_, o) = d.obj(id)?;

@@ -274,6 +274,12 @@ pub async fn phone_add(state: Shared<'_>, items: Vec<u64>) -> Result<AddResult, 
     blocking(move || me.phone_add(&items)).await?
 }
 
+/// Stops adding from a phone.
+#[tauri::command]
+pub fn phone_add_stop(state: Shared<'_>) {
+    state.phone_add_stop();
+}
+
 #[tauri::command]
 pub async fn phone_set_destination(
     state: Shared<'_>,

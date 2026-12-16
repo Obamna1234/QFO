@@ -63,7 +63,11 @@ Each phone appears in the Devices sidebar with a phone icon, for example
 "Galaxy S24 · Phone (MTP) · 31.2 GB free". A ready phone has two actions:
 
 - **Add music** opens QFO's own phone browser. Pick folders or tracks, or add
-  the folder you are in. Tracks keep the queue's usual sorting and tags.
+  the folder you are in. Tracks keep the queue's usual sorting and tags. While
+  QFO looks through the phone it shows how many tracks it found, and **Stop**
+  ends the search without adding anything. To read a track's tags QFO fetches
+  at most 16 MB of it (in 1 MB pieces, the last few kept); a file that needs
+  more is named from its file name instead.
 - **Send here** opens the same browser as a folder picker, with **New folder**.
   The music goes into the folder you are in.
 

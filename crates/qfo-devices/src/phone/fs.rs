@@ -25,11 +25,20 @@ use qfo_core::srcfile::{LocalSource, SourceError, SourceFs, SourceId, SourceRead
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The size of one read request to a phone.
 pub const READ_CHUNK: usize = 1024 * 1024;
+/// Pieces of a file a [`PhoneReader`] keeps, so that a tag reader seeking
+/// back and forth does not fetch the same piece again.
+const CACHED_CHUNKS: usize = 4;
+/// The most QFO reads of one phone file to find out what it is and read
+/// its tags. A file that asks for more (a hostile file can make a tag
+/// reader search backwards through all of it) is named from its file name
+/// instead (finding SM1).
+pub const TAG_READ_BUDGET: u64 = 16 * 1024 * 1024;
 
 type FolderKey = (String, String, Vec<String>);
 
@@ -245,8 +254,9 @@ impl PhoneFs {
             dev: p.device.clone(),
             info,
             pos: 0,
-            buf: Vec::new(),
-            buf_at: 0,
+            chunks: Vec::new(),
+            budget: None,
+            cancel: None,
         }
     }
 
@@ -280,15 +290,66 @@ fn same_second(a: SystemTime, b: SystemTime) -> bool {
 
 // ------------------------------------------------------------- reading
 
-/// Reads a file on a phone in pieces (one request per [`READ_CHUNK`]).
+/// Reads a file on a phone in pieces (one request per [`READ_CHUNK`],
+/// at offsets that are multiples of it; the last few pieces are kept).
 pub struct PhoneReader {
     backend: Arc<dyn PhoneBackend>,
     dev: String,
     info: ObjectInfo,
     pos: u64,
-    buf: Vec<u8>,
-    /// File offset of `buf[0]`.
-    buf_at: u64,
+    /// Recently read pieces: file offset and bytes, most recent last.
+    chunks: Vec<(u64, Vec<u8>)>,
+    /// Bytes this reader may still ask the phone for (None: no limit).
+    budget: Option<u64>,
+    /// Set to stop reading.
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl PhoneReader {
+    /// The piece holding `pos`, fetched if it is not kept.
+    fn chunk(&mut self, start: u64) -> io::Result<usize> {
+        if let Some(i) = self.chunks.iter().position(|(at, _)| *at == start) {
+            let c = self.chunks.remove(i);
+            self.chunks.push(c);
+            return Ok(self.chunks.len() - 1);
+        }
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(io::Error::other("stopped"));
+        }
+        let want = READ_CHUNK.min((self.info.size - start) as usize);
+        if let Some(left) = self.budget.as_mut() {
+            if *left < want as u64 {
+                return Err(io::Error::other(
+                    "QFO stopped reading this file: it asked for too much of it",
+                ));
+            }
+            *left -= want as u64;
+        }
+        let mut buf = vec![0u8; want];
+        let mut filled = 0;
+        while filled < want {
+            let n = self.backend.read_at(
+                &self.dev,
+                &self.info.id,
+                start + filled as u64,
+                &mut buf[filled..],
+            )?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        if self.chunks.len() >= CACHED_CHUNKS {
+            self.chunks.remove(0);
+        }
+        self.chunks.push((start, buf));
+        Ok(self.chunks.len() - 1)
+    }
 }
 
 impl Read for PhoneReader {
@@ -296,23 +357,16 @@ impl Read for PhoneReader {
         if out.is_empty() || self.pos >= self.info.size {
             return Ok(0);
         }
-        let in_buf = self.pos >= self.buf_at && self.pos < self.buf_at + self.buf.len() as u64;
-        if !in_buf {
-            let want = READ_CHUNK.min((self.info.size - self.pos) as usize);
-            self.buf.resize(want, 0);
-            let n = self
-                .backend
-                .read_at(&self.dev, &self.info.id, self.pos, &mut self.buf)?;
-            if n == 0 {
-                // Shorter than it said: the reader stops here.
-                return Ok(0);
-            }
-            self.buf.truncate(n);
-            self.buf_at = self.pos;
+        let start = self.pos - self.pos % READ_CHUNK as u64;
+        let i = self.chunk(start)?;
+        let data = &self.chunks[i].1;
+        let off = (self.pos - start) as usize;
+        if off >= data.len() {
+            // Shorter than it said: the reader stops here.
+            return Ok(0);
         }
-        let start = (self.pos - self.buf_at) as usize;
-        let k = out.len().min(self.buf.len() - start);
-        out[..k].copy_from_slice(&self.buf[start..start + k]);
+        let k = out.len().min(data.len() - off);
+        out[..k].copy_from_slice(&data[off..off + k]);
         self.pos += k as u64;
         Ok(k)
     }
@@ -672,13 +726,15 @@ impl SourceFs for MixedSource {
 
 // ------------------------------------------------------------- scanning
 
-/// The longest stretch of a phone file read for its tags when the file is
-/// not seekable cheaply: tags are read through [`PhoneReader`], which
-/// fetches only the pieces the tag reader asks for.
+/// A scan of phone folders. Tags are read through [`PhoneReader`], which
+/// fetches only the pieces the tag reader asks for, at most
+/// [`TAG_READ_BUDGET`] per file.
 struct Scan<'a> {
     fs: &'a PhoneFs,
     opts: &'a ScanOptions,
     sink: &'a dyn EventSink,
+    cancel: Arc<AtomicBool>,
+    progress: &'a dyn Fn(usize),
     report: ScanReport,
     seen: HashSet<PhonePath>,
     entries: usize,
@@ -694,9 +750,16 @@ impl Scan<'_> {
         self.report.issues.push(ScanIssue { kind, path, detail });
     }
 
+    fn cancelled(&mut self) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.stopped = true;
+        }
+        self.stopped
+    }
+
     fn file(&mut self, p: PhonePath, info: ObjectInfo) {
         let path = p.to_path();
-        if !has_audio_extension(&path) {
+        if !has_audio_extension(&path) || self.cancelled() {
             return;
         }
         if self.report.files.len() >= self.opts.max_files {
@@ -711,6 +774,8 @@ impl Scan<'_> {
             return;
         }
         let mut r = self.fs.reader(&p, info.clone());
+        r.budget = Some(TAG_READ_BUDGET);
+        r.cancel = Some(Arc::clone(&self.cancel));
         match sniff_reader(&mut r) {
             Ok(Some(_)) => {}
             Ok(None) => return self.issue(ScanIssueKind::NotAudio, path, None),
@@ -733,10 +798,11 @@ impl Scan<'_> {
             tags,
             source_id: Some(phone_source_id(&info)),
         });
+        (self.progress)(self.report.files.len());
     }
 
     fn folder(&mut self, p: &PhonePath, depth: usize) {
-        if self.stopped {
+        if self.cancelled() {
             return;
         }
         if depth > self.opts.max_depth {
@@ -793,17 +859,35 @@ pub fn scan_phone(
     opts: &ScanOptions,
     sink: &dyn EventSink,
 ) -> ScanReport {
+    scan_phone_with(fs, roots, opts, sink, Arc::default(), &|_| {})
+}
+
+/// [`scan_phone`] that stops (with what it found so far) once `cancel` is
+/// set, and calls `progress` with the number of audio files found so far.
+pub fn scan_phone_with(
+    fs: &PhoneFs,
+    roots: &[PathBuf],
+    opts: &ScanOptions,
+    sink: &dyn EventSink,
+    cancel: Arc<AtomicBool>,
+    progress: &dyn Fn(usize),
+) -> ScanReport {
     sink.emit(Event::ScanStarted { roots: roots.len() });
     let mut s = Scan {
         fs,
         opts,
         sink,
+        cancel,
+        progress,
         report: ScanReport::default(),
         seen: HashSet::new(),
         entries: 0,
         stopped: false,
     };
     for r in roots {
+        if s.cancelled() {
+            break;
+        }
         let Some(p) = PhonePath::parse(r) else {
             s.issue(
                 ScanIssueKind::Missing,
