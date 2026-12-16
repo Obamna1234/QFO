@@ -270,6 +270,8 @@ pub fn plan(
             "the destination is a network or device path; QFO only copies to drives on this computer",
         ));
     }
+    let places = fsinfo::Places::read();
+    places.check(dest_dir, "The destination")?;
     if !fs.is_dir(dest_dir) {
         return Err(QfoError::new(
             ErrorCode::E116,
@@ -278,6 +280,7 @@ pub fn plan(
     }
     let dest_dir = std::fs::canonicalize(dest_dir)
         .map_err(|e| QfoError::new(ErrorCode::E116, format!("cannot open the destination: {e}")))?;
+    places.check(&dest_dir, "The destination")?;
     let mut info = match &opts.fs_override {
         Some(i) => i.clone(),
         None => fsinfo::detect(&dest_dir).unwrap_or_else(|_| FsInfo::unknown()),

@@ -467,6 +467,14 @@ impl Queue {
     /// plan reports them. Use [`Queue::outside_roots`] to warn about files
     /// outside the folders the user chose.
     pub fn load(path: &Path) -> Result<Queue, QfoError> {
+        Self::load_in(path, &crate::fsinfo::Places::read())
+    }
+
+    /// [`Queue::load`], refusing the queue file and listed files on the
+    /// network mounts in `places`. Checked before touching anything: QFO
+    /// reads nothing from another computer (finding R5).
+    pub fn load_in(path: &Path, places: &crate::fsinfo::Places) -> Result<Queue, QfoError> {
+        places.check(path, "The queue file")?;
         let f = std::fs::File::open(path)
             .map_err(|e| queue_error(format!("cannot open the queue file: {e}")))?;
         let mut bytes = Vec::new();
@@ -475,6 +483,7 @@ impl Queue {
             .map_err(|e| queue_error(format!("cannot read the queue file: {e}")))?;
         let q = Self::from_json(&bytes)?;
         for t in &q.tracks {
+            places.check(&t.path, "The queue file lists a file that")?;
             check_source_file(&t.path)?;
         }
         Ok(q)

@@ -270,9 +270,9 @@ fn cmd_verify(a: &Args) -> Result<Output, Failure> {
     let dir = need(&a.journal_dir, "--journal-dir").map_err(Failure::Usage)?;
     let loaded = match &a.dest {
         Some(dest) => {
-            if !qfo_core::fsinfo::is_local_path(dest) {
+            if qfo_core::fsinfo::Places::read().is_network(dest) {
                 return Err(Failure::Io(
-                    "the destination is a network or device path; QFO only works with drives on this computer"
+                    "the destination is on a network drive or share, or is a device path; QFO only works with drives on this computer"
                         .into(),
                 ));
             }

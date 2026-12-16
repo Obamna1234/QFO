@@ -8,7 +8,7 @@ use crate::dto::*;
 use crate::grants::Grants;
 use qfo_core::destfs::StdFs;
 use qfo_core::events::{Event, EventSink};
-use qfo_core::fsinfo::FsKind;
+use qfo_core::fsinfo::{FsKind, Places};
 use qfo_core::journal::{EntryStatus, Journal};
 use qfo_core::plan::{plan, recommended_method, Plan, PlanOptions};
 use qfo_core::queue::{NewTrack, Queue, TrackId};
@@ -77,6 +77,8 @@ pub struct App {
     engine: TransferEngine,
     busy: AtomicBool,
     control: Mutex<Option<Arc<TransferControl>>>,
+    /// The network mounts to refuse (None: read this computer's each time).
+    places: Option<Places>,
 }
 
 fn to_value<T: Serialize>(v: &T) -> serde_json::Value {
@@ -156,7 +158,20 @@ impl App {
             engine: TransferEngine::new(),
             busy: AtomicBool::new(false),
             control: Mutex::new(None),
+            places: None,
         }
+    }
+
+    /// Uses `places` instead of this computer's mounts (for tests).
+    #[cfg(test)]
+    pub fn with_places(mut self, places: Places) -> Self {
+        self.places = Some(places);
+        self
+    }
+
+    /// The network drives and shares QFO refuses (finding R5).
+    fn places(&self) -> Places {
+        self.places.clone().unwrap_or_else(Places::read)
     }
 
     /// Keeps the session (queue, destination, options) in `dir` between
@@ -267,8 +282,17 @@ impl App {
                 return Err(CmdError::not_granted());
             }
         }
+        // Nothing is read from another computer (finding R5).
+        let places = self.places();
+        for p in paths {
+            places.check(p, "This file or folder")?;
+        }
         // Scan without holding the lock: big folders take a while.
-        let report = scan(paths, &ScanOptions::default(), &qfo_core::events::NullSink);
+        let opts = ScanOptions {
+            places: Some(places),
+            ..ScanOptions::default()
+        };
+        let report = scan(paths, &opts, &qfo_core::events::NullSink);
         let mut inner = self.lock();
         let added = report.files.len();
         inner
@@ -325,7 +349,7 @@ impl App {
         if !self.lock().grants.allows(path) {
             return Err(CmdError::not_granted());
         }
-        let q = Queue::load(path)?;
+        let q = Queue::load_in(path, &self.places())?;
         let mut inner = self.lock();
         inner.grants.clear_files();
         inner.grants.grant_file(path);
@@ -409,7 +433,7 @@ impl App {
         inner.last_request = session.request;
         let dest = session
             .dest
-            .filter(|d| d.is_absolute() && qfo_core::fsinfo::is_local_path(d) && d.is_dir());
+            .filter(|d| d.is_absolute() && !self.places().is_network(d) && d.is_dir());
         if let Some(d) = &dest {
             inner.grants.grant(d);
             inner.dest = Some(d.clone());
@@ -513,6 +537,11 @@ impl App {
 
     /// Sets the destination to a folder the user chose.
     pub fn set_destination(&self, dir: &Path) -> Result<DestinationDto, CmdError> {
+        if !self.lock().grants.allows(dir) {
+            return Err(CmdError::not_granted());
+        }
+        // Checked before the folder is touched (finding R5).
+        self.places().check(dir, "The destination")?;
         let mut inner = self.lock();
         if !inner.grants.allows(dir) || !dir.is_dir() {
             return Err(CmdError::not_granted());

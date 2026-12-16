@@ -121,6 +121,69 @@ fn an_opened_queue_grants_exactly_the_files_it_lists() {
     assert_eq!(p.tracks, 1);
 }
 
+/// R5: files, folders, queue files and destinations on network drives and
+/// shares are refused with a clear message, before they are touched.
+#[test]
+fn network_locations_are_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let local = music(t.path(), "local", &["a"]);
+    let share = music(&local, "share", &["b"]);
+    let nas = music(t.path(), "nas", &["c"]);
+    let nas_dest = nas.join("dest");
+    std::fs::create_dir_all(&nas_dest).unwrap();
+    let info = format!(
+        "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+         40 22 0:40 / {} rw - nfs4 host:/music rw\n\
+         41 22 0:41 / {} rw - cifs //host/share rw\n",
+        nas.display(),
+        share.display()
+    );
+    let places = qfo_core::fsinfo::Places::from_mountinfo(&info);
+    let make = || {
+        let emit: Emit = Arc::new(|_, _| {});
+        let journal = t.path().join("journal");
+        std::fs::create_dir_all(&journal).unwrap();
+        App::new(journal, emit).with_places(places.clone())
+    };
+    let app = make();
+
+    // A folder on a share, or a file in it: refused, nothing added.
+    app.grant(&[nas.clone(), local.clone()]);
+    for p in [nas.clone(), nas.join("c.mp3")] {
+        app.grant(std::slice::from_ref(&p));
+        let e = app.add_paths(std::slice::from_ref(&p)).unwrap_err();
+        assert_eq!(e.code, "QFO-E118", "{}", p.display());
+        assert!(e.message.contains("network"), "{}", e.message);
+    }
+    assert!(app.queue_state().order.is_empty());
+    // A share mounted inside a chosen folder is not entered.
+    let r = app.add_paths(std::slice::from_ref(&local)).unwrap();
+    assert_eq!((r.added, r.skipped), (1, 1));
+
+    // A destination on a share.
+    app.grant(std::slice::from_ref(&nas_dest));
+    assert_eq!(app.set_destination(&nas_dest).unwrap_err().code, "QFO-E118");
+    assert!(app.destination().is_none());
+
+    // A queue file on a share, or one that lists files on a share.
+    let listed = t.path().join("lists-nas.qfo.json");
+    let on_nas = nas.join("q.qfo.json");
+    {
+        let (plain, _) = super::app_tests::app(t.path());
+        plain.grant(&[nas.join("c.mp3"), listed.clone(), on_nas.clone()]);
+        plain.add_paths(&[nas.join("c.mp3")]).unwrap();
+        plain.save_queue(&listed).unwrap();
+        plain.save_queue(&on_nas).unwrap();
+    }
+    for q in [&listed, &on_nas] {
+        app.grant(std::slice::from_ref(q));
+        let e = app.load_queue(q).unwrap_err();
+        assert_eq!(e.code, "QFO-E118", "{}", q.display());
+    }
+    // Nothing from the refused queues was granted or loaded.
+    assert_eq!(app.queue_state().order.len(), 1);
+}
+
 #[test]
 fn the_interface_works_with_ids_only() {
     let t = tempfile::tempdir().unwrap();
