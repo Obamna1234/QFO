@@ -13,11 +13,13 @@
 
 pub mod core_events;
 mod entry;
+mod find;
 mod log;
 mod panic;
 pub mod redact;
 pub mod scrub;
 pub mod time;
+mod vocab;
 
 pub use entry::{valid_code, Entry, Field, Fix, Part, Severity};
 pub use log::{

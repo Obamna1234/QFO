@@ -20,7 +20,9 @@
 //! hidden.
 
 use crate::entry::{Entry, Field, Fix, Part};
+use crate::find::{find_ext_names, find_file_urls, find_paths, find_quoted_names};
 use crate::redact::{self, neutralize, Segs};
+use crate::vocab;
 use std::collections::{HashMap, HashSet};
 
 /// The longest text one rendered entry keeps (characters).
@@ -242,7 +244,7 @@ fn root_of(parts: &Parts) -> (Root, usize) {
 
 /// Splits `name` into stem and extension (1 to 8 ASCII letters/digits,
 /// with at least one letter, or `qfo-part`).
-fn split_ext(name: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_ext(name: &str) -> (&str, Option<&str>) {
     if let Some(stem) = name.strip_suffix(".qfo-part") {
         if !stem.is_empty() {
             return (stem, Some("qfo-part"));
@@ -265,7 +267,7 @@ fn split_ext(name: &str) -> (&str, Option<&str>) {
 }
 
 /// Whether `word` (trailing punctuation removed) ends in a known extension.
-fn has_known_ext(word: &str) -> bool {
+pub(crate) fn has_known_ext(word: &str) -> bool {
     let w = word.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']', '}']);
     match split_ext(w) {
         (_, Some(ext)) => NAME_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)),
@@ -335,9 +337,26 @@ impl Sweep {
         });
     }
 
-    /// Hides remembered secrets in the unprotected pieces. `skip` says
-    /// which kinds are left alone.
-    fn apply(&self, segs: &mut Segs, skip: &dyn Fn(Kind) -> bool) {
+    /// A name kept with "Include full file names": still without links,
+    /// addresses, serials, user names, device names and metadata.
+    fn kept(&self, name: &str) -> String {
+        let mut segs = Segs::new(name.to_string());
+        redact::links(&mut segs);
+        self.apply(
+            &mut segs,
+            &|k| matches!(k, Kind::File | Kind::Folder | Kind::Tag),
+            &|_| false,
+        );
+        redact::tokens(&mut segs);
+        segs.finish().0
+    }
+
+    /// Hides remembered secrets in the unprotected pieces. Secrets of the
+    /// kinds `skip` names are left alone. Those of the kinds `keep` names
+    /// are shown as [`Sweep::kept`] names, protected so later steps leave
+    /// them; when a kept and a hidden secret match the same text, it is
+    /// hidden.
+    fn apply(&self, segs: &mut Segs, skip: &dyn Fn(Kind) -> bool, keep: &dyn Fn(Kind) -> bool) {
         if self.secrets.is_empty() {
             return;
         }
@@ -367,18 +386,31 @@ impl Sweep {
                         || i + l > n
                         || low[i..i + l] != sec.chars[..]
                         || (i + l < n && low[i + l].is_alphanumeric())
-                        || best.is_some_and(|b| b.chars.len() >= l)
                     {
                         continue;
                     }
-                    best = Some(sec);
+                    let better = match best {
+                        None => true,
+                        Some(b) => {
+                            l > b.chars.len()
+                                || (l == b.chars.len() && keep(b.kind) && !keep(sec.kind))
+                        }
+                    };
+                    if better {
+                        best = Some(sec);
+                    }
                 }
                 match best {
                     Some(sec) => {
+                        let end = byte(i + sec.chars.len());
                         out.push((s[last..byte(i)].to_string(), false));
-                        out.push((sec.placeholder.clone(), true));
+                        if keep(sec.kind) {
+                            out.push((self.kept(&s[byte(i)..end]), true));
+                        } else {
+                            out.push((sec.placeholder.clone(), true));
+                        }
                         i += sec.chars.len();
-                        last = byte(i);
+                        last = end;
                     }
                     None => i = j,
                 }
@@ -509,16 +541,9 @@ impl Scrubber<'_> {
         p
     }
 
-    /// A name kept with "Include full file names": still without links,
-    /// addresses, serials, user names, device names and metadata.
+    /// A name kept with "Include full file names".
     fn kept_name(&mut self, name: &str) -> String {
-        let mut segs = Segs::new(name.to_string());
-        redact::links(&mut segs);
-        self.st.sweep.apply(&mut segs, &|k| {
-            matches!(k, Kind::File | Kind::Folder | Kind::Tag)
-        });
-        redact::tokens(&mut segs);
-        segs.finish().0
+        self.st.sweep.kept(name)
     }
 
     /// One part of a path, after its root and home folder.
@@ -704,10 +729,22 @@ impl Scrubber<'_> {
         });
     }
 
-    /// Hides quoted file names in free text ('Song.mp3', "Song.mp3").
-    fn quoted_names(&mut self, segs: &mut Segs) {
+    /// A file name found in free text: a placeholder, or the name itself
+    /// (still without user names, devices, serials and the like) when
+    /// names are included.
+    fn found_name(&mut self, name: &str) -> String {
+        let p = self.file_placeholder(name);
+        if self.include_names {
+            self.kept_name(name)
+        } else {
+            p
+        }
+    }
+
+    /// Hides the names found by `find` in the unprotected pieces.
+    fn names_in(&mut self, segs: &mut Segs, find: impl Fn(&str) -> Vec<(usize, usize)>) {
         segs.replace(|s| {
-            let found = find_quoted_names(s);
+            let found = find(s);
             if found.is_empty() {
                 return None;
             }
@@ -715,14 +752,7 @@ impl Scrubber<'_> {
             let mut last = 0;
             for (a, b) in found {
                 out.push((s[last..a].to_string(), false));
-                let name = &s[a..b];
-                let p = if self.include_names {
-                    self.file_placeholder(name);
-                    self.kept_name(name)
-                } else {
-                    self.file_placeholder(name)
-                };
-                out.push((p, true));
+                out.push((self.found_name(&s[a..b]), true));
                 last = b;
             }
             out.push((s[last..].to_string(), false));
@@ -730,17 +760,62 @@ impl Scrubber<'_> {
         });
     }
 
-    /// Scrubs free text.
+    /// Scrubs `file:` links as paths (`file:///home/bob/x` is
+    /// `file://<HOME>/x`); a host other than this computer is hidden.
+    fn file_urls(&mut self, segs: &mut Segs) {
+        segs.replace(|s| {
+            let found = find_file_urls(s);
+            if found.is_empty() {
+                return None;
+            }
+            let mut out = Vec::new();
+            let mut last = 0;
+            for ((pa, pb), (a, b)) in found {
+                out.push((s[last..pa].to_string(), false));
+                let rest = &s[pa + 5..pb];
+                let mut shown = match rest.strip_prefix("//") {
+                    Some(h) if h.is_empty() || h.eq_ignore_ascii_case("localhost") => {
+                        "file://".to_string()
+                    }
+                    Some(_) => "file://<host>".to_string(),
+                    None => "file:".to_string(),
+                };
+                let mut path = &s[a..b];
+                // file:///C:/Users/x
+                let b2 = path.as_bytes();
+                if b2.len() >= 3 && b2[0] == b'/' && b2[1].is_ascii_alphabetic() && b2[2] == b':' {
+                    shown.push('/');
+                    path = &path[1..];
+                }
+                shown.push_str(&self.path(path, PathKind::Unknown));
+                out.push((shown, true));
+                last = b;
+            }
+            out.push((s[last..].to_string(), false));
+            Some(out)
+        });
+    }
+
+    /// Scrubs free text: text from the system or from a device, which QFO
+    /// does not control. Paths (to the end of their clause), quoted and
+    /// bare file names, links, addresses, serial-like tokens and every name
+    /// the log has seen are hidden, and then every word that is not a
+    /// common word or part of a system message.
     pub fn text(&mut self, raw: &str) -> (String, usize) {
-        let mut segs = Segs::new(neutralize(raw, MAX_TEXT_CHARS));
+        let decoded = crate::find::percent_decode(raw);
+        let mut segs = Segs::new(neutralize(&decoded, MAX_TEXT_CHARS));
+        self.file_urls(&mut segs);
         redact::links(&mut segs);
         self.free_paths(&mut segs);
-        self.quoted_names(&mut segs);
+        self.names_in(&mut segs, find_quoted_names);
+        let absorb = !self.include_names;
+        self.names_in(&mut segs, |s| find_ext_names(s, absorb));
         let names = self.include_names;
-        self.st.sweep.apply(&mut segs, &|k| {
+        self.st.sweep.apply(&mut segs, &|_| false, &|k| {
             names && matches!(k, Kind::File | Kind::Folder)
         });
         redact::tokens(&mut segs);
+        vocab::hide_unknown(&mut segs);
         segs.finish()
     }
 
@@ -885,239 +960,9 @@ pub fn format_bytes(n: u64) -> String {
     format!("{} {}", s.trim_end_matches(".0"), UNITS[i])
 }
 
-const QUOTES: &[(char, char)] = &[
-    ('"', '"'),
-    ('\'', '\''),
-    ('`', '`'),
-    ('“', '”'),
-    ('‘', '’'),
-    ('«', '»'),
-];
-
-fn closing_quote(c: char) -> Option<char> {
-    QUOTES.iter().find(|(o, _)| *o == c).map(|&(_, cl)| cl)
-}
-
-/// Byte ranges of the paths in `s`.
-pub(crate) fn find_paths(s: &str) -> Vec<(usize, usize)> {
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
-    let n = cs.len();
-    let ch = |i: usize| cs.get(i).map(|&(_, c)| c);
-    let byte = |i: usize| if i < n { cs[i].0 } else { s.len() };
-    let starts_at = |i: usize| -> bool {
-        let prev = if i == 0 { None } else { ch(i - 1) };
-        let soft = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '-' || p == '.'));
-        let c = ch(i).unwrap_or(' ');
-        let next = ch(i + 1);
-        if c.is_ascii_alphabetic() && next == Some(':') && matches!(ch(i + 2), Some('/' | '\\')) {
-            return soft;
-        }
-        if c == '\\' && next == Some('\\') {
-            return soft && ch(i + 2).is_some_and(|c| !c.is_whitespace());
-        }
-        if c == '/' {
-            let hard = prev.is_none_or(|p| p.is_whitespace() || "\"'`([{=:,;«“‘".contains(p));
-            return hard && next.is_some_and(|c| !c.is_whitespace());
-        }
-        if c == '~' && matches!(next, Some('/' | '\\')) {
-            return soft;
-        }
-        if c == 'q' && s[byte(i)..].starts_with("qfo-phone:/") {
-            return soft;
-        }
-        false
-    };
-    let stop = |c: char| c.is_whitespace() || "\"`|‹›<>*".contains(c);
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < n {
-        if !starts_at(i) {
-            i += 1;
-            continue;
-        }
-        let quote = if i == 0 {
-            None
-        } else {
-            ch(i - 1).and_then(closing_quote)
-        };
-        let mut j = i;
-        if let Some(q) = quote {
-            while j < n && ch(j) != Some(q) && ch(j) != Some('\n') {
-                j += 1;
-            }
-        } else {
-            loop {
-                while j < n && !stop(ch(j).unwrap_or(' ')) {
-                    j += 1;
-                }
-                // A space inside the path? Look at the next words.
-                if ch(j) != Some(' ') {
-                    break;
-                }
-                let word_end = |from: usize| {
-                    let mut e = from;
-                    while e < n && !stop(ch(e).unwrap_or(' ')) {
-                        e += 1;
-                    }
-                    e
-                };
-                let w0 = j + 1;
-                if w0 >= n || starts_at(w0) {
-                    break;
-                }
-                let e0 = word_end(w0);
-                let word: String = cs[w0..e0].iter().map(|&(_, c)| c).collect();
-                if word.is_empty() {
-                    break;
-                }
-                if word.contains(['/', '\\']) {
-                    j = e0;
-                    continue;
-                }
-                let so_far: String = cs[i..j].iter().map(|&(_, c)| c).collect();
-                let last_part = so_far.rsplit(['/', '\\']).next().unwrap_or("");
-                if has_known_ext(last_part) {
-                    break;
-                }
-                // Up to four more words, the last ending in a known extension.
-                let mut w = w0;
-                let mut extend_to = None;
-                for _ in 0..4 {
-                    if w >= n {
-                        break;
-                    }
-                    let e = word_end(w);
-                    let word: String = cs[w..e].iter().map(|&(_, c)| c).collect();
-                    if word.is_empty() || starts_at(w) {
-                        break;
-                    }
-                    if has_known_ext(&word) {
-                        extend_to = Some(e);
-                        break;
-                    }
-                    if word.contains([':', '=']) {
-                        break;
-                    }
-                    if ch(e) != Some(' ') {
-                        break;
-                    }
-                    w = e + 1;
-                }
-                match extend_to {
-                    Some(e) => j = e,
-                    None => break,
-                }
-            }
-            // Trailing punctuation is not part of the path.
-            while j > i {
-                let c = ch(j - 1).unwrap_or(' ');
-                let opened = |o: char| cs[i..j].iter().any(|&(_, x)| x == o);
-                let strip = matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '\'')
-                    || (c == ')' && !opened('('))
-                    || (c == ']' && !opened('['))
-                    || (c == '}' && !opened('{'));
-                if !strip {
-                    break;
-                }
-                j -= 1;
-            }
-        }
-        if j > i + 1 || (j == i + 1 && ch(i) != Some('/')) {
-            found.push((byte(i), byte(j)));
-        }
-        i = j.max(i + 1);
-    }
-    found
-}
-
-/// Byte ranges of quoted file names (the text between the quotes).
-fn find_quoted_names(s: &str) -> Vec<(usize, usize)> {
-    let cs: Vec<(usize, char)> = s.char_indices().collect();
-    let n = cs.len();
-    let byte = |i: usize| if i < n { cs[i].0 } else { s.len() };
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < n {
-        let (_, c) = cs[i];
-        let opens =
-            closing_quote(c).is_some() && (i == 0 || !cs[i - 1].1.is_alphanumeric()) && i + 1 < n;
-        if !opens {
-            i += 1;
-            continue;
-        }
-        let close = closing_quote(c).unwrap_or(c);
-        let mut j = i + 1;
-        let mut end = None;
-        while j < n && j - i <= 256 {
-            if cs[j].1 == close && (j + 1 == n || !cs[j + 1].1.is_alphanumeric()) {
-                end = Some(j);
-                break;
-            }
-            if cs[j].1 == '\n' {
-                break;
-            }
-            j += 1;
-        }
-        match end {
-            Some(j) if j > i + 1 => {
-                let inner = &s[byte(i + 1)..byte(j)];
-                if !inner.contains(['/', '\\']) && split_ext(inner).1.is_some() {
-                    found.push((byte(i + 1), byte(j)));
-                }
-                i = j + 1;
-            }
-            _ => i += 1,
-        }
-    }
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn paths(s: &str) -> Vec<&str> {
-        find_paths(s).into_iter().map(|(a, b)| &s[a..b]).collect()
-    }
-
-    #[test]
-    fn finds_paths_in_text() {
-        assert_eq!(paths("open /home/bob/a.mp3 now"), ["/home/bob/a.mp3"]);
-        assert_eq!(
-            paths("open C:\\Users\\Bob\\My Song.mp3: denied"),
-            ["C:\\Users\\Bob\\My Song.mp3"]
-        );
-        assert_eq!(
-            paths("in \"C:\\Program Files\\x y\\z\" ok"),
-            ["C:\\Program Files\\x y\\z"]
-        );
-        assert_eq!(
-            paths("C:\\Program Files\\QFO\\qfo.exe"),
-            ["C:\\Program Files\\QFO\\qfo.exe"]
-        );
-        assert_eq!(paths("speed 12 MB/s and 1/2"), Vec::<&str>::new());
-        assert_eq!(paths("copy /a/b /c/d."), ["/a/b", "/c/d"]);
-        assert_eq!(
-            paths("share \\\\server\\music\\x"),
-            ["\\\\server\\music\\x"]
-        );
-        assert_eq!(paths("(/Users/bob/Music)"), ["/Users/bob/Music"]);
-        assert_eq!(paths("a / b"), Vec::<&str>::new());
-        assert_eq!(
-            paths("at qfo-phone:/0123/s1/Music/x.mp3"),
-            ["qfo-phone:/0123/s1/Music/x.mp3"]
-        );
-    }
-
-    #[test]
-    fn finds_quoted_names() {
-        let s = "can't open 'Don't Stop.mp3' or \"a.flac\" or 'File transfer'";
-        let got: Vec<&str> = find_quoted_names(s)
-            .into_iter()
-            .map(|(a, b)| &s[a..b])
-            .collect();
-        assert_eq!(got, ["Don't Stop.mp3", "a.flac"]);
-    }
 
     #[test]
     fn bytes_are_formatted_like_the_interface() {

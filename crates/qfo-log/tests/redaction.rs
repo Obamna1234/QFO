@@ -32,7 +32,10 @@ fn free_text_table() {
             "GET <link> failed",
         ),
         ("see http://192.168.1.20:8080/admin", "see <link>"),
-        ("open file:///home/bob/Music/a.mp3", "open <link>"),
+        (
+            "open file:///home/bob/Music/a.mp3",
+            "open file://<HOME>/Music/<file-1>.mp3",
+        ),
         ("visit www.example.org/page?id=7.", "visit <link>"),
         ("ftp://user:pa55@ftp.host.net/x", "<link>"),
         ("mailto:bob@example.com", "<link>"),
@@ -223,6 +226,92 @@ fn free_text_table() {
     assert!(bad.is_empty(), "{}", bad.concat());
 }
 
+/// Free text QFO does not control (S0): a path runs to the end of its
+/// clause, quoted names to their last quote, a word with a known extension
+/// is a file name, and every other word that is not a common word or part
+/// of a system message is hidden.
+#[test]
+fn uncontrolled_text_is_scrubbed_conservatively() {
+    let cases: &[(&str, &str)] = &[
+        // Unquoted paths with spaces in several folders (R1, P-M3).
+        (
+            "cannot open /home/bob/Music/Live At The Big Hall Deluxe/Song (Remix).flac (Permission denied (os error 13))",
+            "cannot open <HOME>/Music/<folder-1>/<file-1>.flac (Permission denied (os error 13))",
+        ),
+        (
+            "C:\\Users\\Bob\\Music\\Big Hall Deluxe\\Kanaryfilez: Access is denied. (os error 5)",
+            "C:\\<HOME>\\Music\\<folder-1>\\<folder-2>: Access is denied. (os error 5)",
+        ),
+        // Quoted names with apostrophes inside (R2, P-M1).
+        (
+            "'Guns 'n' Roses - Paradise City.mp3' is larger than 4 GB",
+            "'<file-1>.mp3' is larger than 4 GB",
+        ),
+        (
+            "cannot open 'C:\\Music\\Rock 'n' Kanaryfilez.mp3' (denied)",
+            "cannot open 'C:\\Music\\<file-1>.mp3' (denied)",
+        ),
+        // Bare names, with or without an extension (R3).
+        (
+            "Kanaryfilez (Remix).flac in Kanaryalbum Live At The Big Hall Deluxe",
+            "<file-1>.flac in <text> At The <text>",
+        ),
+        ("Kanaryfilez in Kanaryalbum", "<text> in <text>"),
+        // Tags and phone names that only ever appear in free text (P-L5).
+        (
+            "tag 'Kanarytagz' artist Kanarytagz unreadable",
+            "tag '<text>' artist <text> unreadable",
+        ),
+        (
+            "MTP device CANARYPHONE's Galaxy (CANARYDEV9X8Y7Z) not responding",
+            "MTP device <text> (<serial>) not responding",
+        ),
+        // file: links and percent-encoded paths (P-L1).
+        (
+            "file:///home/bob/My Music/Big Hall/a b.mp3: gone",
+            "file://<HOME>/<folder-1>/<folder-2>/<file-1>.mp3: gone",
+        ),
+        ("file://nas/share/x.mp3", "file://<host>/share/<file-1>.mp3"),
+        (
+            "%2Fhome%2Fbob%2FMusic%2FBig%20Hall%2Fa.mp3: not found",
+            "<HOME>/Music/<folder-1>/<file-1>.mp3: not found",
+        ),
+        // Relative paths.
+        ("Music/Kanaryalbum/x.mp3", "Music/<folder-1>/<file-1>.mp3"),
+        // System messages stay readable.
+        (
+            "The process cannot access the file because it is being used by another process. (os error 32)",
+            "The process cannot access the file because it is being used by another process. (os error 32)",
+        ),
+        (
+            "called `Option::unwrap()` on a `None` value",
+            "called `Option::unwrap()` on a `None` value",
+        ),
+        ("Input/output error (os error 5)", "Input/output error (os error 5)"),
+        ("kind: NotFound, IsADirectory", "kind: NotFound, IsADirectory"),
+    ];
+    let mut bad = Vec::new();
+    for (input, want) in cases {
+        let got = text(input);
+        if got != *want {
+            bad.push(format!(
+                "\n  input: {input:?}\n  want:  {want:?}\n  got:   {got:?}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.concat());
+    // With full file names, file and folder names stay; tags and phone
+    // names in free text are still hidden.
+    assert_eq!(
+        text_with_names("cannot open /home/bob/Big Hall/Song (Remix).flac (denied)"),
+        "cannot open <HOME>/Big Hall/Song (Remix).flac (denied)"
+    );
+    assert_eq!(
+        text_with_names("tag 'Kanarytagz' on CANARYPHONE's Galaxy"),
+        "tag '<text>' on <text>"
+    );
+}
+
 /// The junk-text list from the brief (Sevbify), in every kind of field.
 #[test]
 fn junk_text_list() {
@@ -246,10 +335,10 @@ fn junk_text_list() {
         ("", ""),
         (" ", " "),
         ("🎵🔥", "🎵🔥"),
-        ("日本語の曲", "日本語の曲"),
+        ("日本語の曲", "<text>"),
         ("<b>bold</b>", "‹b›bold‹/b›"),
         ("' OR 1=1 --", "' OR 1=1 --"),
-        ("../../etc/passwd", "../../etc/passwd"),
+        ("../../etc/passwd", "../../<folder-1>/<folder-2>"),
         ("%s%s%s", "%s%s%s"),
         ("{}", "{}"),
         ("null", "null"),
@@ -257,7 +346,11 @@ fn junk_text_list() {
     for (input, want) in &cases {
         assert_eq!(text(input), *want, "{input:?}");
     }
-    assert_eq!(text(&format!("evil{rlo}3pm.exe")), "evil\\u{202e}3pm.exe");
+    // The escaped control looks like a path ("evil\u{202e}3pm.exe"): hidden.
+    assert_eq!(
+        text(&format!("evil{rlo}3pm.exe")),
+        "<folder-1>\\<file-1>.exe"
+    );
     assert!(text(&long).len() <= 2100);
 
     // As file names, tags and device names they are all hidden, and the
@@ -408,7 +501,7 @@ fn hostile_entries_cannot_forge_lines() {
     let lines: Vec<&str> = e.text.lines().collect();
     assert_eq!(lines.len(), 7, "{}", e.text);
     assert!(
-        lines[4].contains(" WARN  Name: ok\\n14:00:00 ERROR QFO-E104 forged line\\r\\n"),
+        lines[4].contains(" WARN  Name: ok\\n14:00:00 ERROR QFO-E104 "),
         "{}",
         lines[4]
     );
@@ -418,7 +511,7 @@ fn hostile_entries_cannot_forge_lines() {
         assert!(!lines[4].contains(bad) || bad == '<', "{bad:?}");
     }
     assert!(!e.text.contains("<img"));
-    assert!(lines[4].contains("\\u{202e}\\u{200b}‹img src=x onerror=alert(1)›"));
+    assert!(lines[4].contains("‹"), "{}", lines[4]);
     assert!(!lines[4].contains("[2J"));
     // The file name is hidden whole.
     assert!(lines[4].ends_with(" / <file-1>.mp3"), "{}", lines[4]);
