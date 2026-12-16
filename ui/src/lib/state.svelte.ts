@@ -237,14 +237,14 @@ export class AppState {
   }
 
   /** Adds what was picked in the phone browser. */
-  async addFromPhone(items: number[]): Promise<boolean> {
+  async addFromPhone(items: string[]): Promise<boolean> {
     if (!items.length) return false;
     this.queue.busy = true;
     try {
       const r = await this.run(() => api.phoneAdd(items));
       if (!r) return false;
       if (r.stopped) {
-        this.announce("Stopped adding");
+        this.announce("Nothing added");
         return false;
       }
       await this.queue.apply(r.state);
@@ -258,7 +258,7 @@ export class AppState {
   }
 
   /** Sends the music to the phone folder picked in the phone browser. */
-  async sendToPhoneFolder(folder: number): Promise<boolean> {
+  async sendToPhoneFolder(folder: string): Promise<boolean> {
     const d = await this.run(() => api.phoneSetDestination(folder));
     if (!d) return false;
     this.destination = d;

@@ -2289,6 +2289,7 @@ dependencies = [
 name = "qfo-app"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "gtk",
  "qfo-core",
  "qfo-devices",

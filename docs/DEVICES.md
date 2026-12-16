@@ -73,9 +73,24 @@ Each phone appears in the Devices sidebar with a phone icon, for example
 
 The system's file dialogs can't open a phone, so QFO lists its contents
 itself. The interface only gets opaque tokens for the folders and files the
-backend listed, and it sends only those tokens back. A phone path never comes
-from the webview. The backend grants exactly what the user picked
-(`src-tauri/src/grants.rs`).
+backend listed (128 random bits each, so one can't be guessed from another),
+and it sends only those tokens back. A phone path never comes from the
+webview.
+
+Picking in QFO's own browser is not enough on its own, because the browser is
+part of the interface. Before QFO reads from a phone or writes to it, the
+backend asks in a dialog of the operating system, which the interface can't
+answer:
+
+- **Add music**: "Add music from the phone?", listing the phone and the
+  folders or tracks picked ("Galaxy S24: Music/Album"). Cancel adds nothing.
+- **Send here**: "Send music to the phone?", naming the phone and the folder.
+  Cancel leaves the destination as it was.
+- **Replace** (or "replace earlier QFO files") when files on the phone would
+  be replaced: "Replace files on the phone?", with the folder and how many
+  files. Cancel doesn't start the transfer. Keep both and Skip don't ask.
+
+Only a yes grants the phone folder (`src-tauri/src/grants.rs`).
 
 When a phone can't be used, the sidebar says why, how to fix it, and shows the
 error code:

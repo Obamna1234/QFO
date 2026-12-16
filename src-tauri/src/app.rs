@@ -32,6 +32,20 @@ use std::time::{Duration, Instant};
 /// Sends a named event with a JSON payload to the interface.
 pub type Emit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 
+/// A question QFO asks the user itself, in a dialog of the operating
+/// system (never the interface's own), before it uses a phone: the
+/// interface alone cannot give QFO access to a phone (R-M6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirmation {
+    pub title: String,
+    pub message: String,
+    /// The button that says yes ("Add", "Send here", "Replace").
+    pub ok: String,
+}
+
+/// Shows a [`Confirmation`] and says whether the user agreed.
+pub type Confirm = Arc<dyn Fn(&Confirmation) -> bool + Send + Sync>;
+
 pub const EV_QUEUE: &str = "qfo://queue";
 pub const EV_VOLUMES: &str = "qfo://volumes";
 pub const EV_TRANSFER: &str = "qfo://transfer";
@@ -75,11 +89,28 @@ struct Inner {
     volumes: Vec<Volume>,
     /// The phones the phone backend sees (also those not usable now).
     phones: Vec<PhoneInfo>,
-    /// Phone browser tokens: what the interface may refer to.
-    phone_tokens: HashMap<u64, PhonePath>,
-    next_token: u64,
+    /// Phone browser tokens (random, 128 bits): what the interface may
+    /// refer to.
+    phone_tokens: HashMap<String, PhonePath>,
     dest: Option<PathBuf>,
     last_request: Option<TransferRequest>,
+}
+
+/// 128 random bits from the operating system, in hex.
+fn random_token() -> String {
+    let mut b = [0u8; 16];
+    if getrandom::fill(&mut b).is_err() {
+        // No system randomness (never expected): keyed hashes, which the
+        // standard library seeds from the system once per process.
+        use std::hash::{BuildHasher, RandomState};
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let a = RandomState::new().hash_one(n).to_le_bytes();
+        let c = RandomState::new().hash_one(n).to_le_bytes();
+        b[..8].copy_from_slice(&a);
+        b[8..].copy_from_slice(&c);
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The volume id of a phone.
@@ -108,14 +139,15 @@ impl Inner {
         self.phones.iter().find(|p| p.key == key)
     }
 
-    /// A token the interface can send back for `p`.
-    fn token(&mut self, p: PhonePath) -> u64 {
+    /// A token the interface can send back for `p`: 128 random bits, so
+    /// a token cannot be guessed from another (R-M6).
+    fn token(&mut self, p: PhonePath) -> String {
         if self.phone_tokens.len() >= MAX_PHONE_TOKENS {
             self.phone_tokens.clear();
         }
-        self.next_token += 1;
-        self.phone_tokens.insert(self.next_token, p);
-        self.next_token
+        let t = random_token();
+        self.phone_tokens.insert(t.clone(), p);
+        t
     }
 }
 
@@ -138,6 +170,8 @@ pub struct App {
     phones: Option<Arc<dyn PhoneBackend>>,
     /// Set to stop the phone add in progress.
     phone_adding: Mutex<Option<Arc<AtomicBool>>>,
+    /// Asks the user (a native dialog); by default nothing is agreed.
+    confirm: Confirm,
 }
 
 /// Where a transfer reads from and writes to.
@@ -246,7 +280,6 @@ impl App {
                 volumes: Vec::new(),
                 phones: Vec::new(),
                 phone_tokens: HashMap::new(),
-                next_token: 0,
                 dest: None,
                 last_request: None,
             }),
@@ -260,7 +293,45 @@ impl App {
             places: None,
             phones: None,
             phone_adding: Mutex::new(None),
+            confirm: Arc::new(|_| false),
         }
+    }
+
+    /// Uses `confirm` to ask the user before a phone is used.
+    pub fn with_confirm(mut self, confirm: Confirm) -> Self {
+        self.confirm = confirm;
+        self
+    }
+
+    fn ask(&self, title: &str, message: String, ok: &str) -> bool {
+        (self.confirm)(&Confirmation {
+            title: title.to_string(),
+            message,
+            ok: ok.to_string(),
+        })
+    }
+
+    /// A phone folder or file as the user sees it: the phone's name, then
+    /// the path inside it.
+    fn phone_place(inner: &Inner, p: &PhonePath) -> String {
+        let phone = inner
+            .phone(&p.device)
+            .map(|ph| ph.name.clone())
+            .unwrap_or_else(|| "Phone".into());
+        let several = inner
+            .phone(&p.device)
+            .is_some_and(|ph| ph.storages.len() > 1);
+        let mut parts: Vec<String> = Vec::new();
+        if several || p.parts.is_empty() {
+            let storage = inner
+                .phone(&p.device)
+                .and_then(|ph| ph.storages.iter().find(|s| s.key == p.storage))
+                .map(|s| s.description.clone())
+                .unwrap_or_else(|| "Storage".into());
+            parts.push(storage);
+        }
+        parts.extend(p.parts.iter().map(|x| clean_line(x, 80)));
+        format!("{phone}: {}", parts.join("/"))
     }
 
     /// Uses `backend` for phones.
@@ -734,7 +805,7 @@ impl App {
     pub fn phone_browse(
         &self,
         volume_id: &str,
-        folder: Option<u64>,
+        folder: Option<&str>,
     ) -> Result<PhoneFolderDto, CmdError> {
         let key = volume_id.strip_prefix("phone:").ok_or_else(no_phone)?;
         let (phone, at) = {
@@ -744,7 +815,7 @@ impl App {
                 Some(t) => {
                     let p = inner
                         .phone_tokens
-                        .get(&t)
+                        .get(t)
                         .cloned()
                         .ok_or_else(CmdError::not_granted)?;
                     if p.device != phone.key {
@@ -877,7 +948,11 @@ impl App {
 
     /// Makes a folder (named by the user) inside a phone browser folder and
     /// returns the new folder's level.
-    pub fn phone_create_folder(&self, folder: u64, name: &str) -> Result<PhoneFolderDto, CmdError> {
+    pub fn phone_create_folder(
+        &self,
+        folder: &str,
+        name: &str,
+    ) -> Result<PhoneFolderDto, CmdError> {
         let name = name.trim();
         let bad = || {
             CmdError::new(
@@ -892,7 +967,7 @@ impl App {
         let at = self
             .lock()
             .phone_tokens
-            .get(&folder)
+            .get(folder)
             .cloned()
             .ok_or_else(CmdError::not_granted)?;
         let fs = self.phone_fs()?;
@@ -904,14 +979,16 @@ impl App {
             Err(e) => return Err(phone_error(&e)),
         };
         let token = self.lock().token(made);
-        self.phone_browse(&phone_volume_id(&at.device), Some(token))
+        self.phone_browse(&phone_volume_id(&at.device), Some(&token))
     }
 
     /// Adds what the user picked in the phone browser (folders and files)
-    /// to the end of the queue. Picking them grants them.
-    pub fn phone_add(&self, items: &[u64]) -> Result<AddResult, CmdError> {
-        let paths: Vec<PathBuf> = {
-            let mut inner = self.lock();
+    /// to the end of the queue, once the user has agreed in a dialog of
+    /// the system that names the phone and what was picked; that grants
+    /// them. Declined: nothing is added (`stopped`).
+    pub fn phone_add(&self, items: &[String]) -> Result<AddResult, CmdError> {
+        let (picked, places) = {
+            let inner = self.lock();
             let mut v = Vec::new();
             for t in items.iter().take(10_000) {
                 let p = inner
@@ -919,15 +996,41 @@ impl App {
                     .get(t)
                     .cloned()
                     .ok_or_else(CmdError::not_granted)?;
-                v.push(p.to_path());
+                v.push(p);
             }
-            for p in &v {
+            let places: Vec<String> = v.iter().map(|p| Self::phone_place(&inner, p)).collect();
+            (v, places)
+        };
+        if picked.is_empty() {
+            return Err(CmdError::not_granted());
+        }
+        let mut list: Vec<String> = places.iter().take(5).map(|p| format!("• {p}")).collect();
+        if places.len() > 5 {
+            list.push(format!("and {} more", places.len() - 5));
+        }
+        let agreed = self.ask(
+            "Add music from the phone?",
+            format!(
+                "QFO will read the music in:\n\n{}\n\nand add it to the queue.",
+                list.join("\n")
+            ),
+            "Add",
+        );
+        let paths: Vec<PathBuf> = picked.iter().map(PhonePath::to_path).collect();
+        if !agreed {
+            let inner = self.lock();
+            return Ok(AddResult {
+                state: Self::state_of(&inner),
+                added: 0,
+                skipped: 0,
+                stopped: true,
+            });
+        }
+        {
+            let mut inner = self.lock();
+            for p in &paths {
                 inner.grants.grant_phone(p);
             }
-            v
-        };
-        if paths.is_empty() {
-            return Err(CmdError::not_granted());
         }
         let fs = self.phone_fs()?;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -987,19 +1090,30 @@ impl App {
         }
     }
 
-    /// Sends the music to the phone browser folder the user picked.
-    pub fn phone_set_destination(&self, folder: u64) -> Result<DestinationDto, CmdError> {
-        let p = {
-            let mut inner = self.lock();
+    /// Sends the music to the phone browser folder the user picked, once
+    /// the user has agreed in a dialog of the system that names the phone
+    /// and the folder (that grants it). `None`: declined.
+    pub fn phone_set_destination(&self, folder: &str) -> Result<Option<DestinationDto>, CmdError> {
+        let (p, place) = {
+            let inner = self.lock();
             let p = inner
                 .phone_tokens
-                .get(&folder)
+                .get(folder)
                 .cloned()
                 .ok_or_else(CmdError::not_granted)?;
-            inner.grants.grant_phone(&p.to_path());
-            p
+            let place = Self::phone_place(&inner, &p);
+            (p, place)
         };
-        self.set_destination(&p.to_path())
+        let agreed = self.ask(
+            "Send music to the phone?",
+            format!("QFO will copy the queue into:\n\n{place}"),
+            "Send here",
+        );
+        if !agreed {
+            return Ok(None);
+        }
+        self.lock().grants.grant_phone(&p.to_path());
+        self.set_destination(&p.to_path()).map(Some)
     }
 
     // ---------------------------------------------------------- plan
@@ -1039,6 +1153,65 @@ impl App {
         let io = self.io_for(&dest, &tracks)?;
         let p = plan_from(&tracks, &dest, &po, &io.src, &*io.dest)?;
         Ok((p, dest_dto, io))
+    }
+
+    /// Replacing files on a phone is agreed in a dialog of the system,
+    /// never by the interface alone (R-M6).
+    fn confirm_replacing(&self, req: &TransferRequest, p: &Plan, io: &Io) -> Result<(), CmdError> {
+        let Some(dest) = PhonePath::parse(&p.dest_dir) else {
+            return Ok(());
+        };
+        let replacing = if req.conflict == qfo_core::transfer::ConflictPolicy::Replace
+            && io.dest.caps().rename
+        {
+            p.files
+                .iter()
+                .filter(|f| {
+                    io.dest
+                        .exists(&p.dest_dir.join(&f.dest_name))
+                        .unwrap_or(false)
+                })
+                .count()
+        } else {
+            0
+        };
+        let earlier = if req.replace_earlier {
+            p.earlier_files.len()
+        } else {
+            0
+        };
+        if replacing + earlier == 0 {
+            return Ok(());
+        }
+        let place = Self::phone_place(&self.lock(), &dest);
+        let mut what = Vec::new();
+        if replacing > 0 {
+            what.push(format!(
+                "replace {replacing} file(s) that have the same names"
+            ));
+        }
+        if earlier > 0 {
+            what.push(format!(
+                "replace {earlier} file(s) an earlier QFO transfer wrote"
+            ));
+        }
+        let agreed = self.ask(
+            "Replace files on the phone?",
+            format!(
+                "In {place}, QFO will {}.\n\nThe old files are deleted once the new ones are copied and checked.",
+                what.join(" and ")
+            ),
+            "Replace",
+        );
+        if agreed {
+            Ok(())
+        } else {
+            Err(CmdError::new(
+                "QFO-E111",
+                "replacing files on the phone was not confirmed",
+                "Choose Keep both or Skip, or confirm the replacement.",
+            ))
+        }
     }
 
     /// A reader for phones (none if phones are not used).
@@ -1171,6 +1344,7 @@ impl App {
                 ErrorCode::E115.suggested_fix(),
             ));
         }
+        self.confirm_replacing(&req, &p, &io)?;
         let info = {
             let mut inner = self.lock();
             inner.last_request = Some(req);

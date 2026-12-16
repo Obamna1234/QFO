@@ -49,7 +49,10 @@ fn main() {
                 let _ = handle.emit(name, payload);
             });
             let session_dir = app.path().app_data_dir()?.join("session");
-            let mut state = App::new(journal_dir, emit).with_session_dir(session_dir);
+            let asker = app.handle().clone();
+            let mut state = App::new(journal_dir, emit)
+                .with_session_dir(session_dir)
+                .with_confirm(Arc::new(move |c| commands::confirm_natively(&asker, c)));
             let phones = phone_backend();
             if let Some(b) = &phones {
                 state = state.with_phones(Arc::clone(b));

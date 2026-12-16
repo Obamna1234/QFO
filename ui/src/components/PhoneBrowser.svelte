@@ -14,7 +14,7 @@
   let level = $state.raw<PhoneFolder | null>(null);
   let loading = $state(true);
   let error = $state.raw<CmdError | null>(null);
-  let picked = $state.raw<Set<number>>(new Set());
+  let picked = $state.raw<Set<string>>(new Set());
   let naming = $state(false);
   let newName = $state("");
   let working = $state(false);
@@ -23,7 +23,7 @@
   let box: HTMLDivElement | undefined = $state();
   let nameInput: HTMLInputElement | undefined = $state();
 
-  async function open(folder: number | null) {
+  async function open(folder: string | null) {
     loading = true;
     error = null;
     try {
@@ -50,7 +50,7 @@
   const title = $derived(source ? "Add music from a phone" : "Choose a folder on the phone");
   const here = $derived(level?.crumbs[level.crumbs.length - 1]?.name ?? "");
 
-  function toggle(token: number) {
+  function toggle(token: string) {
     const s = new Set(picked);
     if (s.has(token)) s.delete(token);
     else s.add(token);

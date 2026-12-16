@@ -70,8 +70,8 @@ export interface PhoneFolder {
   volume_id: string;
   phone_name: string;
   /** This folder's token; null for the list of the phone's storages. */
-  folder: number | null;
-  crumbs: { token: number | null; name: string }[];
+  folder: string | null;
+  crumbs: { token: string | null; name: string }[];
   entries: PhoneEntry[];
   can_create: boolean;
   /** Entries left out (names QFO cannot use, hidden files). */
@@ -79,7 +79,7 @@ export interface PhoneFolder {
 }
 
 export interface PhoneEntry {
-  token: number;
+  token: string;
   name: string;
   folder: boolean;
   size: number;
@@ -222,12 +222,12 @@ export const api = {
     invoke<Destination | null>("choose_destination", { volumeId }),
   destination: () => invoke<Destination | null>("destination"),
   listVolumes: () => invoke<Volume[]>("list_volumes"),
-  phoneBrowse: (volumeId: string, folder: number | null = null) =>
+  phoneBrowse: (volumeId: string, folder: string | null = null) =>
     invoke<PhoneFolder>("phone_browse", { volumeId, folder }),
-  phoneCreateFolder: (folder: number, name: string) => invoke<PhoneFolder>("phone_create_folder", { folder, name }),
-  phoneAdd: (items: number[]) => invoke<AddResult>("phone_add", { items }),
+  phoneCreateFolder: (folder: string, name: string) => invoke<PhoneFolder>("phone_create_folder", { folder, name }),
+  phoneAdd: (items: string[]) => invoke<AddResult>("phone_add", { items }),
   phoneAddStop: () => invoke<void>("phone_add_stop"),
-  phoneSetDestination: (folder: number) => invoke<Destination>("phone_set_destination", { folder }),
+  phoneSetDestination: (folder: string) => invoke<Destination | null>("phone_set_destination", { folder }),
   planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
   startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
   retryTransfer: () => invoke<StartInfo>("retry_transfer"),

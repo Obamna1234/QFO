@@ -140,10 +140,10 @@ const PHONE: PNode = dir("Internal storage", [
   dir("Podcasts"),
   dir("Ringtones"),
 ]);
-const tokens = new Map<number, PNode[]>();
+const tokens = new Map<string, PNode[]>();
 let nextToken = 1;
-function tokenFor(chain: PNode[]): number {
-  const t = nextToken++;
+function tokenFor(chain: PNode[]): string {
+  const t = `t${nextToken++}`;
   tokens.set(t, chain);
   return t;
 }
@@ -283,12 +283,12 @@ function handle(cmd: string, a: Args): unknown {
     case "list_volumes":
       return volumes;
     case "phone_browse": {
-      const chain = a.folder == null ? [PHONE] : tokens.get(a.folder as number);
+      const chain = a.folder == null ? [PHONE] : tokens.get(a.folder as string);
       if (!chain) throw { code: "QFO-E107", message: "not chosen", fix: "" };
       return phoneFolder(chain);
     }
     case "phone_create_folder": {
-      const chain = tokens.get(a.folder as number)!;
+      const chain = tokens.get(a.folder as string)!;
       const made = dir(String(a.name).trim());
       chain[chain.length - 1].children!.push(made);
       return phoneFolder([...chain, made]);
@@ -298,7 +298,7 @@ function handle(cmd: string, a: Args): unknown {
     case "phone_add_stop":
       return undefined;
     case "phone_set_destination": {
-      const chain = tokens.get(a.folder as number)!;
+      const chain = tokens.get(a.folder as string)!;
       destination = {
         volume_id: PHONE_ID,
         volume_name: "Galaxy S24",

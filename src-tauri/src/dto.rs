@@ -264,7 +264,7 @@ pub struct PhoneFolderDto {
     pub volume_id: String,
     pub phone_name: String,
     /// This folder's token; `None` for the list of the phone's storages.
-    pub folder: Option<u64>,
+    pub folder: Option<String>,
     /// From the phone down to this folder.
     pub crumbs: Vec<CrumbDto>,
     pub entries: Vec<PhoneEntryDto>,
@@ -277,13 +277,13 @@ pub struct PhoneFolderDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CrumbDto {
-    pub token: Option<u64>,
+    pub token: Option<String>,
     pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PhoneEntryDto {
-    pub token: u64,
+    pub token: String,
     pub name: String,
     pub folder: bool,
     pub size: u64,
