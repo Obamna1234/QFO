@@ -855,6 +855,78 @@ fn cancel_pause_and_single_transfer() {
     assert!(verify_destination(&r.journal, &StdFs).ok());
 }
 
+/// R-M5: the single-transfer rule holds across engines (and processes):
+/// a second transfer into the same destination with the same journal folder
+/// is refused by an OS lock, so it can neither overwrite the first one's
+/// journal nor delete its live `.qfo-part` file. Another destination can use
+/// the same journal folder at the same time.
+#[test]
+fn second_engine_cannot_disturb_a_running_transfer() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    let other = t.path().join("other");
+    fs::create_dir(&dest).unwrap();
+    fs::create_dir(&other).unwrap();
+    let po = PlanOptions::new(OrderMethod::Both);
+    let p = Arc::new(plan(q.tracks(), &dest, &po, &StdFs).unwrap());
+    let p_other = plan(q.tracks(), &other, &po, &StdFs).unwrap();
+    let slow = Arc::new(FaultyFs::new(Faults {
+        write_delay: Some(Duration::from_millis(20)),
+        ..Faults::default()
+    }));
+    let jdir = t.path().join("j");
+    let mut o = opts(&jdir);
+    o.chunk_size = 4096;
+    let o = Arc::new(o);
+    let control = TransferControl::new();
+    let first = {
+        let (control, p, slow, o) = (
+            Arc::clone(&control),
+            Arc::clone(&p),
+            Arc::clone(&slow),
+            Arc::clone(&o),
+        );
+        std::thread::spawn(move || TransferEngine::new().run(&p, &*slow, &o, &control, &NullSink))
+    };
+    // Let it write part of the first file, then hold it there.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while slow.bytes_written() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    control.pause();
+    std::thread::sleep(Duration::from_millis(50));
+    let live = part_files(&dest);
+    assert_eq!(live.len(), 1, "{live:?}");
+
+    // A second engine (as another process would) is refused, touches nothing.
+    let second = TransferEngine::new().run(&p, &StdFs, &o, &TransferControl::default(), &NullSink);
+    assert_eq!(second.unwrap_err().code, ErrorCode::E110);
+    assert_eq!(part_files(&dest), live);
+
+    // Another destination with the same journal folder is fine.
+    let r = TransferEngine::new()
+        .run(&p_other, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.copied, 3);
+    assert_eq!(Journal::list(&jdir).unwrap().len(), 2);
+
+    control.resume();
+    let r = first.join().unwrap().unwrap();
+    assert_eq!(r.copied, 3);
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+    let j = Journal::load_for(&jdir, &p.dest_dir).unwrap().unwrap();
+    assert!(j.completed);
+    assert!(
+        Journal::load_for(&jdir, &p_other.dest_dir)
+            .unwrap()
+            .unwrap()
+            .completed
+    );
+    // With two journals, a tool that does not name the destination must.
+    assert!(Journal::load(&jdir).is_err());
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();

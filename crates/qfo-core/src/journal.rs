@@ -11,8 +11,13 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// The journal's file name inside the journal folder.
-pub const JOURNAL_FILE: &str = "qfo-transfer-journal.json";
+/// Journal file names inside the journal folder: one journal per
+/// destination folder, `qfo-transfer-<key>.json`, where the key is derived
+/// from the destination path (finding R-M5: one slot was shared by all
+/// destinations, so a second transfer overwrote the first one's journal).
+pub const JOURNAL_PREFIX: &str = "qfo-transfer-";
+/// The extension of journal files.
+pub const JOURNAL_SUFFIX: &str = ".json";
 /// The current journal format.
 pub const JOURNAL_VERSION: u32 = 1;
 /// The largest journal QFO will load.
@@ -100,14 +105,72 @@ impl Journal {
             .position(|e| !matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
     }
 
-    pub fn path_in(dir: &Path) -> PathBuf {
-        dir.join(JOURNAL_FILE)
+    /// The journal file in `dir` for transfers into `dest_dir`.
+    pub fn path_for(dir: &Path, dest_dir: &Path) -> PathBuf {
+        let key = blake3::hash(dest_dir.as_os_str().as_encoded_bytes());
+        dir.join(format!(
+            "{JOURNAL_PREFIX}{}{JOURNAL_SUFFIX}",
+            &key.to_hex()[..16]
+        ))
     }
 
-    /// Loads the journal in `dir`. `Ok(None)` when there is none.
+    /// The journal files in `dir`, sorted by name.
+    pub fn list(dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let mut v = Vec::new();
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(v),
+            Err(e) => return Err(e),
+        };
+        for entry in rd {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(JOURNAL_PREFIX) && name.ends_with(JOURNAL_SUFFIX) {
+                v.push(dir.join(&*name));
+            }
+        }
+        v.sort();
+        Ok(v)
+    }
+
+    /// Loads the journal for transfers into `dest_dir`. `Ok(None)` when
+    /// there is none. A journal that names another destination is refused.
+    pub fn load_for(dir: &Path, dest_dir: &Path) -> Result<Option<Journal>, QfoError> {
+        let j = Self::load_file(&Self::path_for(dir, dest_dir))?;
+        if let Some(j) = &j {
+            if j.dest_dir != dest_dir {
+                return Err(QfoError::new(
+                    ErrorCode::E113,
+                    "the resume journal belongs to another destination",
+                ));
+            }
+        }
+        Ok(j)
+    }
+
+    /// Loads the only journal in `dir` (for tools that do not know the
+    /// destination). `Ok(None)` when there is none; an error when there are
+    /// several.
     pub fn load(dir: &Path) -> Result<Option<Journal>, QfoError> {
-        let path = Self::path_in(dir);
-        let f = match fs::File::open(&path) {
+        let files = Self::list(dir).map_err(|e| {
+            QfoError::new(
+                ErrorCode::E113,
+                format!("cannot read the journal folder: {e}"),
+            )
+        })?;
+        match files.as_slice() {
+            [] => Ok(None),
+            [one] => Self::load_file(one),
+            _ => Err(QfoError::new(
+                ErrorCode::E113,
+                "the journal folder holds journals for several destinations",
+            )),
+        }
+    }
+
+    /// Loads one journal file. `Ok(None)` when it does not exist.
+    pub fn load_file(path: &Path) -> Result<Option<Journal>, QfoError> {
+        let f = match fs::File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -166,14 +229,45 @@ impl Journal {
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)?;
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        write_atomic(&Self::path_in(dir), &json)
+        write_atomic(&Self::path_for(dir, &self.dest_dir), &json)
     }
 
-    /// Deletes the journal in `dir`, if any.
-    pub fn remove(dir: &Path) -> io::Result<()> {
-        match fs::remove_file(Self::path_in(dir)) {
+    /// Deletes the journal in `dir` for `dest_dir`, if any.
+    pub fn remove(dir: &Path, dest_dir: &Path) -> io::Result<()> {
+        match fs::remove_file(Self::path_for(dir, dest_dir)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
+        }
+    }
+}
+
+/// An exclusive operating-system lock on the journal of one destination,
+/// held while a transfer runs, so two QFO processes (or two engines) can
+/// never run transfers into the same destination with the same journal
+/// folder at once (finding R-M5). Released when dropped, or by the OS if
+/// the process dies. The small `.lock` file itself is left in place:
+/// deleting lock files reintroduces races.
+#[derive(Debug)]
+pub struct JournalLock {
+    _file: fs::File,
+}
+
+impl JournalLock {
+    /// Takes the lock without waiting. `Ok(None)` if someone else holds it.
+    pub fn try_acquire(dir: &Path, dest_dir: &Path) -> io::Result<Option<JournalLock>> {
+        fs::create_dir_all(dir)?;
+        let mut path = Journal::path_for(dir, dest_dir).into_os_string();
+        path.push(".lock");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(JournalLock { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
         }
     }
 }

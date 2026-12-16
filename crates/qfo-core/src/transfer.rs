@@ -16,7 +16,7 @@
 use crate::destfs::{DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
-use crate::journal::{EntryStatus, Journal};
+use crate::journal::{EntryStatus, Journal, JournalLock};
 use crate::naming::{fold_key, with_counter};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
 use crate::srcfile::{open_source, SourceError};
@@ -291,7 +291,7 @@ impl Run<'_> {
     fn open_journal(&self) -> Result<Journal, QfoError> {
         let plan = self.plan;
         let id = plan.id();
-        let old = Journal::load(&self.opts.journal_dir).unwrap_or(None);
+        let old = Journal::load_for(&self.opts.journal_dir, &plan.dest_dir).unwrap_or(None);
         let mut journal = match old {
             Some(j) if j.plan_id == id && !j.completed && j.entries.len() == plan.files.len() => j,
             other => {
@@ -345,6 +345,20 @@ impl Run<'_> {
                 "the destination is not connected",
             ));
         }
+        // One transfer per destination and journal folder, across processes.
+        let _lock = JournalLock::try_acquire(&self.opts.journal_dir, &plan.dest_dir)
+            .map_err(|e| {
+                QfoError::new(
+                    ErrorCode::E113,
+                    format!("cannot lock the resume journal: {e}"),
+                )
+            })?
+            .ok_or_else(|| {
+                QfoError::new(
+                    ErrorCode::E110,
+                    "another transfer to this destination is already running",
+                )
+            })?;
         let mut journal = self.open_journal()?;
         let start = journal.first_unfinished().unwrap_or(journal.entries.len());
 

@@ -27,7 +27,7 @@ Usage:
   qfo transfer <queue.json> --dest <folder> --journal-dir <folder>
            [--method both|numbered-prefix|timestamps] [--conflict keep-both|skip|replace]
            [--playlist <name>] [--no-verify] [--events] [--json]
-  qfo verify --journal-dir <folder> [--json]
+  qfo verify --journal-dir <folder> [--dest <folder>] [--json]
   qfo --help | --version
 
 The queue file lists tracks in order. 'scan' writes it, 'sort' reorders it,
@@ -253,7 +253,15 @@ fn cmd_transfer(a: &Args) -> Result<Output, Failure> {
 
 fn cmd_verify(a: &Args) -> Result<Output, Failure> {
     let dir = need(&a.journal_dir, "--journal-dir").map_err(Failure::Usage)?;
-    let journal = Journal::load(&dir)
+    let loaded = match &a.dest {
+        Some(dest) => {
+            let dest = std::fs::canonicalize(dest)
+                .map_err(|e| Failure::Io(format!("cannot open the destination: {e}")))?;
+            Journal::load_for(&dir, &dest)
+        }
+        None => Journal::load(&dir),
+    };
+    let journal = loaded
         .map_err(Failure::Qfo)?
         .ok_or_else(|| Failure::Io("no transfer journal in that folder".into()))?;
     let report = verify_destination(&journal, &StdFs);

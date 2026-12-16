@@ -1244,7 +1244,7 @@ fn damaged_journals_never_panic() {
     fs::write(&victim, b"keep me").unwrap();
     let jdir = t.path().join("jd");
     fs::create_dir(&jdir).unwrap();
-    fs::write(Journal::path_in(&jdir), &bad).unwrap();
+    fs::write(Journal::path_for(&jdir, &p.dest_dir), &bad).unwrap();
     let r = TransferEngine::new()
         .run(
             &p,
