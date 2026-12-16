@@ -45,13 +45,22 @@ export class Driver {
     this.session = null;
   }
 
-  async call(method, path, body) {
-    const res = await fetch(this.base + path, {
-      method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+  async call(method, path, body, { timeoutMs = this.timeoutMs } = {}) {
+    let res;
+    try {
+      res = await fetch(this.base + path, {
+        method,
+        headers: body === undefined ? {} : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      // Say which WebDriver call hung, not just "the operation was aborted".
+      if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+        throw new Error(`WebDriver ${method} ${path.replace(/\/session\/[^/]+/, "/session/…")} got no answer in ${timeoutMs / 1000} s`);
+      }
+      throw e;
+    }
     const text = await res.text();
     let json = {};
     try {
@@ -83,7 +92,9 @@ export class Driver {
   }
 
   async start(capabilities) {
-    const v = await this.call("POST", "/session", { capabilities: { alwaysMatch: capabilities } });
+    // Starting the app and attaching to its webview can be slow on a cold CI
+    // runner (WebView2 especially), so a new session gets longer.
+    const v = await this.call("POST", "/session", { capabilities: { alwaysMatch: capabilities } }, { timeoutMs: 150_000 });
     this.session = v.sessionId;
     return v;
   }

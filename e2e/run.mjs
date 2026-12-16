@@ -144,7 +144,10 @@ async function step(name, fn, { critical = false, timeoutMs = 180_000 } = {}) {
     } catch (e) {
       status = e instanceof Outcome ? e.status : "fail";
       detail = e?.message ?? String(e);
-      if (status === "fail" && critical) blockedBy = name;
+      if (status === "fail" && critical) {
+        blockedBy = name;
+        showDriverLog();
+      }
     }
   }
   const shot = status === "blocked" ? null : await screenshot(shotName(n, name));
@@ -186,6 +189,20 @@ async function startApp() {
   await d.start({ browserName: "wry", "tauri:options": { application: cfg.app } });
   await d.waitFor(".app", { ms: 30_000 });
   await watchConsole();
+}
+
+/** Prints the end of the current WebDriver log, so a CI log shows why the app could not be driven. */
+function showDriverLog() {
+  if (!driverRuns) return;
+  const file = join(cfg.out, `driver-${driverRuns}.log`);
+  let text = "";
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return;
+  }
+  const lines = text.split(/\r?\n/).slice(-60).join("\n");
+  console.log(`--- last lines of driver-${driverRuns}.log ---\n${lines}\n--- end of driver log ---`);
 }
 
 async function stopDriver() {
