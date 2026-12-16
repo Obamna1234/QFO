@@ -261,28 +261,71 @@ pub fn local_offset_secs(utc_secs: i64) -> i64 {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-        let _ = utc_secs;
-        // SAFETY: the out structure is zeroed and owned here.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: valid pointer to the structure.
-        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let id = unsafe { GetTimeZoneInformation(&mut tz) };
-        // UTC = local + bias (minutes); 2: daylight saving time in force.
-        let bias = tz.Bias
-            + if id == 2 {
-                tz.DaylightBias
-            } else {
-                tz.StandardBias
-            };
-        -(bias as i64) * 60
+        windows_offset_secs(utc_secs).unwrap_or(0)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = utc_secs;
         0
     }
+}
+
+/// Seconds between 1601-01-01 (Windows file times) and 1970-01-01.
+const FILETIME_EPOCH_SECS: i64 = 11_644_473_600;
+
+/// `utc_secs` (seconds since 1970) as a Windows file time (100 ns ticks
+/// since 1601), if it fits.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn to_filetime(utc_secs: i64) -> Option<u64> {
+    u64::try_from(utc_secs.checked_add(FILETIME_EPOCH_SECS)?)
+        .ok()?
+        .checked_mul(10_000_000)
+}
+
+/// The seconds since 1970 of a Windows file time.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn from_filetime(ticks: u64) -> i64 {
+    (ticks / 10_000_000) as i64 - FILETIME_EPOCH_SECS
+}
+
+/// The offset of local time at `utc_secs`, by the time zone's rules for
+/// that date and year (R-L2: summer and winter dates differ, whatever the
+/// date today).
+#[cfg(windows)]
+fn windows_offset_secs(utc_secs: i64) -> Option<i64> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
+        SystemTimeToTzSpecificLocalTimeEx, DYNAMIC_TIME_ZONE_INFORMATION,
+    };
+    let ticks = to_filetime(utc_secs)?;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut tz = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    // SAFETY: valid pointers to owned structures for the duration of the
+    // calls; each call only writes its out structure.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc) != 0
+            && GetDynamicTimeZoneInformation(&mut tz) != u32::MAX
+            && SystemTimeToTzSpecificLocalTimeEx(&tz, &utc, &mut local) != 0
+    };
+    if !ok {
+        return None;
+    }
+    let mut lft = FILETIME::default();
+    // SAFETY: valid pointers to owned structures; writes only `lft`.
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    if unsafe { SystemTimeToFileTime(&local, &mut lft) } == 0 {
+        return None;
+    }
+    let lticks = (u64::from(lft.dwHighDateTime) << 32) | u64::from(lft.dwLowDateTime);
+    // Whole seconds: SYSTEMTIME keeps milliseconds, the input has none.
+    Some(from_filetime(lticks) - utc_secs)
 }
 
 /// "The phone is not connected (any more)".
@@ -355,6 +398,30 @@ pub fn storage_key(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-L2: Windows works out the offset from a file time of the date
+    /// itself; the conversions are exact.
+    #[test]
+    fn file_times_convert_both_ways() {
+        assert_eq!(to_filetime(0), Some(116_444_736_000_000_000));
+        assert_eq!(from_filetime(116_444_736_000_000_000), 0);
+        for secs in [0, 1_700_000_000, 1_720_000_000, -FILETIME_EPOCH_SECS] {
+            assert_eq!(from_filetime(to_filetime(secs).unwrap()), secs);
+        }
+        assert_eq!(to_filetime(-FILETIME_EPOCH_SECS - 1), None);
+        assert_eq!(to_filetime(i64::MAX), None);
+    }
+
+    /// R-L2: the offset is the one for the date asked about (winter and
+    /// summer), whole quarter hours within a day.
+    #[test]
+    fn local_offsets_are_for_the_date() {
+        // 15 January and 15 July 2024, noon UTC.
+        for secs in [1_705_320_000, 1_721_044_800] {
+            let o = local_offset_secs(secs);
+            assert!(o.abs() <= 14 * 3600 && o % 900 == 0, "{o}");
+        }
+    }
 
     #[test]
     fn apple_mobile_devices_are_recognised() {

@@ -129,6 +129,9 @@ still-image interface. It does not try to talk to it.
 - A file is created with its name, size and modification date in one call
   (`CreateObjectWithPropertiesAndData`). Abandoning the file calls `Revert`, so
   WPD drops it.
+- Dates sent to a phone (MTP dates are local time) use the time zone's
+  offset on that date, including summer time and the rules for that year,
+  not today's offset.
 - **Compile-checked only.** The Windows code is checked with
   `cargo clippy --target x86_64-pc-windows-gnu` and has never run.
 
