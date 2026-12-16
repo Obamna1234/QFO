@@ -76,6 +76,9 @@ pub struct App {
     session_dir: Option<PathBuf>,
     engine: TransferEngine,
     busy: AtomicBool,
+    /// A file dialog is open (or its choice is being added): another one
+    /// is not opened on top (finding Q10).
+    picking: Arc<AtomicBool>,
     control: Mutex<Option<Arc<TransferControl>>>,
     /// The network mounts to refuse (None: read this computer's each time).
     places: Option<Places>,
@@ -157,6 +160,7 @@ impl App {
             session_dir: None,
             engine: TransferEngine::new(),
             busy: AtomicBool::new(false),
+            picking: Arc::default(),
             control: Mutex::new(None),
             places: None,
         }
@@ -167,6 +171,16 @@ impl App {
     pub fn with_places(mut self, places: Places) -> Self {
         self.places = Some(places);
         self
+    }
+
+    /// Claims the one file dialog QFO shows at a time. `None` while another
+    /// dialog is open or its choice is still being added: the caller then
+    /// does nothing (finding Q10). The claim ends when the guard drops.
+    pub fn begin_dialog(&self) -> Option<DialogGuard> {
+        self.picking
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| DialogGuard(Arc::clone(&self.picking)))
     }
 
     /// The network drives and shares QFO refuses (finding R5).
@@ -939,6 +953,15 @@ fn already_running() -> CmdError {
 }
 
 /// Clears the busy flag when a start fails or a run ends.
+/// Held while a file dialog is open; see [`App::begin_dialog`].
+pub struct DialogGuard(Arc<AtomicBool>);
+
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 struct Busy<'a>(&'a AtomicBool);
 
 impl Drop for Busy<'_> {

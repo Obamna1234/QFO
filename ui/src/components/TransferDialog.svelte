@@ -240,7 +240,7 @@
               >{destName}{#if plan?.destination.folder}{" "}<em aria-hidden="true">›</em>
                 {plan.destination.folder}{/if}</span
             >
-            <button type="button" class="btn ghost" onclick={changeFolder}>Change</button>
+            <button type="button" class="btn ghost" onclick={changeFolder} disabled={app.picking}>Change</button>
           </div>
         </div>
         <div class="opts-list">

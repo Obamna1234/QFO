@@ -24,13 +24,13 @@
     <h2 id="dz-title">{app.queue.busy ? "Adding music…" : "Drop music files or folders here"}</h2>
     <p>From this computer, a USB stick, an SD card or an external drive. Folders inside folders are fine.</p>
     <div class="dz-actions">
-      <button type="button" class="btn primary lg" onclick={() => app.addFiles()} disabled={app.queue.busy}>
+      <button type="button" class="btn primary lg" onclick={() => app.addFiles()} disabled={app.queue.busy || app.picking}>
         <Icon name="file-plus" />Add files
       </button>
-      <button type="button" class="btn lg" onclick={() => app.addFolder()} disabled={app.queue.busy}>
+      <button type="button" class="btn lg" onclick={() => app.addFolder()} disabled={app.queue.busy || app.picking}>
         <Icon name="folder-plus" />Add folder
       </button>
-      <button type="button" class="btn lg ghost" onclick={() => app.loadQueue()}>Open a saved queue</button>
+      <button type="button" class="btn lg ghost" onclick={() => app.loadQueue()} disabled={app.picking}>Open a saved queue</button>
     </div>
     <div class="dz-formats">MP3 · FLAC · M4A · AAC · OGG · OPUS · WAV · AIFF · WMA</div>
   </section>
@@ -46,7 +46,7 @@
               <span class="dicon"><Icon name={volumeIcon(v.kind, v.total_bytes)} /></span>
               <div class="t"><b>{v.name}</b><small>{meta(v)}</small></div>
             </div>
-            <button type="button" class="btn" onclick={() => app.addFolder(v.id)} aria-label="Browse music on {v.name}">
+            <button type="button" class="btn" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.queue.busy} aria-label="Browse music on {v.name}">
               <Icon name="folder" />Browse music
             </button>
           </li>

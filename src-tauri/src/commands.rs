@@ -127,6 +127,10 @@ pub async fn add_files(
     state: Shared<'_>,
     volume_id: Option<String>,
 ) -> Result<Option<AddResult>, CmdError> {
+    // One dialog at a time: repeated clicks do nothing (Q10).
+    let Some(_dialog) = state.begin_dialog() else {
+        return Ok(None);
+    };
     let start = volume_id.and_then(|id| state.volume_start_dir(&id));
     let d = dialog(&app, "Add music files", start).add_filter("Audio", AUDIO_EXTENSIONS);
     let picked = blocking(move || d.blocking_pick_files()).await?;
@@ -151,6 +155,10 @@ pub async fn add_folder(
     state: Shared<'_>,
     volume_id: Option<String>,
 ) -> Result<Option<AddResult>, CmdError> {
+    // One dialog at a time: repeated clicks do nothing (Q10).
+    let Some(_dialog) = state.begin_dialog() else {
+        return Ok(None);
+    };
     let start = volume_id.and_then(|id| state.volume_start_dir(&id));
     let d = dialog(&app, "Add a music folder", start);
     let picked = blocking(move || d.blocking_pick_folder()).await?;
@@ -166,6 +174,10 @@ pub async fn add_folder(
 
 #[tauri::command]
 pub async fn save_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<QueueState>, CmdError> {
+    // One dialog at a time: repeated clicks do nothing (Q10).
+    let Some(_dialog) = state.begin_dialog() else {
+        return Ok(None);
+    };
     let name = format!("{}.qfo.json", state.queue_state().name);
     let d = dialog(&app, "Save queue", None)
         .set_file_name(name)
@@ -183,6 +195,10 @@ pub async fn save_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<Queu
 
 #[tauri::command]
 pub async fn load_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<QueueState>, CmdError> {
+    // One dialog at a time: repeated clicks do nothing (Q10).
+    let Some(_dialog) = state.begin_dialog() else {
+        return Ok(None);
+    };
     let d = dialog(&app, "Open queue", None).add_filter("QFO queue", &["json"]);
     let picked = blocking(move || d.blocking_pick_file()).await?;
     release_dialogs(&app);
@@ -201,6 +217,10 @@ pub async fn choose_destination(
     state: Shared<'_>,
     volume_id: Option<String>,
 ) -> Result<Option<DestinationDto>, CmdError> {
+    // One dialog at a time: repeated clicks do nothing (Q10).
+    let Some(_dialog) = state.begin_dialog() else {
+        return Ok(None);
+    };
     let start = volume_id.and_then(|id| state.volume_start_dir(&id));
     let d = dialog(&app, "Choose where to send the music", start);
     let picked = blocking(move || d.blocking_pick_folder()).await?;

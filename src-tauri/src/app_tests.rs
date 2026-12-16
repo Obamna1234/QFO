@@ -184,6 +184,28 @@ fn network_locations_are_refused() {
     assert_eq!(app.queue_state().order.len(), 1);
 }
 
+/// Q10: one file dialog at a time; the slot frees itself when the guard
+/// goes, even if the command fails or panics.
+#[test]
+fn only_one_dialog_at_a_time() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let first = app.begin_dialog().expect("free at start");
+    assert!(app.begin_dialog().is_none());
+    assert!(app.begin_dialog().is_none());
+    drop(first);
+    let again = app.begin_dialog();
+    assert!(again.is_some());
+    drop(again);
+    let a = Arc::clone(&app);
+    let _ = std::thread::spawn(move || {
+        let _g = a.begin_dialog().unwrap();
+        panic!("a failing dialog command");
+    })
+    .join();
+    assert!(app.begin_dialog().is_some());
+}
+
 #[test]
 fn the_interface_works_with_ids_only() {
     let t = tempfile::tempdir().unwrap();

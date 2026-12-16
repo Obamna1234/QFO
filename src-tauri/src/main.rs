@@ -130,6 +130,15 @@ mod tests {
         let released = src.matches("release_dialogs(&app);").count();
         assert!(dialogs >= 5);
         assert_eq!(dialogs, released);
+        // Q10: and every command that opens one claims the single dialog
+        // slot first, so repeated clicks never queue up more dialogs.
+        for f in src.split("#[tauri::command]").skip(1) {
+            if f.contains(".blocking_pick_") || f.contains(".blocking_save_") {
+                let claim = f.find("state.begin_dialog()").unwrap_or(usize::MAX);
+                let open = f.find(".blocking_").unwrap();
+                assert!(claim < open, "{}", &f[..f.find('{').unwrap_or(0)]);
+            }
+        }
     }
 
     #[test]

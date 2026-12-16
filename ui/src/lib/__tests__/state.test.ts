@@ -158,3 +158,28 @@ describe("transfer phase (R8, Q9, Q8)", () => {
     expect(app.progress.bytesDone).toBe(10);
   });
 });
+
+describe("file dialogs (Q10)", () => {
+  it("opens one dialog at a time, however fast the clicks", async () => {
+    const app = new AppState();
+    let release: (v: null) => void = () => {};
+    replies.addFolder = () => new Promise((r) => (release = r));
+    replies.chooseDestination = () => null;
+    replies.loadQueue = () => null;
+    replies.saveQueue = () => null;
+    const first = app.addFolder("home");
+    void app.addFolder("home");
+    void app.addFolder("home");
+    void app.addFiles();
+    void app.loadQueue();
+    void app.saveQueue();
+    void app.chooseDestination(null);
+    expect(app.picking).toBe(true);
+    expect(calls.filter((c) => c.cmd !== "queueRows").map((c) => c.cmd)).toEqual(["addFolder"]);
+    release(null);
+    await first;
+    expect(app.picking).toBe(false);
+    await app.chooseDestination(null);
+    expect(calls.map((c) => c.cmd)).toContain("chooseDestination");
+  });
+});

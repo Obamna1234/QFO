@@ -169,6 +169,23 @@ export class AppState {
 
   // ---------------------------------------------------------------- queue
 
+  /**
+   * A file dialog is open, or its choice is being added. Buttons that open
+   * dialogs are disabled, and a click that gets through anyway does nothing
+   * (finding Q10; the backend refuses a second dialog too).
+   */
+  picking = $state(false);
+
+  private async pick<T>(f: () => Promise<T>): Promise<T | undefined> {
+    if (this.picking) return undefined;
+    this.picking = true;
+    try {
+      return await this.run(f);
+    } finally {
+      this.picking = false;
+    }
+  }
+
   async addFiles(volumeId: string | null = null): Promise<void> {
     await this.adding(() => api.addFiles(volumeId));
   }
@@ -178,9 +195,10 @@ export class AppState {
   }
 
   private async adding(f: () => Promise<{ state: QueueState; added: number; skipped: number } | null>) {
+    if (this.picking) return;
     this.queue.busy = true;
     try {
-      const r = await this.run(f);
+      const r = await this.pick(f);
       if (r) {
         await this.queue.apply(r.state);
         this.announce(this.addedText(r.added, r.skipped));
@@ -223,7 +241,7 @@ export class AppState {
   }
 
   async saveQueue(): Promise<void> {
-    const s = await this.run(api.saveQueue);
+    const s = await this.pick(api.saveQueue);
     if (s) {
       await this.queue.apply(s);
       this.announce("Queue saved");
@@ -231,7 +249,7 @@ export class AppState {
   }
 
   async loadQueue(): Promise<void> {
-    const s = await this.run(api.loadQueue);
+    const s = await this.pick(api.loadQueue);
     if (s) {
       this.queue.rows.clear();
       this.queue.selection = sel.empty();
@@ -243,7 +261,7 @@ export class AppState {
   // ---------------------------------------------------- drives and destination
 
   async chooseDestination(volumeId: string | null = null): Promise<boolean> {
-    const d = await this.run(() => api.chooseDestination(volumeId));
+    const d = await this.pick(() => api.chooseDestination(volumeId));
     if (d) {
       this.destination = d;
       this.volumes = (await this.run(api.listVolumes)) ?? this.volumes;
