@@ -389,7 +389,44 @@ enum Failure {
     Io(String),
 }
 
+/// The command whose own help is asked for: `qfo <command> --help` (or
+/// `-h`, before a `--`) and `qfo help <command>`. `None` if none is.
+fn help_for(raw: &[String]) -> Option<&str> {
+    let (first, rest) = raw.split_first()?;
+    if first == "help" {
+        return rest.first().map(String::as_str);
+    }
+    rest.iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+        .then_some(first.as_str())
+}
+
+/// `qfo <command> --help`: that command's usage (finding C2 nit: it used
+/// to answer "unknown option '--help'").
+fn command_help(command: &str) -> Option<String> {
+    Some(format!(
+        "Usage:\n{}\n\nSee 'qfo --help' for every command.\n",
+        command_usage(command)?
+    ))
+}
+
 fn run(raw: &[String]) -> ExitCode {
+    if let Some(command) = help_for(raw) {
+        return match command_help(command) {
+            Some(text) => {
+                out(&text);
+                ExitCode::SUCCESS
+            }
+            None => {
+                err(&usage_error(
+                    command,
+                    &format!("unknown command '{command}'"),
+                ));
+                ExitCode::from(2)
+            }
+        };
+    }
     match raw.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => {
             out(&format!("{}\n", usage()));
@@ -555,6 +592,25 @@ mod tests {
     #[test]
     fn usage_names_the_program() {
         assert!(usage().starts_with("qfo "));
+    }
+
+    /// `qfo transfer --help` shows the command's usage instead of
+    /// "unknown option" (cycle 2 nit).
+    #[test]
+    fn every_command_has_its_own_help() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for c in ["scan", "sort", "plan", "transfer", "verify"] {
+            assert_eq!(help_for(&args(&[c, "--help"])), Some(c));
+            assert_eq!(help_for(&args(&[c, "x.json", "-h"])), Some(c));
+            assert_eq!(help_for(&args(&["help", c])), Some(c));
+            let h = command_help(c).unwrap();
+            assert!(h.contains(&format!("qfo {c} ")), "{h}");
+        }
+        assert!(command_help("transfer").unwrap().contains("--journal-dir"));
+        // After "--" it is a file name.
+        assert_eq!(help_for(&args(&["scan", "--", "--help"])), None);
+        assert_eq!(help_for(&args(&["help"])), None);
+        assert!(command_help("nope").is_none());
     }
 
     #[test]

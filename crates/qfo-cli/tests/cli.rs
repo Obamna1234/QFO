@@ -257,3 +257,18 @@ fn closed_output_pipe_is_not_a_panic() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(o.status.code().is_some(), "killed by a signal");
 }
+
+/// `qfo transfer --help` prints the command's usage and succeeds.
+#[test]
+fn command_help_is_shown() {
+    let o = qfo(&["transfer", "--help"]);
+    assert!(o.status.success(), "{o:?}");
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("qfo transfer <queue.json> --dest <folder> --journal-dir <folder>"),
+        "{text}"
+    );
+    assert!(!text.contains("unknown option"), "{text}");
+    let o = qfo(&["frobnicate", "--help"]);
+    assert_eq!(o.status.code(), Some(2));
+}
