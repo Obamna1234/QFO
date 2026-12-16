@@ -27,4 +27,4 @@ pub use log::{
     MAX_EXPORT_BYTES,
 };
 pub use panic::{crash_entry, install_panic_hook, CRASH_CODE};
-pub use scrub::{format_bytes, ScrubContext, ScrubState, Scrubbed, Scrubber};
+pub use scrub::{format_bytes, ScrubContext, ScrubState, Scrubbed, Scrubber, MAX_LEARNT_BYTES};

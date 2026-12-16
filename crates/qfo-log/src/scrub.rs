@@ -348,9 +348,10 @@ impl Sweep {
         (*self.tokens[c as usize] == *tok).then_some(c)
     }
 
-    fn add(&mut self, raw: &str, kind: Kind, placeholder: &str) {
+    /// Remembers a name; returns roughly how many bytes that took.
+    fn add(&mut self, raw: &str, kind: Kind, placeholder: &str) -> usize {
         if self.count >= MAX_SECRETS {
-            return;
+            return 0;
         }
         let key: Vec<char> = raw
             .trim_matches(|c: char| !c.is_alphanumeric())
@@ -362,12 +363,13 @@ impl Sweep {
             .iter()
             .all(|c| c.is_ascii_digit() || !c.is_alphanumeric());
         if key.is_empty() || (kind != Kind::User && (alnum < 3 || digits)) {
-            return;
+            return 0;
         }
         let s: String = key.iter().collect();
         if kind != Kind::User && GENERIC_NAMES.contains(&s.as_str()) {
-            return;
+            return 0;
         }
+        let mut bytes = 0;
         let mut node = 0u32;
         let mut i = 0;
         while i < key.len() {
@@ -376,6 +378,7 @@ impl Sweep {
             node = match self.child(node, tok) {
                 Some(c) => c,
                 None => {
+                    bytes += tok.len() * 4 + 64;
                     let c = self.tokens.len() as u32;
                     self.tokens.push(tok.into());
                     self.edges.insert((node, token_hash(tok)), c);
@@ -388,7 +391,9 @@ impl Sweep {
         if at.iter().all(|(k, _)| *k != kind) {
             at.push((kind, placeholder.into()));
             self.count += 1;
+            bytes += placeholder.len() + 48;
         }
+        bytes
     }
 
     /// The longest remembered name that starts at `i` (a word start), as
@@ -492,17 +497,20 @@ struct Namer {
 }
 
 impl Namer {
-    fn number(&mut self, name: &str) -> Option<usize> {
+    /// The name's number, numbering it if it is new and `room` allows;
+    /// and the bytes that took.
+    fn number(&mut self, name: &str, room: bool) -> (Option<usize>, usize) {
         let key = lower(name);
         if let Some(&n) = self.map.get(&key) {
-            return Some(n);
+            return (Some(n), 0);
         }
-        if self.map.len() >= MAX_NAMES {
-            return None;
+        if !room || self.map.len() >= MAX_NAMES {
+            return (None, 0);
         }
         let n = self.map.len() + 1;
+        let bytes = key.len() + 64;
         self.map.insert(key, n);
-        Some(n)
+        (Some(n), bytes)
     }
 }
 
@@ -516,6 +524,11 @@ fn numbered(prefix: &str, n: Option<usize>) -> String {
 /// What the scrubber has learnt so far: the numbering of names, and the
 /// names to hide wherever they appear. Kept for the life of the log (until
 /// it is cleared), so placeholders stay the same in every view and copy.
+///
+/// Its memory is capped ([`MAX_LEARNT_BYTES`], finding R5): once full, no
+/// more names are remembered, and file and folder names are hidden even
+/// with "Include full file names" (a name that could not be remembered
+/// might otherwise show where it should be hidden).
 #[derive(Debug, Default)]
 pub struct ScrubState {
     files: Namer,
@@ -525,16 +538,64 @@ pub struct ScrubState {
     /// User names found in home folder paths (lower case).
     users: HashSet<String>,
     sweep: Sweep,
+    /// Roughly how much memory the remembered names take.
+    bytes: usize,
+    full: bool,
 }
+
+/// The most memory the remembered names may take (bytes, roughly).
+pub const MAX_LEARNT_BYTES: usize = 8 * 1024 * 1024;
 
 impl ScrubState {
     /// A fresh state that already knows the context's user names.
     pub fn new(ctx: &ScrubContext) -> Self {
         let mut st = ScrubState::default();
         for u in &ctx.users {
-            st.sweep.add(u, Kind::User, "<USER>");
+            st.bytes += st.sweep.add(u, Kind::User, "<USER>");
         }
         st
+    }
+
+    /// Whether the memory cap was reached: names are no longer
+    /// remembered, and all are hidden.
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Roughly how much memory the remembered names take.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn room(&self) -> bool {
+        !self.full
+    }
+
+    fn took(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        if self.bytes >= MAX_LEARNT_BYTES {
+            self.full = true;
+        }
+    }
+
+    fn remember(&mut self, raw: &str, kind: Kind, placeholder: &str) {
+        if self.room() {
+            let b = self.sweep.add(raw, kind, placeholder);
+            self.took(b);
+        }
+    }
+
+    fn number(&mut self, which: Kind, name: &str) -> Option<usize> {
+        let room = self.room();
+        let namer = match which {
+            Kind::File => &mut self.files,
+            Kind::Folder => &mut self.folders,
+            Kind::Tag => &mut self.tags,
+            _ => &mut self.devices,
+        };
+        let (n, b) = namer.number(name, room);
+        self.took(b);
+        n
     }
 }
 
@@ -569,36 +630,45 @@ impl Scrubber<'_> {
 
     fn learn_user(&mut self, name: &str) {
         let l = lower(name);
-        if self.st.users.len() < MAX_NAMES && !self.ctx.users.contains(&l) {
-            self.st.users.insert(l);
+        if self.st.room() && self.st.users.len() < MAX_NAMES && !self.ctx.users.contains(&l) {
+            let b = l.len() + 48;
+            if self.st.users.insert(l) {
+                self.st.took(b);
+            }
         }
-        self.st.sweep.add(name, Kind::User, "<USER>");
+        self.st.remember(name, Kind::User, "<USER>");
+    }
+
+    /// Whether file and folder names are shown: asked for, and the state
+    /// is not full (R5).
+    fn names(&self) -> bool {
+        self.include_names && !self.st.full
     }
 
     fn file_placeholder(&mut self, name: &str) -> String {
         let (stem, ext) = split_ext(name);
-        let n = self.st.files.number(name);
+        let n = self.st.number(Kind::File, name);
         let base = numbered("file", n);
         let full = match ext {
             Some(e) => format!("{base}.{e}"),
             None => base.clone(),
         };
-        self.st.sweep.add(name, Kind::File, &full);
+        self.st.remember(name, Kind::File, &full);
         if ext.is_some() {
-            self.st.sweep.add(stem, Kind::File, &base);
+            self.st.remember(stem, Kind::File, &base);
         }
         full
     }
 
     fn folder_placeholder(&mut self, name: &str) -> String {
-        let p = numbered("folder", self.st.folders.number(name));
-        self.st.sweep.add(name, Kind::Folder, &p);
+        let p = numbered("folder", self.st.number(Kind::Folder, name));
+        self.st.remember(name, Kind::Folder, &p);
         p
     }
 
     fn device_placeholder(&mut self, name: &str) -> String {
-        let p = numbered("device", self.st.devices.number(name));
-        self.st.sweep.add(name, Kind::Device, &p);
+        let p = numbered("device", self.st.number(Kind::Device, name));
+        self.st.remember(name, Kind::Device, &p);
         p
     }
 
@@ -621,7 +691,7 @@ impl Scrubber<'_> {
                 PathKind::Folder => false,
                 PathKind::Unknown => split_ext(comp).1.is_some(),
             };
-        if self.include_names {
+        if self.names() {
             // Still remembered, so it is hidden when names are left out.
             if file {
                 self.file_placeholder(comp);
@@ -795,7 +865,7 @@ impl Scrubber<'_> {
     /// names are included.
     fn found_name(&mut self, name: &str) -> String {
         let p = self.file_placeholder(name);
-        if self.include_names {
+        if self.names() {
             self.kept_name(name)
         } else {
             p
@@ -869,9 +939,9 @@ impl Scrubber<'_> {
         redact::links(&mut segs);
         self.free_paths(&mut segs);
         self.names_in(&mut segs, find_quoted_names);
-        let absorb = !self.include_names;
+        let absorb = !self.names();
         self.names_in(&mut segs, |s| find_ext_names(s, absorb));
-        let names = self.include_names;
+        let names = self.names();
         self.st.sweep.apply(&mut segs, &|_| false, &|k| {
             names && matches!(k, Kind::File | Kind::Folder)
         });
@@ -893,7 +963,7 @@ impl Scrubber<'_> {
         } else {
             self.folder_placeholder(&s)
         };
-        if self.include_names {
+        if self.names() {
             self.kept_name(&s)
         } else {
             p
@@ -936,8 +1006,8 @@ impl Scrubber<'_> {
             Field::FolderName(n) => count(self.name(n, false)),
             Field::Tag(t) => {
                 let s = neutralize(&normalize(t), MAX_NAME_CHARS);
-                let p = numbered("tag", self.st.tags.number(&s));
-                self.st.sweep.add(&s, Kind::Tag, &p);
+                let p = numbered("tag", self.st.number(Kind::Tag, &s));
+                self.st.remember(&s, Kind::Tag, &p);
                 (p, 1)
             }
             Field::Device(d) => {
@@ -946,7 +1016,7 @@ impl Scrubber<'_> {
             }
             Field::Serial(d) => {
                 let s = neutralize(&normalize(d), MAX_NAME_CHARS);
-                self.st.sweep.add(&s, Kind::Serial, "<device-serial>");
+                self.st.remember(&s, Kind::Serial, "<device-serial>");
                 ("<device-serial>".into(), 1)
             }
             Field::User(u) => {

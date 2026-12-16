@@ -116,3 +116,43 @@ fn recording_never_waits_for_a_copy() {
     copier.join().unwrap();
     assert!(log.view(0, false).lines.iter().any(|l| l.text == "crash"));
 }
+
+/// R5, P-L2: what the scrubber remembers is capped; once full, file and
+/// folder names are hidden even with "Include full file names", instead
+/// of being forgotten.
+#[test]
+fn remembered_names_are_capped() {
+    let log = Log::new(ScrubContext::new(&["/home/zq7user"], &["zq7user"]));
+    for i in 0..20_000u32 {
+        let name = format!("{i:08}{}", "Wq".repeat(500));
+        log.record(
+            Entry::info()
+                .t("File: copied ")
+                .file(format!("{name}.mp3"))
+                .t(" in ")
+                .folder(format!("F{name}")),
+        );
+    }
+    assert!(
+        log.learnt_bytes() < qfo_log::MAX_LEARNT_BYTES + 64 * 1024,
+        "{}",
+        log.learnt_bytes()
+    );
+    log.record(Entry::info().t("copied ").file("Late Name.mp3"));
+    let e = log.export(ExportOptions {
+        include_names: true,
+        ..Default::default()
+    });
+    assert!(!e.text.contains("WqWq"));
+    assert!(!e.text.contains("Late Name"));
+    assert!(e.text.contains("too many names"), "{}", &e.text[..300]);
+    assert!(e.text.contains("copied <file-*>.mp3"));
+    // Clearing starts afresh.
+    log.clear();
+    log.record(Entry::info().t("copied ").file("Late Name.mp3"));
+    let e = log.export(ExportOptions {
+        include_names: true,
+        ..Default::default()
+    });
+    assert!(e.text.contains("copied Late Name.mp3"));
+}

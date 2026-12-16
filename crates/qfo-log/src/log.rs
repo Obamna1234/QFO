@@ -369,7 +369,7 @@ impl Log {
     /// not learnt yet (crash entries, entries recorded while another view
     /// was scrubbing, entries from before a clear). A scrubber bug hides
     /// the entry instead of crashing.
-    fn scrub_all(&self, entries: &[Stored], include_names: bool) -> Vec<Scrubbed> {
+    fn scrub_all(&self, entries: &[Stored], include_names: bool) -> (Vec<Scrubbed>, bool) {
         let mut scrub = self.lock_scrub();
         let generation = scrub.generation;
         for s in entries {
@@ -382,7 +382,7 @@ impl Log {
             st: &mut scrub.state,
             include_names,
         };
-        entries
+        let out = entries
             .iter()
             .map(|s| {
                 catch_unwind(AssertUnwindSafe(|| sc.entry(&s.entry))).unwrap_or_else(|_| Scrubbed {
@@ -391,13 +391,20 @@ impl Log {
                     hidden: 0,
                 })
             })
-            .collect()
+            .collect();
+        (out, scrub.state.is_full())
+    }
+
+    /// Roughly how much memory the names the scrubber remembers take
+    /// (capped at [`crate::scrub::MAX_LEARNT_BYTES`]).
+    pub fn learnt_bytes(&self) -> usize {
+        self.lock_scrub().state.bytes()
     }
 
     /// Scrubbed entries from `since` on.
     pub fn view(&self, since: u64, include_names: bool) -> LogView {
         let (entries, snap) = self.snapshot(since);
-        let scrubbed = self.scrub_all(&entries, include_names);
+        let (scrubbed, _) = self.scrub_all(&entries, include_names);
         let lines = entries
             .iter()
             .zip(scrubbed)
@@ -434,7 +441,7 @@ impl Log {
     pub fn export(&self, opts: ExportOptions) -> Export {
         let (mut entries, _) = self.snapshot(0);
         entries.retain(|s| opts.severities[s.entry.severity.index()]);
-        let scrubbed = self.scrub_all(&entries, opts.include_names);
+        let (scrubbed, full) = self.scrub_all(&entries, opts.include_names);
         let indent = " ".repeat(15);
         let mut hidden = 0;
         let mut blocks: Vec<String> = Vec::new();
@@ -462,10 +469,10 @@ impl Log {
             os_name(),
             std::env::consts::ARCH,
             time::date(now, self.offset),
-            if opts.include_names {
-                "Scrubbed: user names, home folders, tags, devices, serials hidden (file names included)"
-            } else {
-                "Scrubbed: names, paths, tags, devices, serials hidden"
+            match (opts.include_names, full) {
+                (true, false) => "Scrubbed: user names, home folders, tags, devices, serials hidden (file names included)",
+                (true, true) => "Scrubbed: names, paths, tags, devices, serials hidden (file names too: too many names to keep track of; clear the log)",
+                (false, _) => "Scrubbed: names, paths, tags, devices, serials hidden",
             },
             if self.debug() {
                 "Debug logging on"
