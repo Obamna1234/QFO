@@ -148,7 +148,7 @@ jobs:
           toolchain: stable
 
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build installers and the CLI
         run: bash .github/scripts/build-release.sh "$RUNNER_TEMP/out"

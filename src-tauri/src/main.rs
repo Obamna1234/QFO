@@ -359,6 +359,24 @@ mod tests {
             e2e.contains("QFO_E2E_STRICT: \"1\""),
             "e2e runs strict in CI"
         );
+        // P-L8: no install scripts from npm packages run in CI or in the release build.
+        for (name, wf) in [
+            ("release.yml", release.as_str()),
+            ("ci.yml", include_str!("../../.github/workflows/ci.yml")),
+            ("e2e.yml", include_str!("../../.github/workflows/e2e.yml")),
+            (
+                "simulate.yml",
+                include_str!("../../.github/workflows/simulate.yml"),
+            ),
+            (
+                "health.yml",
+                include_str!("../../.github/workflows/health.yml"),
+            ),
+        ] {
+            for line in wf.lines().filter(|l| l.contains("npm ci")) {
+                assert!(line.contains("--ignore-scripts"), "{name}: {line}");
+            }
+        }
         // P-L7: only the file name pattern is expanded; the bsdtar archive caveat is documented.
         let build = include_str!("../../.github/scripts/build-release.sh");
         assert!(build.contains("for f in \"$1\"/$2; do"));
