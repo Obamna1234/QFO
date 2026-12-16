@@ -578,6 +578,23 @@ pub fn plan_from(
             ));
         }
     }
+    // A drive whose file system QFO cannot tell may refuse characters such
+    // as emoji, with a misleading error (finding C1-L10): said up front.
+    if caps.local && info.kind == FsKind::Other {
+        let unusual = files.iter().filter(|f| !f.dest_name.is_ascii()).count();
+        if unusual > 0 {
+            let mut it = issue(
+                Severity::Warning,
+                ErrorCode::E106,
+                None,
+                Msg::new().t("QFO cannot tell which file system this drive uses; ").n(unusual).t(
+                    " file name(s) have characters (such as emoji or accents) that some drives refuse",
+                ),
+            );
+            it.fix = Some("If the transfer stops on such a name, rename that file or leave it out. Drives formatted as exFAT or NTFS take such names.");
+            issues.push(it);
+        }
+    }
     if renamed_for_safety > 0 && !opts.method.renames() {
         issues.push(issue(
             Severity::Warning,

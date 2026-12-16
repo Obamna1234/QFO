@@ -2280,3 +2280,90 @@ fn not_enough_space_is_said_in_readable_sizes() {
     assert_eq!(qfo_core::error::format_bytes(218_114_229), "218 MB");
     assert_eq!(qfo_core::error::format_bytes(512), "512 B");
 }
+
+/// A drive that refuses names with emoji the way FAT through FUSE does:
+/// "permission denied", although the folder is writable.
+struct RefusesEmoji;
+
+impl qfo_core::destfs::DestFs for RefusesEmoji {
+    fn create_new(&self, p: &Path) -> std::io::Result<Box<dyn qfo_core::destfs::DestFile>> {
+        let name = p.file_name().unwrap().to_string_lossy();
+        if name.chars().any(|c| c as u32 > 0xFFFF) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        StdFs.create_new(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        StdFs.open_read(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        StdFs.rename(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.remove_file(p)
+    }
+    fn exists(&self, p: &Path) -> std::io::Result<bool> {
+        StdFs.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        StdFs.is_dir(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.sync_dir(p)
+    }
+    fn set_times(&self, p: &Path, t: &qfo_core::destfs::Times) -> std::io::Result<()> {
+        StdFs.set_times(p, t)
+    }
+    fn list(&self, p: &Path) -> std::io::Result<Vec<qfo_core::destfs::ListedFile>> {
+        StdFs.list(p)
+    }
+    fn free_bytes(&self, p: &Path) -> std::io::Result<u64> {
+        StdFs.free_bytes(p)
+    }
+}
+
+/// C1-L10: a drive refusing an emoji name says so (E106, the name), not
+/// "read-only or write-protected"; leaves no check file behind; and a drive
+/// of unknown kind gets a warning up front.
+#[test]
+fn a_refused_file_name_is_called_that() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    write_plain(&src, "01 plain.wav");
+    write_plain(&src, "02 party \u{1F389}.wav");
+    let mut q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    q.sort(SortOptions::default());
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut po = PlanOptions::new(OrderMethod::SequentialTimestamps);
+    po.fs_override = Some(FsInfo {
+        kind: FsKind::Other,
+        name: "fuseblk".into(),
+        free_bytes: None,
+    });
+    let p = plan(q.tracks(), &dest, &po, &RefusesEmoji).unwrap();
+    assert!(p.issues.iter().any(|i| i.code == ErrorCode::E106
+        && i.message
+            .to_string()
+            .contains("cannot tell which file system")));
+    let e = TransferEngine::new()
+        .run(
+            &p,
+            &RefusesEmoji,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::E106, "{e:?}");
+    assert_eq!(e.file_index, Some(1));
+    assert!(
+        e.message
+            .to_string()
+            .starts_with("the drive refused the file name '02 party"),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.fix, qfo_core::transfer::NAME_REFUSED_FIX);
+    assert_eq!(dir_names(&dest), vec!["01 plain.wav"]);
+}

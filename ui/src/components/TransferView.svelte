@@ -26,7 +26,10 @@
   const sourceProblem = $derived(
     !!err && (err.code === "QFO-E101" || err.code === "QFO-E102" || (err.code === "QFO-E115" && err.index != null)),
   );
-  const skipIndex = $derived(sourceProblem && err?.index != null ? err.index : null);
+  /** A file the transfer cannot copy (its source, or its name on this drive): it can be skipped. */
+  const skipIndex = $derived(
+    (sourceProblem || err?.code === "QFO-E106") && err?.index != null ? err.index : null,
+  );
 
   const METHOD_TEXT: Record<OrderMethod, string> = {
     numbered_prefix: "Numbered names",

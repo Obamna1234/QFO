@@ -221,6 +221,9 @@ fn secs(t: SystemTime) -> u64 {
 /// Maps a destination I/O error to a QFO error, checking whether the drive
 /// is still there. `removed` says the destination folder is gone while its
 /// drive is still there (finding Q11).
+/// What to do when a drive refuses a file name (finding C1-L10).
+pub const NAME_REFUSED_FIX: &str = "This drive cannot store some characters of this name (such as emoji). Rename the file, or leave it out, then resume. A drive formatted as exFAT takes such names.";
+
 fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &'static str) -> QfoError {
     let code = match classify_io(e) {
         _ if removed => ErrorCode::E119,
@@ -367,6 +370,39 @@ struct Run<'a> {
 impl Run<'_> {
     /// A destination I/O error, telling an unplugged drive from a removed
     /// folder.
+    /// Whether creating `name` failed because of the name itself: some
+    /// drives (FAT through FUSE, some players) refuse characters such as
+    /// emoji with a misleading error ("read-only", "input/output error",
+    /// "invalid argument"). Then a plain name can be created in the same
+    /// folder (it is removed again at once). Finding C1-L10.
+    fn name_refused(&self, e: &io::Error, name: &str) -> bool {
+        if name.is_ascii() || !self.caps.local {
+            return false;
+        }
+        if !matches!(
+            classify_io(e),
+            IoClass::Permission | IoClass::Disconnected | IoClass::Other | IoClass::BadName
+        ) {
+            return false;
+        }
+        let dest = &self.plan.dest_dir;
+        if !self.fs.is_dir(dest) {
+            return false;
+        }
+        let probe = dest.join(format!(
+            ".qfo-name-check-{}{PART_SUFFIX}",
+            std::process::id()
+        ));
+        match self.fs.create_new(&probe) {
+            Ok(f) => {
+                drop(f);
+                let _ = self.fs.remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     fn dest_err(&self, e: &io::Error, what: &'static str) -> QfoError {
         let gone = !self.fs.is_dir(&self.plan.dest_dir);
         dest_error(e, gone, gone && self.folder_removed(), what)
@@ -1074,6 +1110,18 @@ impl Run<'_> {
                 journal.entries[i].part_name = None;
                 journal.entries[i].part_id = None;
                 journal.entries[i].in_place = false;
+                if self.name_refused(&e, &part_name) {
+                    let mut err = QfoError::new(
+                        ErrorCode::E106,
+                        Msg::new()
+                            .t("the drive refused the file name '")
+                            .file(name.clone())
+                            .t("'"),
+                    )
+                    .at(i);
+                    err.fix = NAME_REFUSED_FIX;
+                    return Err(err);
+                }
                 return Err(self.dest_err(&e, "creating a file"));
             }
         };
