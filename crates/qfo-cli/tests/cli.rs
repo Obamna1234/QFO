@@ -138,3 +138,58 @@ fn errors_have_codes_and_usage_errors_exit_2() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("QFO-E114"));
     assert!(qfo(&["--version"]).status.success());
 }
+
+/// L1: names from disk cannot inject terminal escapes or forge output lines.
+#[cfg(unix)]
+#[test]
+fn hostile_names_are_escaped_in_text_output() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let evil = "x\u{1b}]0;pwned\u{7}\n  FAKE.wav\u{9b}2J.wav";
+    fs::write(src.join(evil), WAV).unwrap();
+    let o = qfo(&["scan", s(&src)]);
+    assert!(o.status.success());
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    // One header line and one file line: nothing forged.
+    assert_eq!(text.lines().count(), 2, "{text}");
+    let o = qfo(&["scan", s(&src), "--json"]);
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(v["files"][0]["path"].as_str().unwrap().ends_with(evil));
+}
+
+/// L5: a closed output pipe (`qfo scan | head`) is not a crash.
+#[test]
+fn closed_output_pipe_is_not_a_panic() {
+    use std::process::Stdio;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for i in 0..200 {
+        fs::write(
+            src.join(format!("{i:03} - a fairly long file name.wav")),
+            WAV,
+        )
+        .unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qfo"))
+        .args(["scan", s(&src), "--no-tags"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let o = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(o.status.code().is_some(), "killed by a signal");
+}

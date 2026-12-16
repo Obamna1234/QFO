@@ -154,10 +154,10 @@ fn cmd_scan(a: &Args) -> Result<Output, Failure> {
         report.issues.len()
     );
     for f in &report.files {
-        text.push_str(&format!("  {}\n", f.path.display()));
+        text.push_str(&format!("  {}\n", shown_path(&f.path)));
     }
     for i in &report.issues {
-        text.push_str(&format!("  ! {:?}: {}\n", i.kind, i.path.display()));
+        text.push_str(&format!("  ! {:?}: {}\n", i.kind, shown_path(&i.path)));
     }
     Ok(Output::Done(text, to_json(&report)))
 }
@@ -176,7 +176,7 @@ fn cmd_sort(a: &Args) -> Result<Output, Failure> {
     let text = names
         .iter()
         .enumerate()
-        .map(|(i, n)| format!("{:>5}. {n}\n", i + 1))
+        .map(|(i, n)| format!("{:>5}. {}\n", i + 1, shown(n)))
         .collect();
     Ok(Output::Done(text, to_json(&q.tracks())))
 }
@@ -196,15 +196,20 @@ fn plan_text(p: &Plan) -> String {
         "{} file(s), {} bytes to {} ({}, {:?} free)\n",
         p.files.len(),
         p.total_bytes,
-        p.dest_dir.display(),
-        p.fs.name,
+        shown_path(&p.dest_dir),
+        shown(&p.fs.name),
         p.fs.free_bytes
     );
     for f in &p.files {
-        text.push_str(&format!("  {}\n", f.dest_name));
+        text.push_str(&format!("  {}\n", shown(&f.dest_name)));
     }
     for i in &p.issues {
-        text.push_str(&format!("  ! {:?} {}: {}\n", i.severity, i.code, i.message));
+        text.push_str(&format!(
+            "  ! {:?} {}: {}\n",
+            i.severity,
+            i.code,
+            shown(&i.message)
+        ));
     }
     text
 }
@@ -225,7 +230,7 @@ struct StderrEvents;
 impl EventSink for StderrEvents {
     fn emit(&self, event: Event) {
         if let Ok(line) = serde_json::to_string(&event) {
-            eprintln!("{line}");
+            err(&format!("{}\n", json_shown(&line)));
         }
     }
 }
@@ -275,7 +280,7 @@ fn cmd_verify(a: &Args) -> Result<Output, Failure> {
         report.checked, report.hashes_matched
     );
     for p in &report.problems {
-        text.push_str(&format!("  ! {p:?}\n"));
+        text.push_str(&format!("  ! {}\n", shown(&format!("{p:?}"))));
     }
     if report.ok() {
         text.push_str("OK: contents and order match\n");
@@ -294,11 +299,11 @@ enum Failure {
 fn run(raw: &[String]) -> ExitCode {
     match raw.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => {
-            println!("{}", usage());
+            out(&format!("{}\n", usage()));
             return ExitCode::SUCCESS;
         }
         Some("--version" | "-V") => {
-            println!("qfo {}", env!("CARGO_PKG_VERSION"));
+            out(&format!("qfo {}\n", env!("CARGO_PKG_VERSION")));
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -306,7 +311,7 @@ fn run(raw: &[String]) -> ExitCode {
     let a = match parse_args(raw) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("qfo: {e}\n\n{}", usage());
+            err(&format!("qfo: {}\n\n{}\n", shown(&e), usage()));
             return ExitCode::from(2);
         }
     };
@@ -328,19 +333,24 @@ fn run(raw: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
         Err(Failure::Usage(e)) => {
-            eprintln!("qfo: {e}\n\n{}", usage());
+            err(&format!("qfo: {}\n\n{}\n", shown(&e), usage()));
             ExitCode::from(2)
         }
         Err(Failure::Qfo(e)) => {
             if a.json {
-                println!("{}", error_json(&e));
+                out(&format!("{}\n", json_shown(&error_json(&e).to_string())));
             } else {
-                eprintln!("qfo: {}: {}\n  Fix: {}", e.code, e.message, e.fix);
+                err(&format!(
+                    "qfo: {}: {}\n  Fix: {}\n",
+                    e.code,
+                    shown(&e.message),
+                    e.fix
+                ));
             }
             ExitCode::from(1)
         }
         Err(Failure::Io(e)) => {
-            eprintln!("qfo: {e}");
+            err(&format!("qfo: {}\n", shown(&e)));
             ExitCode::from(1)
         }
     }
@@ -348,13 +358,70 @@ fn run(raw: &[String]) -> ExitCode {
 
 fn print_out(json: bool, text: &str, value: &serde_json::Value) {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into())
-        );
+        let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
+        out(&format!("{}\n", json_shown(&text)));
     } else {
-        print!("{text}");
+        out(text);
     }
+}
+
+/// Text from files (names, tags, paths, messages that quote them) made safe
+/// for a terminal (finding L1): control characters (ESC, OSC/CSI starters,
+/// line breaks that could forge output lines, NUL, DEL, C1) and characters
+/// that reorder or hide text (bidi overrides, zero-width) are shown as
+/// `\u{..}` escapes instead of being sent to the terminal.
+fn shown(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() || qfo_core::naming::is_deceptive_char(c) {
+            o.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+/// JSON text with the same characters escaped as `\uXXXX` (serde_json
+/// leaves DEL, C1 controls such as the 8-bit CSI U+009B, and bidi
+/// characters raw). They can only occur inside strings, so the result is
+/// equivalent JSON.
+fn json_shown(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        // Raw line breaks are only ever serde_json's own layout.
+        if c != '\n' && (c.is_control() || qfo_core::naming::is_deceptive_char(c)) {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                o.push_str(&format!("\\u{:04x}", u));
+            }
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+fn shown_path(p: &std::path::Path) -> String {
+    shown(&p.to_string_lossy())
+}
+
+/// Writes to standard output. A closed pipe (`qfo scan | head`) ends the
+/// output quietly instead of panicking like `print!` (finding L5).
+fn out(text: &str) {
+    use std::io::Write;
+    let mut so = std::io::stdout().lock();
+    if let Err(e) = so.write_all(text.as_bytes()).and_then(|_| so.flush()) {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            err(&format!("qfo: cannot write the output: {e}\n"));
+        }
+    }
+}
+
+/// Writes to standard error, ignoring failures (nowhere left to report).
+fn err(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
 fn main() -> ExitCode {
@@ -373,6 +440,21 @@ mod tests {
 
     fn args(s: &[&str]) -> Result<Args, String> {
         parse_args(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn terminal_output_is_cleaned() {
+        let evil = "a\u{1b}]0;pwned\u{7}\nFAKE LINE\u{9b}2J\u{202e}gpj.mp3";
+        let s = shown(evil);
+        assert!(!s.chars().any(|c| c.is_control()), "{s}");
+        assert!(!s.contains('\u{202e}'));
+        assert!(s.contains("\\u{1b}") && s.contains("\\u{a}"));
+        let v = serde_json::json!({ "name": evil, "list": [1, 2] });
+        let j = json_shown(&serde_json::to_string_pretty(&v).unwrap());
+        assert!(!j.chars().any(|c| c.is_control() && c != '\n'), "{j}");
+        assert!(!j.contains('\u{202e}'));
+        let back: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, v);
     }
 
     #[test]
