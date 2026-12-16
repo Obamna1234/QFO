@@ -852,6 +852,77 @@ fn source_swapped_for_a_fifo_does_not_hang() {
         .expect("read_tags hung on a FIFO"));
 }
 
+// ------------------------------------------------- tampered queue files
+
+/// M3: a queue file edited to list private files cannot make QFO copy them.
+#[test]
+fn tampered_queue_cannot_send_private_files() {
+    let t = tempfile::tempdir().unwrap();
+    let music = t.path().join("music");
+    write_plain(&music, "song.wav");
+    let private = t.path().join("private");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(
+        private.join("id_rsa"),
+        b"-----BEGIN OPENSSH PRIVATE KEY-----",
+    )
+    .unwrap();
+    fs::write(
+        private.join("key.mp3"),
+        b"-----BEGIN OPENSSH PRIVATE KEY-----",
+    )
+    .unwrap();
+    let qpath = t.path().join("q.json");
+    let queue_with = |p: &Path| {
+        let json = serde_json::json!({
+            "version": 1, "next_id": 1,
+            "tracks": [{ "id": 1, "path": p }],
+        });
+        fs::write(&qpath, json.to_string()).unwrap();
+        Queue::load(&qpath)
+    };
+    // No audio extension: refused while parsing.
+    let e = queue_with(&private.join("id_rsa")).unwrap_err();
+    assert_eq!(e.code, qfo_core::ErrorCode::E114);
+    // Audio extension, but the contents are not audio.
+    let e = queue_with(&private.join("key.mp3")).unwrap_err();
+    assert!(e.message.contains("not an audio file"), "{e}");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(private.join("id_rsa"), music.join("link.mp3")).unwrap();
+        assert!(queue_with(&music.join("link.mp3")).is_err());
+    }
+    // A missing file is kept (its drive may be unplugged)...
+    let q = queue_with(&music.join("unplugged.mp3")).unwrap();
+    assert_eq!(q.len(), 1);
+    // ...and a real one loads, flagged when outside the chosen folders.
+    let q = queue_with(&fs::canonicalize(music.join("song.wav")).unwrap()).unwrap();
+    assert!(q.outside_roots(std::slice::from_ref(&music)).is_empty());
+    assert_eq!(q.outside_roots(std::slice::from_ref(&private)), q.ids());
+
+    // Even if a queue bypasses loading (built in memory), planning and
+    // copying refuse non-audio contents.
+    let dest = t.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let mut fake = q.clone();
+    fake.push(vec![qfo_core::queue::NewTrack {
+        path: private.join("key.mp3"),
+        size: 10,
+        tags: Default::default(),
+        source_id: None,
+    }]);
+    let po = PlanOptions::new(OrderMethod::NumberedPrefix);
+    let p = plan(fake.tracks(), &dest, &po, &StdFs).unwrap();
+    assert!(p.is_blocked(), "{:?}", p.issues);
+    let mut p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert!(!p.is_blocked());
+    p.files[0].source = private.join("key.mp3");
+    p.files[0].source_id = None;
+    let e = run_transfer(&p, &t.path().join("j")).unwrap_err();
+    assert_eq!(e.code, qfo_core::ErrorCode::E101, "{e}");
+    assert!(dir_names(&dest).is_empty(), "{:?}", dir_names(&dest));
+}
+
 // ----------------------------------------------------------- links
 
 #[cfg(unix)]

@@ -490,6 +490,19 @@ impl Run<'_> {
         let meta0 = src
             .metadata()
             .map_err(|e| source_error(&e, "cannot examine the source"))?;
+        // Only audio is ever copied (finding M3), whatever the queue says.
+        let audio = crate::audio::has_audio_extension(&pf.source)
+            && crate::audio::sniff_reader(&mut src)
+                .map_err(|e| source_error(&e, "reading the source failed"))?
+                .is_some();
+        if !audio {
+            return Err(QfoError::new(
+                ErrorCode::E101,
+                "the source is not an audio file",
+            ));
+        }
+        src.seek(SeekFrom::Start(0))
+            .map_err(|e| source_error(&e, "reading the source failed"))?;
 
         // Conflicts.
         let mut name = pf.dest_name.clone();

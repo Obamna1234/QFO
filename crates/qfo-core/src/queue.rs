@@ -403,6 +403,15 @@ impl Queue {
     }
 
     /// Loads from `path`, refusing files over [`MAX_QUEUE_FILE_BYTES`].
+    ///
+    /// A queue file names files QFO will read and copy, so a tampered one
+    /// could make QFO copy any readable file (finding M3). Besides the
+    /// checks of [`Queue::from_json`] (absolute path with an audio
+    /// extension), every listed file that exists must be a regular file
+    /// (not a link, FIFO or device) whose contents look like audio.
+    /// Missing files are kept: their drive may just be disconnected, and the
+    /// plan reports them. Use [`Queue::outside_roots`] to warn about files
+    /// outside the folders the user chose.
     pub fn load(path: &Path) -> Result<Queue, QfoError> {
         let f = std::fs::File::open(path)
             .map_err(|e| queue_error(format!("cannot open the queue file: {e}")))?;
@@ -410,7 +419,48 @@ impl Queue {
         f.take(MAX_QUEUE_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| queue_error(format!("cannot read the queue file: {e}")))?;
-        Self::from_json(&bytes)
+        let q = Self::from_json(&bytes)?;
+        for t in &q.tracks {
+            check_source_file(&t.path)?;
+        }
+        Ok(q)
+    }
+
+    /// The tracks whose files are not inside any of `roots` (the files and
+    /// folders the user chose), for the interface to warn about, for example
+    /// after loading a queue file from elsewhere. Paths are compared after
+    /// resolving links where they exist.
+    pub fn outside_roots(&self, roots: &[PathBuf]) -> Vec<TrackId> {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let roots: Vec<PathBuf> = roots.iter().map(|r| canon(r)).collect();
+        self.tracks
+            .iter()
+            .filter(|t| {
+                let p = canon(&t.path);
+                !roots.iter().any(|r| p.starts_with(r))
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+}
+
+/// A listed source that exists must be a regular audio file.
+fn check_source_file(path: &Path) -> Result<(), QfoError> {
+    let shown = path.display();
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => {}
+    }
+    let (mut f, _) = crate::srcfile::open_source(path, None)
+        .map_err(|e| queue_error(format!("the queue file lists '{shown}': {e}")))?;
+    match crate::audio::sniff_reader(&mut f) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(queue_error(format!(
+            "the queue file lists '{shown}', which is not an audio file"
+        ))),
+        Err(e) => Err(queue_error(format!(
+            "the queue file lists '{shown}', which cannot be read: {e}"
+        ))),
     }
 }
 
@@ -428,6 +478,11 @@ fn validate_path(p: &Path) -> Result<(), QfoError> {
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(queue_error("the queue file contains a path with '..'"));
+    }
+    if !crate::audio::has_audio_extension(p) {
+        return Err(queue_error(
+            "the queue file lists a file that is not an audio file",
+        ));
     }
     Ok(())
 }
@@ -517,9 +572,9 @@ mod tests {
     fn nt(name: &str) -> NewTrack {
         NewTrack {
             path: PathBuf::from(if cfg!(windows) {
-                format!("C:\\m\\{name}")
+                format!("C:\\m\\{name}.mp3")
             } else {
-                format!("/m/{name}")
+                format!("/m/{name}.mp3")
             }),
             size: 1,
             tags: TrackTags::default(),
@@ -530,7 +585,7 @@ mod tests {
     fn names(q: &Queue) -> String {
         q.tracks()
             .iter()
-            .map(|t| t.file_name())
+            .map(|t| t.file_name().trim_end_matches(".mp3").to_string())
             .collect::<Vec<_>>()
             .join("")
     }
@@ -665,6 +720,8 @@ mod tests {
             br#"{"version":1,"next_id":0,"tracks":[{"id":1,"path":"/a/../x.mp3"}]}"#,
             br#"{"version":1,"next_id":0,"tracks":[{"id":1,"path":"/a.mp3"},{"id":1,"path":"/b.mp3"}]}"#,
             br#"{"version":1,"next_id":0,"tracks":[{"id":1,"path":"/a.mp3","evil":true}]}"#,
+            br#"{"version":1,"next_id":0,"tracks":[{"id":1,"path":"/etc/passwd"}]}"#,
+            br#"{"version":1,"next_id":0,"tracks":[{"id":1,"path":"/home/u/.ssh/id_rsa"}]}"#,
             b"",
             b"null",
             b"[]",

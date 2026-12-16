@@ -3,6 +3,7 @@
 //! (space, FAT32's 4 GiB limit, name and path lengths, name clashes, copying
 //! a file onto itself).
 
+use crate::audio::{has_audio_extension, sniff_reader};
 use crate::destfs::DestFs;
 use crate::error::{ErrorCode, QfoError};
 use crate::fsinfo::{self, FsInfo};
@@ -253,11 +254,23 @@ pub fn plan(
             n += 1;
         }
         // Opened the same safe way the transfer opens it: no links, no
-        // FIFOs, and the very file that was scanned.
-        let size = match open_source(&t.path, t.source_id.as_ref())
-            .and_then(|(f, _)| f.metadata().map_err(SourceError::Io))
-        {
-            Ok(m) => m.len(),
+        // FIFOs, and the very file that was scanned. It must look like audio,
+        // so a tampered queue cannot send any readable file (finding M3).
+        let opened = open_source(&t.path, t.source_id.as_ref()).and_then(|(mut f, _)| {
+            let len = f.metadata()?.len();
+            Ok((len, sniff_reader(&mut f)?.is_some()))
+        });
+        let size = match opened {
+            Ok((len, true)) if has_audio_extension(&t.path) => len,
+            Ok((len, _)) => {
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E101,
+                    Some(i),
+                    format!("'{original}' is not an audio file"),
+                ));
+                len
+            }
             Err(SourceError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 issues.push(issue(
                     Severity::Error,
