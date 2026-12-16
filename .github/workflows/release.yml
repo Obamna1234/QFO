@@ -6,7 +6,12 @@ name: Release (draft only)
 # (CLAUDE.md). Beta first: a tag like v0.2.0-1 makes a pre-release draft (a number after the dash, because
 # Windows .msi installers allow nothing else), v0.2.0 the stable one. No version is bumped here.
 #
-# Runs only for a pushed v* tag, or by hand for an existing v* tag. Before anything is built, the gate
+# Runs only for a pushed v* tag (no workflow_dispatch: to retry, re-run the tag's run in the Actions tab).
+# Every job checks out the commit of the tag that triggered the run (the default checkout, github.sha),
+# never a ref taken from an input or another job's output, and no job reads or writes any cache
+# (setup-node `cache:`, rust-cache, actions/cache): a cache could have been written by a branch build,
+# and a tag build must not leave one behind for others (CodeQL "cache poisoning" / "untrusted checkout").
+# Before anything is built, the gate
 # checks the tag's commit is on main, its CI and end-to-end runs are green, and the version in the code is
 # the tag's. Builds get no secrets. Only the `sign` job uses the protected `release` environment (main and
 # v* tags only), for MINISIGN_SECRET_KEY / MINISIGN_PASSWORD, which are never printed.
@@ -17,11 +22,6 @@ name: Release (draft only)
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing tag to make a draft release for: v0.2.0-1 (beta) or v0.2.0 (stable)"
-        required: true
 
 permissions: {}
 
@@ -45,11 +45,11 @@ jobs:
       - name: Which tag
         id: tag
         env:
-          EVENT: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "$EVENT" = "workflow_dispatch" ]; then TAG="$INPUT_TAG"; else TAG="$REF_NAME"; fi
+          case "$REF" in refs/tags/v*) ;; *) echo "::error title=Release::runs only for a v* tag, not $REF"; exit 1 ;; esac
+          TAG="$REF_NAME"
           if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$'; then
             echo "::error title=Release::'$TAG' is not a version tag like v0.2.0-1 (beta) or v0.2.0 (stable)"
             exit 1
@@ -59,7 +59,6 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ steps.tag.outputs.tag }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -72,6 +71,10 @@ jobs:
         run: |
           set -euo pipefail
           SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
+          # The builds check out github.sha (the default checkout); it must be the tag's commit.
+          if [ "$SHA" != "$GITHUB_SHA" ]; then
+            echo "::error title=Release::$TAG is $SHA but this run is for $GITHUB_SHA (tag moved?)"; exit 1
+          fi
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           if ! git merge-base --is-ancestor "$SHA" origin/main; then
             echo "::error title=Release::$TAG ($SHA) is not on main"; exit 1
@@ -128,9 +131,9 @@ jobs:
     env:
       EXE: ${{ matrix.exe }}
     steps:
+      # The run's own commit (github.sha), which the gate checked is the tag's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
 
       - name: Linux build dependencies
@@ -191,9 +194,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The run's own commit (github.sha), which the gate checked is the tag's.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

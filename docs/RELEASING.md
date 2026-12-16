@@ -13,7 +13,7 @@ Nothing is published without the owner's go-ahead (CLAUDE.md). The release workf
 | `health.yml` | daily, by hand | dependencies resolve from the lockfiles, cargo audit, cargo deny, npm audit, the CLI builds and a small transfer is byte-identical. Fails loudly | none |
 | `reproducible.yml` | push to main, weekly, by hand | builds the CLI twice in different folders and compares the hashes (optionally the app binary too) | none |
 | `release-signing-test.yml` | changes to the release scripts, by hand | signs and verifies a stand-in release with throwaway minisign keys made at run time; tampering, a wrong key and a wrong password must be caught | none |
-| `release.yml` | a pushed `v*` tag, or by hand for an existing tag | gate, build installers on three systems, checksums, signature, **draft** release | `MINISIGN_SECRET_KEY`, `MINISIGN_PASSWORD` (only in the `sign` job, environment `release`) |
+| `release.yml` | a pushed `v*` tag (to retry: *Re-run all jobs* on that run) | gate, build installers on three systems, checksums, signature, **draft** release | `MINISIGN_SECRET_KEY`, `MINISIGN_PASSWORD` (only in the `sign` job, environment `release`) |
 
 Reusable logic is in `.github/scripts/*.sh` (shellcheck-clean). The end-to-end driver is `e2e/run.mjs`.
 
@@ -23,7 +23,8 @@ Reusable logic is in `.github/scripts/*.sh` (shellcheck-clean). The end-to-end d
 2. Make sure `ci.yml` and `e2e.yml` are green on the exact commit on `main`, and the independent security
    review of the changes since the last release is done.
 3. Tag it: `v0.2.0-1` for a beta (a number after the dash: Windows `.msi` allows nothing else), `v0.2.0`
-   for stable. Push the tag. (Or run *Actions > Release (draft only)* with the tag.)
+   for stable. Push the tag. (To retry a failed run, use *Re-run all jobs* on the tag's run; the workflow
+   cannot be started by hand, so it never builds a ref other than the pushed tag.)
 4. The gate refuses unless the tag's commit is on `main`, its `release.yml` is `main`'s own, `ci.yml`
    and `e2e.yml` passed on it, the
    versions in `tauri.conf.json`, `package.json` and `Cargo.toml` equal the tag's, and

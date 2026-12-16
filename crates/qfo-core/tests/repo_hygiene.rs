@@ -104,3 +104,71 @@ fn no_literal_bidi_control_characters_in_the_repository() {
         hits.join("\n")
     );
 }
+
+fn workflow(name: &str) -> String {
+    fs::read_to_string(repo_root().join(".github/workflows").join(name))
+        .unwrap_or_else(|e| panic!("cannot read workflow {name}: {e}"))
+}
+
+/// Lines that are YAML, not comments.
+fn yaml_code_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+}
+
+#[test]
+fn release_workflow_builds_only_the_pushed_tag_without_caches() {
+    let release = workflow("release.yml");
+    let code: Vec<&str> = yaml_code_lines(&release).collect();
+    // Only a pushed tag starts it: no hand-started run for an arbitrary ref,
+    // and never a pull request trigger.
+    for banned in [
+        "workflow_dispatch",
+        "workflow_run:",
+        "pull_request",
+        "schedule:",
+    ] {
+        assert!(
+            !code.iter().any(|line| line.contains(banned)),
+            "release.yml must not trigger on {banned}"
+        );
+    }
+    // Every checkout is the run's own commit: no `ref:` from inputs or job outputs.
+    assert!(
+        !code
+            .iter()
+            .any(|line| line.trim_start().starts_with("ref:")),
+        "release.yml checks out only github.sha (no `ref:`)"
+    );
+    // No cache is read or written.
+    for line in &code {
+        let lower = line.to_ascii_lowercase();
+        assert!(
+            !(lower.contains("cache") && !lower.contains("cache-poisoning")),
+            "release.yml must use no cache: {line}"
+        );
+    }
+}
+
+#[test]
+fn no_workflow_runs_pull_request_code_with_secrets() {
+    let dir = repo_root().join(".github/workflows");
+    let mut count = 0;
+    for entry in fs::read_dir(&dir).expect("workflows folder").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !(name.ends_with(".yml") || name.ends_with(".yaml")) {
+            continue;
+        }
+        count += 1;
+        let text = workflow(&name);
+        assert!(
+            !yaml_code_lines(&text).any(|line| line.contains("pull_request_target")),
+            "{name} triggers on pull_request_target"
+        );
+        assert!(
+            !yaml_code_lines(&text).any(|line| line.contains("secrets: inherit")),
+            "{name} passes secrets: inherit"
+        );
+    }
+    assert!(count > 3, "found only {count} workflows");
+}
