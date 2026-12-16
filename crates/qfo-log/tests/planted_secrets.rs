@@ -26,12 +26,30 @@ impl Rng {
     }
 }
 
+const DEFAULT_SEED: u64 = 0x5eed_2026_0f9f;
+
+/// The seed from `QFO_SEED` (unset or empty: the fixed one); one that
+/// cannot be read fails the run instead of quietly using the default.
+fn parse_seed(value: Option<&str>) -> Result<u64, String> {
+    let s = value.unwrap_or_default().trim();
+    if s.is_empty() {
+        return Ok(DEFAULT_SEED);
+    }
+    s.parse::<u64>()
+        .map(|n| n.max(1))
+        .map_err(|_| format!("QFO_SEED={s:?} is not a whole number"))
+}
+
 fn seed() -> u64 {
-    std::env::var("QFO_SEED")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0x5eed_2026_0f9f)
-        .max(1)
+    let value = std::env::var("QFO_SEED").ok();
+    parse_seed(value.as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn an_unreadable_seed_fails_loudly() {
+    assert_eq!(parse_seed(None), Ok(DEFAULT_SEED));
+    assert_eq!(parse_seed(Some("7")), Ok(7));
+    assert!(parse_seed(Some("seven")).unwrap_err().contains("QFO_SEED"));
 }
 
 const LOWER: &[char] = &[
