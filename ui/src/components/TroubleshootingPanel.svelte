@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   // Settings > Troubleshooting: the live activity log. Every line arrives
   // scrubbed from the backend; Copy log shows the exact text first, and
   // only the backend writes it to the clipboard (QFO never reads it).
@@ -133,10 +134,10 @@
           <span class="sev {l.severity}">{l.severity === "warning" ? "WARN" : l.severity.toUpperCase()}</span>
           <div class="msg">
             {#if l.code}<span class="code mono">{l.code}</span>{/if}{#each placeholders(l.text) as p, i (i)}{#if p.ph}<span
-                  class="ph mono">{p.text}</span
-                >{:else}{p.text}{/if}{/each}
+                  class="ph mono">{safeText(p.text)}</span
+                >{:else}{safeText(p.text)}{/if}{/each}
             {#if l.fix}
-              <div class="fix"><Icon name="arrow-right" size={14} />{l.fix}</div>
+              <div class="fix"><Icon name="arrow-right" size={14} />{safeText(l.fix)}</div>
             {/if}
           </div>
         </div>

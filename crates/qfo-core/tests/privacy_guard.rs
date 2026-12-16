@@ -893,6 +893,55 @@ fn package_lock_has_no_tracking_or_http_libraries() {
     );
 }
 
+/// The end-to-end UI tests (`e2e/`) are test tools, not app code, so the
+/// source scans above leave them out. They drive the app through
+/// tauri-driver with Node's built-in `fetch`, which needs no npm package;
+/// this keeps them to that: every URL in them is on this computer
+/// (127.0.0.1), and the app's own interface never imports them.
+#[test]
+fn e2e_tests_only_talk_to_this_computer() {
+    let dir = repo_root().join("e2e");
+    let mut files = Vec::new();
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).unwrap_or_else(|e| panic!("cannot list {}: {e}", d.display()))
+        {
+            let p = entry.expect("dir entry").path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("mjs") {
+                files.push(p);
+            }
+        }
+    }
+    assert!(files.len() >= 3, "e2e test files not found: {files:?}");
+    let mut bad = Vec::new();
+    for f in &files {
+        let text = fs::read_to_string(f).expect("read e2e file");
+        for (i, line) in text.lines().enumerate() {
+            for scheme in ["http://", "https://", "ws://", "wss://"] {
+                for (at, _) in line.match_indices(scheme) {
+                    if !line[at..].starts_with("http://127.0.0.1") {
+                        bad.push(format!("{}:{}", f.display(), i + 1));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "e2e tests reach beyond this computer: {bad:?}"
+    );
+    for f in own_ui_sources() {
+        let text = fs::read_to_string(&f).expect("read ui source");
+        assert!(
+            !text.contains("e2e/"),
+            "{} imports the e2e tests",
+            f.display()
+        );
+    }
+}
+
 #[test]
 fn no_banned_direct_dependencies() {
     let found = banned_direct_deps(&read("Cargo.lock"));

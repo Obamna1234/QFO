@@ -100,6 +100,13 @@ Add `--json` for machine-readable output.
 | `src-tauri` | Desktop app shell (Tauri 2; package and binary `qfo-app`, shown as QFO) |
 | `ui` | Interface (Svelte 5 + TypeScript + Vite) |
 
+## Testing
+
+[TESTING.md](TESTING.md) records how QFO was tested and hardened before release: test
+counts, the CI matrix, the security and fuzz testing, "difficult user" testing, what is still
+waiting for a real phone, and the release gate. The security review is in
+[docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md).
+
 ## Security
 
 See [SECURITY.md](SECURITY.md) for how to report a vulnerability privately.

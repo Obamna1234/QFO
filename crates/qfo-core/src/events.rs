@@ -93,6 +93,10 @@ pub enum Event {
         index: usize,
         name: String,
         reason: Msg,
+        /// The same file (copied by an earlier transfer, unchanged) is
+        /// already there: nothing was written and nothing is missing.
+        /// Otherwise a different file has the name and was left alone.
+        identical: bool,
     },
     Paused,
     Resumed,
@@ -113,8 +117,16 @@ pub enum Event {
         code: ErrorCode,
         message: Msg,
     },
+    /// The end of a run, with what happened to the plan's files (C2-L4):
+    /// each is counted once.
     TransferFinished {
+        /// Copied (and verified) by this run.
         copied: usize,
+        /// Already there, identical, from an earlier transfer.
+        already_there: usize,
+        /// Finished by the run that was stopped before this one resumed it.
+        done_before: usize,
+        /// Left alone: a different file has its name.
         skipped: usize,
         bytes: u64,
     },

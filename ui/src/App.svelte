@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "./lib/display";
   import { onMount } from "svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import ArrangeView from "./components/ArrangeView.svelte";
@@ -40,12 +41,17 @@
       }),
       events.closeRequested(() => (app.closeAsk = true)),
     ];
-    void app.run(async () => {
-      await app.queue.apply(await api.queueState());
-      app.volumes = await api.listVolumes();
-      app.destination = await api.destination();
+    void (async () => {
+      await app.run(async () => {
+        await app.queue.apply(await api.queueState());
+        app.volumes = await api.listVolumes();
+        app.destination = await api.destination();
+        // After the window's content was reloaded, a transfer may be running.
+        await app.restoreTransfer();
+      });
+      // Always asked, so "Restoring your queue…" always ends (C2-M1).
       await app.restoreSession();
-    });
+    })();
     return () => {
       mq?.removeEventListener("change", onScheme);
       for (const s of subs) void s.then((un) => un());
@@ -98,8 +104,8 @@
   <div class="toast err" role="alert">
     <Icon name="err" size={18} />
     <div>
-      <b><span class="mono">{app.error.code}</span> {app.error.message}</b>
-      {#if app.error.fix}<small>{app.error.fix}</small>{/if}
+      <b><span class="mono">{app.error.code}</span> {safeText(app.error.message)}</b>
+      {#if app.error.fix}<small>{safeText(app.error.fix)}</small>{/if}
       {#if !(app.view === "settings" && app.settings === "troubleshooting")}
         <button type="button" class="link" onclick={() => app.openTroubleshooting()}>Open Troubleshooting</button>
       {/if}
@@ -108,7 +114,7 @@
   </div>
 {/if}
 
-<div class="sr-only" role="status" aria-live="polite">{app.status}</div>
+<div class="sr-only" role="status" aria-live="polite">{safeText(app.status)}</div>
 
 {#if app.dialogOpen}
   <TransferDialog onClose={() => (app.dialogOpen = false)} />

@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { safeText } from "../lib/display";
+  import { onMount, tick, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
-  import { api, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
-  import { bytes, clock, eta, plural, playlistFile, splitPrefix, transferSeconds } from "../lib/format";
+  import { api, asError, type CmdError, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
+  import { bytes, eta, plural, playlistFile, previewDates, splitPrefix, transferSeconds } from "../lib/format";
   import { isPlugged, volumeIcon } from "../lib/devices";
+  import { mixWarnings } from "../lib/transfer";
 
   let { onClose }: { onClose: () => void } = $props();
 
@@ -14,8 +16,12 @@
   let playlist = $state(last?.playlist ?? true);
   let verify = $state(last?.verify ?? true);
   let conflict = $state<Conflict>(last?.conflict ?? "keep_both");
-  let replaceEarlier = $state(last?.replace_earlier ?? false);
+  // On by default: earlier files left in the folder are mixed into the new
+  // order by players (C1-M4).
+  let replaceEarlier = $state(true);
   let plan = $state.raw<PlanSummary | null>(null);
+  /** The check itself was refused (e.g. a queued file is no longer the one added): shown here (C1-L5). */
+  let planError = $state.raw<CmdError | null>(null);
   let planning = $state(false);
   let starting = $state(false);
   let prefixExamples = $state.raw<string[]>([]);
@@ -28,15 +34,23 @@
     playlist,
     verify,
     conflict,
-    replace_earlier: replaceEarlier && verify,
+    replace_earlier: replaceEarlier && verify && (plan?.earlier_files ?? 0) > 0,
   });
 
   async function refresh() {
     const mine = ++seq;
     planning = true;
-    const p = await app.run(() => api.planTransfer(request));
+    let p: PlanSummary | null = null;
+    let failed: CmdError | null = null;
+    try {
+      p = await api.planTransfer(request);
+    } catch (e) {
+      failed = asError(e);
+    }
     if (mine !== seq) return;
     planning = false;
+    planError = failed;
+    if (failed) plan = null;
     if (p) {
       plan = p;
       if (p.examples.length && method !== "sequential_timestamps") prefixExamples = p.examples;
@@ -52,7 +66,9 @@
       first = false;
       return;
     }
-    void refresh();
+    // Only these two re-check. refresh() reads `request`, which follows the
+    // plan (earlier_files): tracked, every answer would ask again, forever.
+    untrack(() => void refresh());
   });
 
   onMount(() => {
@@ -80,12 +96,28 @@
     if (ok) onClose();
   }
 
-  function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape") {
+  /** Esc closes the dialog wherever the focus is (it may have left the dialog, C1-L5). */
+  function onWindowKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && !e.defaultPrevented) {
       e.preventDefault();
       onClose();
-      return;
     }
+  }
+
+  /** Takes the track the refused check named out of the queue, then checks again. */
+  async function removeNamed() {
+    const id = planError?.index != null ? app.queue.order[planError.index] : undefined;
+    if (id === undefined) return;
+    await app.removeTracks([id]);
+    await refresh();
+  }
+
+  async function removeMissing() {
+    await app.removeMissingFromQueue();
+    await refresh();
+  }
+
+  function onKey(e: KeyboardEvent) {
     if (e.key !== "Tab" || !dialog) return;
     // Keep focus inside the dialog.
     const f = Array.from(
@@ -137,17 +169,15 @@
     { id: "replace", label: "Replace" },
   ];
 
-  const dates = $derived.by(() => {
-    const step = (plan?.step_secs ?? 1) * 1000;
-    const n = plan?.tracks ?? 0;
-    const base = new Date(Math.floor((Date.now() - n * step) / 2000) * 2000);
-    return [0, 1, 2].map((i) => clock(new Date(base.getTime() + i * step)));
-  });
+  const dates = $derived(plan ? previewDates(plan.first_date_secs, plan.step_secs) : []);
   const stepText = $derived((plan?.step_secs ?? 1) === 1 ? "one second apart" : `${plan?.step_secs} seconds apart`);
   const tracks = $derived(plan?.tracks ?? app.queue.order.length);
-  const destName = $derived(plan?.destination.volume_name ?? app.destination?.volume_name ?? "the destination");
+  const destName = $derived(safeText(plan?.destination.volume_name ?? app.destination?.volume_name) || "the destination");
   const errors = $derived(plan?.issues.filter((i) => i.severity === "error") ?? []);
-  const warnings = $derived(plan?.issues.filter((i) => i.severity === "warning" && i.code !== "QFO-E117") ?? []);
+  const warnings = $derived([
+    ...(plan ? mixWarnings(plan, replaceEarlier && verify) : []),
+    ...(plan?.issues.filter((i) => i.severity === "warning" && i.code !== "QFO-E117") ?? []),
+  ]);
   const canStart = $derived(!!plan && !plan.blocked && plan.fits && !planning && !starting);
   const estimate = $derived.by(() => {
     if (!plan) return "";
@@ -157,6 +187,8 @@
     return `${eta(secs)} ${removable ? "over USB" : "on this computer"}`;
   });
 </script>
+
+<svelte:window onkeydown={onWindowKey} />
 
 <div class="scrim">
   <div
@@ -203,12 +235,12 @@
               <span class="radio" class:on aria-hidden="true"></span>
               <div>
                 <b id="m-{m.id}"
-                  >{m.title}
+                  >{safeText(m.title)}
                   {#if plan?.recommended === m.id}<span class="tag"
                       ><Icon name="check" size={12} stroke={2.2} />Recommended for this device</span
                     >{/if}</b
                 >
-                <p id="md-{m.id}">{m.text}</p>
+                <p id="md-{m.id}">{safeText(m.text)}</p>
                 {#if m.id !== "sequential_timestamps" && prefixExamples.length}
                   <div class="eg" aria-label="Example names">
                     {#each prefixExamples as ex (ex)}
@@ -221,7 +253,8 @@
                   <div class="works">
                     <Icon name="info" size={14} />Some apps sort by name, not date. Those will ignore this.
                   </div>
-                {:else if m.id === "both"}
+                {:else if m.id === "both" && dates.length}
+                  <!-- Only when the dates are known: the check ran and was not refused (C1-L8). -->
                   <div class="works">
                     <Icon name="clock" size={14} />Dated {dates.join(", ")} and so on ({stepText})
                   </div>
@@ -238,7 +271,7 @@
             <Icon name={volumeIcon(plan?.destination.volume_kind ?? null)} size={14} />
             <span class="fname"
               >{destName}{#if plan?.destination.folder}{" "}<em aria-hidden="true">›</em>
-                {plan.destination.folder}{/if}</span
+                {safeText(plan.destination.folder)}{/if}</span
             >
             <button type="button" class="btn ghost" onclick={changeFolder} disabled={app.picking}>Change</button>
           </div>
@@ -353,12 +386,28 @@
             {/if}
           </dl>
         </div>
+        {#if planError}
+          <ul class="issues" aria-label="The check was refused">
+            <li class="err" role="alert">
+              <Icon name="err" size={14} />
+              <span
+                ><b class="mono">{planError.code}</b> {safeText(planError.message)}<small>{safeText(planError.fix)}</small>
+                {#if planError.index != null}
+                  <button type="button" class="btn" onclick={removeNamed}>Remove from queue</button>
+                {/if}
+              </span>
+            </li>
+          </ul>
+        {/if}
+        {#if errors.some((i) => i.code === "QFO-E101")}
+          <button type="button" class="btn" onclick={removeMissing}>Remove missing files from the queue</button>
+        {/if}
         {#if errors.length || warnings.length}
           <ul class="issues" aria-label="Problems found">
             {#each [...errors, ...warnings].slice(0, 4) as i, n (n)}
               <li class:err={i.severity === "error"}>
                 <Icon name={i.severity === "error" ? "err" : "warn"} size={14} />
-                <span><b class="mono">{i.code}</b> {i.message}<small>{i.fix}</small></span>
+                <span><b class="mono">{i.code}</b> {safeText(i.message)}<small>{safeText(i.fix)}</small></span>
               </li>
             {/each}
           </ul>

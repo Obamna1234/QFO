@@ -110,7 +110,19 @@ fn full_pipeline() {
 
     let o = qfo(&["verify", "--journal-dir", s(&journal)]);
     assert!(o.status.success());
-    assert!(String::from_utf8_lossy(&o.stdout).contains("OK"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("OK: contents and order match"));
+
+    // C1-M4: another audio file in the folder is mixed in by players, so
+    // verify no longer reports an unqualified match.
+    fs::write(dest.join("zz other.wav"), b"x").unwrap();
+    let o = qfo(&["verify", "--journal-dir", s(&journal)]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{text}");
+    assert!(
+        text.contains("but 1 other audio file(s) in this folder are mixed in"),
+        "{text}"
+    );
+    fs::remove_file(dest.join("zz other.wav")).unwrap();
 
     // Tamper with a file: verify now fails with exit code 1.
     fs::write(dest.join(&names[1]), b"changed").unwrap();
@@ -157,6 +169,38 @@ fn errors_have_codes_and_usage_errors_exit_2() {
     let o = qfo(&["plan", s(&q), "--dest", s(t.path())]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("QFO-E114"));
     assert!(qfo(&["--version"]).status.success());
+}
+
+/// C1 note: a usage error shows that command's usage first; "--opt=value"
+/// works; scanning a missing folder fails (exit 1) instead of exiting 0.
+#[test]
+fn usage_errors_name_the_command_and_missing_scan_roots_fail() {
+    let t = tempfile::tempdir().unwrap();
+    let q = t.path().join("q.json");
+    let o = qfo(&["transfer", s(&q), "--dest", s(t.path())]);
+    assert_eq!(o.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&o.stderr);
+    assert!(text.starts_with("qfo: --journal-dir is required\n\nUsage:\n  qfo transfer <queue.json> --dest <folder> --journal-dir <folder>"), "{text}");
+    assert!(
+        !text.contains("qfo scan"),
+        "only the transfer usage: {text}"
+    );
+
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.wav"), WAV).unwrap();
+    let out = t.path().join("scan.json");
+    let o = qfo(&["scan", s(&src), &format!("--out={}", s(&out))]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(out.exists(), "--out=value is accepted");
+
+    let o = qfo(&["scan", s(&t.path().join("no such folder"))]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("cannot be used"));
+    // A missing one among good ones fails too; the good ones are still listed.
+    let o = qfo(&["scan", s(&src), s(&t.path().join("gone"))]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("1 audio file(s) found"));
 }
 
 /// L1: names from disk cannot inject terminal escapes or forge output lines.
@@ -212,4 +256,19 @@ fn closed_output_pipe_is_not_a_panic() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(o.status.code().is_some(), "killed by a signal");
+}
+
+/// `qfo transfer --help` prints the command's usage and succeeds.
+#[test]
+fn command_help_is_shown() {
+    let o = qfo(&["transfer", "--help"]);
+    assert!(o.status.success(), "{o:?}");
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        text.contains("qfo transfer <queue.json> --dest <folder> --journal-dir <folder>"),
+        "{text}"
+    );
+    assert!(!text.contains("unknown option"), "{text}");
+    let o = qfo(&["frobnicate", "--help"]);
+    assert_eq!(o.status.code(), Some(2));
 }

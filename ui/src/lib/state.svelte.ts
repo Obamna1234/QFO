@@ -1,6 +1,7 @@
 // App state. The backend owns the queue; this keeps the order, a cache of
 // display rows by id, the selection and the transfer's progress.
 
+import { safeText } from "./display";
 import {
   api,
   asError,
@@ -19,14 +20,21 @@ import {
 import * as sel from "./selection";
 import { stepTarget } from "./reorder";
 import { plural } from "./format";
-import { isActive, type Phase } from "./transfer";
+import { finishedTitle, isActive, type Phase } from "./transfer";
 import { ALL_CHIPS, type Chips } from "./logview";
 
 export type View = "arrange" | "transfers" | "settings";
 export type SettingsSection = "general" | "appearance" | "transfers" | "troubleshooting" | "about";
 export type ThemeChoice = "system" | "light" | "dark";
 
-const ROW_CHUNK = 20_000;
+/**
+ * Rows kept in the interface at most. Rows are fetched for what is on
+ * screen (and a margin), never for the whole queue: a 10,000-track queue
+ * held every row and pushed the web process's memory up (finding C1-M3).
+ */
+export const MAX_CACHED_ROWS = 1_500;
+/** The most rows fetched in one call. */
+const ROW_CHUNK = 500;
 
 export class QueueStore {
   name = $state("New queue");
@@ -37,7 +45,9 @@ export class QueueStore {
   totalMs = $state(0);
   /** Bumped when rows arrive, so views re-read the (non-reactive) cache. */
   rowsVersion = $state(0);
+  /** Display rows by id: only those recently shown (see {@link ensureRows}). */
   rows = new Map<number, Row>();
+  private fetching = new Set<number>();
   selection = $state.raw<sel.Selection>(sel.empty());
   /** The focused row, as an index into `shown`. */
   focus = $state(0);
@@ -62,12 +72,7 @@ export class QueueStore {
     this.totalMs = s.total_ms;
     const present = new Set(s.order);
     this.selection = sel.prune(this.selection, present);
-    const missing = s.order.filter((id) => !this.rows.has(id));
-    for (let i = 0; i < missing.length; i += ROW_CHUNK) {
-      const rows = await api.queueRows(missing.slice(i, i + ROW_CHUNK));
-      for (const r of rows) this.rows.set(r.id, r);
-      this.rowsVersion++;
-    }
+    for (const id of this.rows.keys()) if (!present.has(id)) this.rows.delete(id);
     if (this.query.trim()) await this.search(this.query);
     this.focus = Math.max(0, Math.min(this.focus, this.shown.length - 1));
   }
@@ -81,6 +86,43 @@ export class QueueStore {
     const ids = await api.queueSearch(q);
     // A newer search may have started meanwhile.
     if (this.query === q) this.filtered = ids;
+  }
+
+  /**
+   * Fetches the rows of `ids` that are not cached yet (the table asks for
+   * the rows on screen). The cache keeps the most recently used rows.
+   */
+  async ensureRows(ids: readonly number[]): Promise<void> {
+    const missing: number[] = [];
+    for (const id of ids) {
+      const r = this.rows.get(id);
+      if (r) {
+        // Most recently used last, so the oldest go first.
+        this.rows.delete(id);
+        this.rows.set(id, r);
+      } else if (!this.fetching.has(id)) {
+        missing.push(id);
+      }
+    }
+    for (let i = 0; i < missing.length; i += ROW_CHUNK) {
+      const part = missing.slice(i, i + ROW_CHUNK);
+      for (const id of part) this.fetching.add(id);
+      try {
+        const rows = await api.queueRows(part);
+        for (const r of rows) this.rows.set(r.id, r);
+      } finally {
+        for (const id of part) this.fetching.delete(id);
+      }
+    }
+    const keep = Math.max(MAX_CACHED_ROWS, ids.length);
+    if (this.rows.size > keep) {
+      let drop = this.rows.size - keep;
+      for (const id of this.rows.keys()) {
+        if (drop-- <= 0) break;
+        this.rows.delete(id);
+      }
+    }
+    if (missing.length) this.rowsVersion++;
   }
 
   /** The selected tracks an action applies to (only shown ones while searching). */
@@ -100,7 +142,10 @@ export interface ProgressState {
   speed: number;
   copied: number;
   verified: number;
+  /** Left alone: a different file has the name (a problem). */
   skipped: number;
+  /** Already there, identical: nothing to do (not a problem, C2-L4). */
+  alreadyThere: number;
   playlistDone: boolean;
   readBack: "wait" | "run" | "done" | "fail";
   end: TransferEnd | null;
@@ -120,6 +165,7 @@ function idleProgress(): ProgressState {
     copied: 0,
     verified: 0,
     skipped: 0,
+    alreadyThere: 0,
     playlistDone: false,
     readBack: "wait",
     end: null,
@@ -177,7 +223,8 @@ export class AppState {
   announce(text: string): void {
     // Re-setting the same text must still be announced.
     this.status = "";
-    queueMicrotask(() => (this.status = text));
+    const shown = safeText(text);
+    queueMicrotask(() => (this.status = shown));
   }
 
   async run<T>(f: () => Promise<T>): Promise<T | undefined> {
@@ -199,8 +246,22 @@ export class AppState {
    */
   picking = $state(false);
 
+  /**
+   * The last session is still being restored (finding C2-M1). The window
+   * says so instead of showing an empty Welcome page, and actions that
+   * change the queue or the destination wait until it is done (the backend
+   * makes such a change wait for the restore as well).
+   */
+  restoring = $state(true);
+
+  /** True (and says why) while the session is being restored. */
+  private stillRestoring(): boolean {
+    if (this.restoring) this.announce("Still restoring your queue. One moment.");
+    return this.restoring;
+  }
+
   private async pick<T>(f: () => Promise<T>): Promise<T | undefined> {
-    if (this.picking) return undefined;
+    if (this.picking || this.stillRestoring()) return undefined;
     this.picking = true;
     try {
       return await this.run(f);
@@ -230,6 +291,7 @@ export class AppState {
    * added (source) or a folder was chosen (destination).
    */
   openPhone(mode: "source" | "destination", volumeId: string): Promise<boolean> {
+    if (this.stillRestoring()) return Promise.resolve(false);
     if (this.picking) return Promise.resolve(false);
     const v = this.volumes.find((x) => x.id === volumeId);
     if (v?.problem) {
@@ -302,8 +364,25 @@ export class AppState {
   }
 
   async op(f: () => Promise<QueueState>): Promise<void> {
+    if (this.stillRestoring()) return;
     const s = await this.run(f);
     if (s) await this.queue.apply(s);
+  }
+
+  /** Takes these tracks out of the queue (undoable). */
+  async removeTracks(ids: number[]): Promise<void> {
+    await this.op(() => api.queueRemove(ids));
+    this.announce(`${plural(ids.length, "track")} removed from the queue`);
+  }
+
+  /** Takes every track whose file is missing or unusable out of the queue (undoable). */
+  async removeMissingFromQueue(): Promise<number> {
+    if (this.stillRestoring()) return 0;
+    const r = await this.run(api.removeUnavailable);
+    if (!r) return 0;
+    await this.queue.apply(r.state);
+    this.announce(`${plural(r.removed, "missing file")} removed from the queue`);
+    return r.removed;
   }
 
   undo = () => this.op(api.queueUndo);
@@ -381,19 +460,58 @@ export class AppState {
 
   // ---------------------------------------------------------------- session
 
-  /** Restores the last session's queue and destination at start-up. */
+  /**
+   * Restores the last session's queue and destination at start-up. The
+   * backend hands it over once (after a reload of the window: nothing), as
+   * it is now; until then `restoring` is set (C2-M1).
+   */
   async restoreSession(): Promise<void> {
-    if (this.queue.order.length || this.destination) return;
-    const s = await this.run(api.restoreSession);
-    if (!s) return;
-    await this.queue.apply(s.state);
-    this.destination = s.destination;
-    this.lastRequest = s.request;
-    this.unfinished = s.unfinished;
-    if (s.unfinished) {
-      const left = s.unfinished.total - s.unfinished.done;
-      this.announce(`An unfinished transfer can be resumed: ${plural(left, "track")} left`);
+    try {
+      const s = await this.run(api.restoreSession);
+      if (!s) return;
+      await this.queue.apply(s.state);
+      this.destination = s.destination;
+      this.lastRequest = s.request;
+      this.unfinished = s.unfinished;
+      if (s.unfinished) {
+        const left = s.unfinished.total - s.unfinished.done;
+        this.announce(`An unfinished transfer can be resumed: ${plural(left, "track")} left`);
+      } else if (s.state.order.length) {
+        this.announce(`Restored your queue: ${plural(s.state.order.length, "track")}`);
+      }
+    } finally {
+      this.restoring = false;
     }
+  }
+
+  /**
+   * Shows the backend's last transfer again: after the window's content was
+   * reloaded (its web process stopped, finding C1-M3), a running transfer
+   * can be seen, paused and cancelled, and an ended one shows its result.
+   */
+  async restoreTransfer(): Promise<void> {
+    const s = await this.run(api.transferSnapshot);
+    if (!s) return;
+    this.transferInfo = s.info;
+    this.lastRequest = s.request;
+    this.unfinished = null;
+    this.progress = {
+      ...idleProgress(),
+      phase: s.paused ? "paused" : "running",
+      request: s.request,
+      index: s.index ?? -1,
+      bytesDone: s.bytes_done,
+      bytesTotal: s.bytes_total,
+      copied: s.copied,
+      verified: s.verified,
+      skipped: s.skipped,
+      alreadyThere: s.already_there,
+      playlistDone: s.playlist_done,
+      readBack: s.read_back_started ? "run" : "wait",
+      queueName: this.queue.name,
+    };
+    if (s.end) this.onTransferEnd(s.end);
+    this.view = "transfers";
   }
 
   async resumeSession(): Promise<void> {
@@ -422,10 +540,59 @@ export class AppState {
   async retryTransfer(): Promise<void> {
     const before = this.progress;
     const req = before.request;
-    const info = await this.run(api.retryTransfer);
+    let info: StartInfo;
+    try {
+      this.error = null;
+      info = await api.retryTransfer();
+    } catch (e) {
+      this.transferFailed(asError(e));
+      return;
+    }
     // Until the backend says how much is in place, keep what was shown:
     // a resumed transfer never jumps back to 0 (finding Q8).
     if (info && req) this.beginProgress(info, req, before);
+  }
+
+  /**
+   * Resuming a stopped transfer failed: the transfer screen shows this
+   * newest error, never the one from before (finding C1-M2).
+   */
+  private transferFailed(e: CmdError): void {
+    const p = this.progress;
+    if (isActive(p.phase) || p.phase === "idle") {
+      this.fail(e);
+      return;
+    }
+    p.end = { outcome: "failed", copied: 0, already_there: 0, done_before: 0, skipped: 0, bytes: 0, verify: null, ...p.end, error: e };
+    p.phase = "failed";
+    this.announce(`Transfer stopped: ${e.message}`);
+  }
+
+  /** "Skip this file": takes it out of the queue, then goes on (C1-M2). */
+  async skipFile(index: number): Promise<void> {
+    try {
+      await this.queue.apply(await api.skipTransferFile(index));
+    } catch (e) {
+      this.transferFailed(asError(e));
+      return;
+    }
+    this.announce(`File ${index + 1} skipped`);
+    await this.retryTransfer();
+  }
+
+  /** "Remove missing files from the queue", then go on (C1-M2). */
+  async removeUnavailable(): Promise<void> {
+    let removed: number;
+    try {
+      const r = await api.removeUnavailable();
+      await this.queue.apply(r.state);
+      removed = r.removed;
+    } catch (e) {
+      this.transferFailed(asError(e));
+      return;
+    }
+    this.announce(`${plural(removed, "missing file")} removed from the queue`);
+    await this.retryTransfer();
   }
 
   /** A transfer is running or paused: Transfer stays disabled (finding Q9). */
@@ -448,6 +615,9 @@ export class AppState {
     };
     this.view = "transfers";
     this.announce(`Transfer started: ${plural(info.files.length, "track")}`);
+    const early = this.earlyEnds.get(info.run);
+    this.earlyEnds.clear();
+    if (early) this.onTransferEnd(early);
   }
 
   // The phase changes only when the backend reports it ("paused",
@@ -468,6 +638,7 @@ export class AppState {
   dismissTransfer(): void {
     this.progress = idleProgress();
     this.transferInfo = null;
+    void this.run(api.dismissTransfer);
   }
 
   onTransferEvent(e: TransferEvent): void {
@@ -497,7 +668,8 @@ export class AppState {
         if (e.verified) p.verified = Math.max(p.verified, e.index + 1);
         break;
       case "file_skipped":
-        p.skipped++;
+        if (e.identical) p.alreadyThere++;
+        else p.skipped++;
         p.copied = Math.max(p.copied, e.index + 1);
         break;
       case "paused":
@@ -521,7 +693,18 @@ export class AppState {
     }
   }
 
+  /** End events of runs whose start has not been reported yet (C1-M1). */
+  private earlyEnds = new Map<number | undefined, TransferEnd>();
+
   onTransferEnd(e: TransferEnd): void {
+    // A run can end (a second QFO holds the destination, the drive is gone)
+    // before its start command has answered: keep the end for it, or the
+    // screen would show "Sending… 0%" forever (finding C1-M1).
+    if (!this.transferInfo || e.run !== this.transferInfo.run) {
+      this.earlyEnds.set(e.run, e);
+      if (this.earlyEnds.size > 4) this.earlyEnds.delete(this.earlyEnds.keys().next().value);
+      return;
+    }
     const p = this.progress;
     p.end = e;
     p.phase = e.outcome;
@@ -529,11 +712,7 @@ export class AppState {
       p.copied = this.transferInfo?.files.length ?? p.copied;
       p.bytesDone = p.bytesTotal;
       p.readBack = e.verify ? (e.verify.ok ? "done" : "fail") : "wait";
-      this.announce(
-        e.verify?.ok
-          ? `Done. ${plural(p.copied, "track")} copied and verified in order.`
-          : `Done. ${plural(p.copied, "track")} copied.`,
-      );
+      this.announce(`Done. ${finishedTitle(p.copied, e.verify, e)}.`);
     } else if (e.outcome === "failed") {
       this.announce(`Transfer stopped: ${e.error?.message ?? "an error"}`);
     } else {

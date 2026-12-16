@@ -26,8 +26,8 @@ use qfo_devices::{volume_for, Volume, VolumeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Sends a named event with a JSON payload to the interface.
@@ -97,6 +97,9 @@ struct Inner {
     phone_tokens: HashMap<String, PhonePath>,
     dest: Option<PathBuf>,
     last_request: Option<TransferRequest>,
+    /// The tracks of the last transfer started (or refused by its check),
+    /// in its order: what the file index of its error refers to.
+    transfer_tracks: Vec<TrackId>,
 }
 
 /// The file in the app's data folder holding this installation's salt for
@@ -182,6 +185,30 @@ impl Inner {
     }
 }
 
+/// Where restoring the last session is (finding C2-M1).
+#[derive(Default)]
+enum RestorePhase {
+    /// No session is kept (no session folder).
+    #[default]
+    NotKept,
+    /// A session may be waiting on disk; nothing has been restored yet.
+    Pending,
+    /// Being restored (a big queue takes a while).
+    Running,
+    /// Restored; the result waits for the interface to take it, once.
+    Done(Option<SessionDto>),
+}
+
+/// Restoring the session comes before anything that changes the queue or
+/// the destination: such a change waits for the restore and then applies
+/// on top of it, so a click during start-up cannot make QFO drop the saved
+/// queue, and the session on disk is never overwritten before it was read.
+#[derive(Default)]
+struct RestoreGate {
+    phase: Mutex<RestorePhase>,
+    changed: Condvar,
+}
+
 /// The app. Shared between commands and background threads.
 pub struct App {
     inner: Mutex<Inner>,
@@ -191,6 +218,10 @@ pub struct App {
     session_dir: Option<PathBuf>,
     engine: TransferEngine,
     busy: AtomicBool,
+    /// The number of the last run started.
+    runs: AtomicU64,
+    /// Where the last run is, for an interface that reloads (C1-M3).
+    snapshot: Mutex<Option<TransferSnapshot>>,
     /// A file dialog is open (or its choice is being added): another one
     /// is not opened on top (finding Q10).
     picking: Arc<AtomicBool>,
@@ -210,6 +241,14 @@ pub struct App {
     phone_dest_confirmed: AtomicBool,
     /// The activity log (in memory only; scrubbed before it is shown).
     log: Arc<qfo_log::Log>,
+    /// Restoring the last session (C2-M1).
+    restore: RestoreGate,
+    /// The plan the Transfer dialog last showed and the time its date
+    /// preview was computed from (C1-L8).
+    planned_at: Mutex<Option<(String, std::time::SystemTime)>>,
+    /// Files the user skipped ("Skip this file") since the transfer was
+    /// started from the Transfer dialog, for its summary (C2-L4).
+    user_skipped: AtomicUsize,
 }
 
 /// Where a transfer reads from and writes to.
@@ -222,30 +261,41 @@ fn to_value<T: Serialize>(v: &T) -> serde_json::Value {
     serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
 }
 
+/// The longest text shown in one cell of a row.
+const ROW_TEXT_MAX: usize = 500;
+
+/// Display text: one line, without bidirectional controls or zero-width
+/// characters, which could make a tag or a name read differently from what
+/// it is (`\u{202E}gnp.exe` showing as "exe.png", finding C1-L6).
+fn shown(s: &str) -> String {
+    clean_line(s, ROW_TEXT_MAX)
+}
+
 fn row(t: &qfo_core::queue::Track, volumes: &[Volume]) -> Row {
     let file = t.file_name();
     let tg = &t.tags;
     let vol = volume_for(&t.path, volumes);
     Row {
         id: t.id.0,
-        title: tg.title.clone().unwrap_or_else(|| {
+        title: shown(&tg.title.clone().unwrap_or_else(|| {
             Path::new(&file)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| file.clone())
-        }),
-        artist: tg
-            .artist
-            .clone()
-            .or_else(|| tg.album_artist.clone())
-            .unwrap_or_default(),
-        album: tg.album.clone().unwrap_or_default(),
+        })),
+        artist: shown(
+            tg.artist
+                .as_deref()
+                .or(tg.album_artist.as_deref())
+                .unwrap_or_default(),
+        ),
+        album: shown(tg.album.as_deref().unwrap_or_default()),
         disc: tg.disc,
         track: tg.track,
         duration_ms: tg.duration_ms,
         size: t.size,
-        file,
-        source: vol.map(|v| v.name.clone()),
+        file: shown(&file),
+        source: vol.map(|v| shown(&v.name)),
         source_kind: vol.map(|v| v.kind),
     }
 }
@@ -296,14 +346,16 @@ fn destination_dto(dest: &Path, inner: &Inner) -> DestinationDto {
             volume_kind: Some(v.kind),
             folder: rel,
         },
+        // On no drive QFO lists (yet): still this computer, and the folder
+        // is named (cycle 2 nit: the folder name was missing).
         _ => DestinationDto {
             volume_id: None,
-            volume_name: dest
+            volume_name: "This computer".into(),
+            volume_kind: None,
+            folder: dest
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| dest.to_string_lossy().into_owned()),
-            volume_kind: None,
-            folder: String::new(),
         },
     }
 }
@@ -320,12 +372,15 @@ impl App {
                 phone_tokens: HashMap::new(),
                 dest: None,
                 last_request: None,
+                transfer_tracks: Vec::new(),
             }),
             emit,
             journal_dir,
             session_dir: None,
             engine: TransferEngine::new(),
             busy: AtomicBool::new(false),
+            runs: AtomicU64::new(0),
+            snapshot: Mutex::new(None),
             picking: Arc::default(),
             control: Mutex::new(None),
             places: None,
@@ -334,6 +389,9 @@ impl App {
             confirm: Arc::new(|_| false),
             phone_dest_confirmed: AtomicBool::new(false),
             log: Arc::new(qfo_log::Log::new(qfo_log::ScrubContext::from_env())),
+            restore: RestoreGate::default(),
+            user_skipped: AtomicUsize::new(0),
+            planned_at: Mutex::new(None),
         }
     }
 
@@ -521,7 +579,61 @@ impl App {
     /// runs of the app.
     pub fn with_session_dir(mut self, dir: PathBuf) -> Self {
         self.session_dir = Some(dir);
+        *self.restore_phase() = RestorePhase::Pending;
         self
+    }
+
+    fn restore_phase(&self) -> MutexGuard<'_, RestorePhase> {
+        self.restore.phase.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts restoring the last session in the background, at start-up,
+    /// before the interface can ask for anything (C2-M1).
+    pub fn start_restore(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        std::thread::spawn(move || me.ensure_restored());
+    }
+
+    /// Restores the last session now if that has not happened yet, or
+    /// waits for the restore in progress. Everything that changes the
+    /// queue or the destination calls this first (C2-M1).
+    fn ensure_restored(&self) {
+        let mut phase = self.restore_phase();
+        loop {
+            match *phase {
+                RestorePhase::Pending => break,
+                RestorePhase::Running => {
+                    phase = self
+                        .restore
+                        .changed
+                        .wait(phase)
+                        .unwrap_or_else(|p| p.into_inner());
+                }
+                RestorePhase::NotKept | RestorePhase::Done(_) => return,
+            }
+        }
+        *phase = RestorePhase::Running;
+        drop(phase);
+        /// Ends the restore even if reading the session panics, so that
+        /// nothing waits for it forever.
+        struct Finish<'a>(&'a App, Option<SessionDto>);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                *self.0.restore_phase() = RestorePhase::Done(self.1.take());
+                self.0.restore.changed.notify_all();
+            }
+        }
+        let mut finish = Finish(self, None);
+        finish.1 = self.restore_now();
+    }
+
+    /// The session has been read (or none is kept): saving it now cannot
+    /// overwrite a saved session that was never restored.
+    fn restore_finished(&self) -> bool {
+        matches!(
+            *self.restore_phase(),
+            RestorePhase::NotKept | RestorePhase::Done(_)
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -566,30 +678,35 @@ impl App {
     }
 
     pub fn move_items(&self, ids: &[u64], to: usize) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.move_items(&Self::ids(ids), to);
         Self::state_of(&inner)
     }
 
     pub fn remove(&self, ids: &[u64]) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.remove(&Self::ids(ids));
         Self::state_of(&inner)
     }
 
     pub fn undo(&self) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.undo();
         Self::state_of(&inner)
     }
 
     pub fn redo(&self) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.redo();
         Self::state_of(&inner)
     }
 
     pub fn sort(&self, key: SortKey, ignore_the: bool) -> QueueState {
+        self.ensure_restored();
         let mut inner = self.lock();
         inner.queue.sort(SortOptions {
             by: key.into(),
@@ -624,6 +741,7 @@ impl App {
     /// Adds files and folders to the end of the queue. Every path must have
     /// been granted (chosen by the user); otherwise nothing is added.
     pub fn add_paths(&self, paths: &[PathBuf]) -> Result<AddResult, CmdError> {
+        self.ensure_restored();
         {
             let inner = self.lock();
             if paths.is_empty() || paths.iter().any(|p| !inner.grants.allows(p)) {
@@ -666,6 +784,7 @@ impl App {
     /// Grants and adds paths from a drag and drop onto the window, then
     /// tells the interface.
     pub fn add_dropped(&self, paths: &[PathBuf]) {
+        self.ensure_restored();
         self.grant(paths);
         (self.emit)(EV_DROP, serde_json::json!({ "state": "busy" }));
         match self.add_paths(paths) {
@@ -706,6 +825,7 @@ impl App {
     /// Opens a queue file the user chose. Exactly the files it lists become
     /// granted (the user chose this list of files earlier).
     pub fn load_queue(&self, path: &Path) -> Result<QueueState, CmdError> {
+        self.ensure_restored();
         if !self.lock().grants.allows(path) {
             return Err(CmdError::not_granted());
         }
@@ -736,6 +856,10 @@ impl App {
         let Some(dir) = &self.session_dir else {
             return Ok(());
         };
+        if !self.restore_finished() {
+            // The saved session was not read yet: keep it as it is (C2-M1).
+            return Ok(());
+        }
         let err = |e: std::io::Error| {
             CmdError::new(
                 "QFO-E199",
@@ -757,11 +881,28 @@ impl App {
         qfo_core::journal::write_atomic(&dir.join(SESSION_FILE), &json).map_err(err)
     }
 
-    /// Restores the last session, once, into an empty app: the queue (its
-    /// files become usable again: the user chose them before), the
-    /// destination if it is still there, and whether a transfer to it is
-    /// unfinished. `None` if there is nothing to restore.
+    /// The restored last session, for the interface, once (waits while it
+    /// is being restored): the queue, the destination, whether a transfer
+    /// to it is unfinished. `None` if there is nothing (more) to show.
     pub fn restore_session(&self) -> Option<SessionDto> {
+        self.ensure_restored();
+        let mut session = match &mut *self.restore_phase() {
+            RestorePhase::Done(result) => result.take()?,
+            _ => return None,
+        };
+        // Shown as it is now: a change that waited for the restore is in
+        // it, and the drives found since start-up name the destination.
+        let inner = self.lock();
+        session.state = Self::state_of(&inner);
+        session.destination = inner.dest.as_ref().map(|d| destination_dto(d, &inner));
+        Some(session)
+    }
+
+    /// Restores the last session into an empty app: the queue (its files
+    /// become usable again: the user chose them before), the destination
+    /// if it is still there, and whether a transfer to it is unfinished.
+    /// `None` if there is nothing to restore.
+    fn restore_now(&self) -> Option<SessionDto> {
         let dir = self.session_dir.as_ref()?;
         let bytes = std::fs::File::open(dir.join(SESSION_FILE))
             .ok()
@@ -950,6 +1091,7 @@ impl App {
 
     /// Sets the destination to a folder the user chose.
     pub fn set_destination(&self, dir: &Path) -> Result<DestinationDto, CmdError> {
+        self.ensure_restored();
         if !self.lock().grants.allows(dir) {
             return Err(CmdError::not_granted());
         }
@@ -1190,6 +1332,7 @@ impl App {
     /// the system that names the phone and what was picked; that grants
     /// them. Declined: nothing is added (`stopped`).
     pub fn phone_add(&self, items: &[String]) -> Result<AddResult, CmdError> {
+        self.ensure_restored();
         let (picked, places) = {
             let inner = self.lock();
             let mut v = Vec::new();
@@ -1312,6 +1455,7 @@ impl App {
     /// the user has agreed in a dialog of the system that names the phone
     /// and the folder (that grants it). `None`: declined.
     pub fn phone_set_destination(&self, folder: &str) -> Result<Option<DestinationDto>, CmdError> {
+        self.ensure_restored();
         let (p, place) = {
             let inner = self.lock();
             let p = inner
@@ -1374,7 +1518,7 @@ impl App {
     /// path is one the user chose.
     fn make_plan(&self, req: &TransferRequest) -> Result<(Plan, DestinationDto, Io), CmdError> {
         let (tracks, dest, dest_dto) = {
-            let inner = self.lock();
+            let mut inner = self.lock();
             let dest = inner.dest.clone().ok_or_else(CmdError::no_destination)?;
             if !inner.grants.allows(&dest) {
                 return Err(CmdError::not_granted());
@@ -1386,13 +1530,33 @@ impl App {
                     "Add some music first.",
                 ));
             }
-            if inner
+            // A queued file that is no longer one the user chose (it was
+            // replaced by a link to somewhere else): named, with its
+            // position, so the interface can offer to remove it (C1-L5).
+            let replaced = inner
                 .queue
                 .tracks()
                 .iter()
-                .any(|t| !inner.grants.allows(&t.path))
-            {
-                return Err(CmdError::not_granted());
+                .position(|t| !inner.grants.allows(&t.path));
+            if let Some(i) = replaced {
+                let name = inner.queue.tracks()[i].file_name();
+                // "Skip this file" names files by their place in the last
+                // transfer: make that this queue, so the right one is
+                // skipped even if the queue changed since (C2-L2).
+                if !self.engine.is_running() {
+                    inner.transfer_tracks = inner.queue.tracks().iter().map(|t| t.id).collect();
+                }
+                return Err(CmdError::new(
+                    "QFO-E107",
+                    qfo_core::Msg::new()
+                        .t("'")
+                        .file(name)
+                        .t("' (track ")
+                        .n(i + 1)
+                        .t(") is no longer the file you added: it was moved, or replaced by a link to somewhere else"),
+                    "Remove it from the queue, or add it again.",
+                )
+                .at(Some(i)));
             }
             let dto = destination_dto(&dest, &inner);
             (inner.queue.tracks().to_vec(), dest, dto)
@@ -1501,7 +1665,12 @@ impl App {
     }
 
     pub fn plan(&self, req: &TransferRequest) -> Result<PlanSummary, CmdError> {
+        self.ensure_restored();
         let (p, destination, _io) = self.make_plan(req)?;
+        // The dates the dialog shows are the ones the transfer uses: it
+        // starts from this same "now" if it starts this plan (C1-L8).
+        let planned_now = std::time::SystemTime::now();
+        *self.planned_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.id(), planned_now));
         let fat32 = p.fs.kind == FsKind::Fat32;
         let limit = p.fs.kind.max_file_size();
         let too_large = limit
@@ -1518,6 +1687,7 @@ impl App {
             fits,
             too_large,
             earlier_files: p.earlier_files.len(),
+            other_audio_files: p.other_audio_files,
             recommended: recommended_method(p.fs.kind),
             playlist_name: p.playlist_name.clone(),
             examples: p
@@ -1527,6 +1697,7 @@ impl App {
                 .map(|f| f.dest_name.clone())
                 .collect(),
             step_secs: p.time_step().as_secs(),
+            first_date_secs: p.first_date_secs(planned_now),
             blocked: p.is_blocked(),
             resume: p.resume.map(resume_dto),
             issues: p
@@ -1546,9 +1717,12 @@ impl App {
 
     pub fn status(&self) -> TransferStatus {
         let control = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        let running = self.busy.load(Ordering::SeqCst) || self.engine.is_running();
         TransferStatus {
-            running: self.busy.load(Ordering::SeqCst) || self.engine.is_running(),
-            paused: control.as_ref().is_some_and(|c| c.is_paused()),
+            running,
+            // Only a running transfer is paused (C1-L7: not one cancelled
+            // or ended while paused).
+            paused: running && control.as_ref().is_some_and(|c| c.is_paused()),
         }
     }
 
@@ -1556,6 +1730,9 @@ impl App {
     /// thread. Progress goes out as [`EV_TRANSFER`] events and the end as
     /// one [`EV_TRANSFER_END`] event.
     pub fn start(self: &Arc<Self>, req: TransferRequest) -> Result<StartInfo, CmdError> {
+        self.ensure_restored();
+        // A new transfer: nothing skipped by the user yet.
+        self.user_skipped.store(0, Ordering::SeqCst);
         self.start_checked(req, false)
     }
 
@@ -1578,6 +1755,7 @@ impl App {
         let guard = Busy(&self.busy);
         self.confirm_phone_destination()?;
         let (p, destination, io) = self.make_plan(&req)?;
+        self.lock().transfer_tracks = p.files.iter().map(|f| f.track_id).collect();
         if only_resume && p.resume.is_none() {
             return Err(CmdError::new(
                 "QFO-E113",
@@ -1586,20 +1764,32 @@ impl App {
             ));
         }
         if p.is_blocked() {
-            let first = p
-                .errors()
-                .next()
-                .map(|i| i.message.clone())
-                .unwrap_or_default();
+            let first = p.errors().next();
             return Err(CmdError::new(
                 "QFO-E115",
                 qfo_core::Msg::new()
                     .t("the destination check found problems: ")
-                    .then(first),
+                    .then(first.map(|i| i.message.clone()).unwrap_or_default()),
                 ErrorCode::E115.suggested_fix(),
-            ));
+            )
+            .at(first.and_then(|i| i.index)));
         }
         self.confirm_replacing(&req, &p, &io)?;
+        // Another QFO (a second instance) sending to this folder: refused
+        // here, before the start is reported, rather than only by the run
+        // (finding C1-M1). The run takes the lock for itself.
+        if matches!(
+            qfo_core::journal::JournalLock::try_acquire(&self.journal_dir, &p.dest_dir),
+            Ok(None)
+        ) || matches!(io.dest.lock_folder(&p.dest_dir), Ok(None))
+        {
+            return Err(CmdError::new(
+                "QFO-E110",
+                "another transfer to this destination is already running (in another QFO window?)",
+                ErrorCode::E110.suggested_fix(),
+            ));
+        }
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
         let info = {
             let mut inner = self.lock();
             inner.last_request = Some(req);
@@ -1609,6 +1799,7 @@ impl App {
             }
             let vols = inner.vols();
             StartInfo {
+                run,
                 files: p
                     .files
                     .iter()
@@ -1626,6 +1817,8 @@ impl App {
                 resume: p.resume.map(resume_dto),
             }
         };
+        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(TransferSnapshot::new(info.clone(), req));
         // Kept now, so a crash or a forced close mid-transfer can resume.
         let _ = self.save_session();
         let control = TransferControl::new();
@@ -1635,7 +1828,7 @@ impl App {
             .name("qfo-transfer".into())
             .spawn(move || {
                 let busy = Busy(&me.busy);
-                me.run(p, io, req, control, busy)
+                me.run(p, io, req, control, busy, run)
             })
             .map_err(|e| {
                 CmdError::new(
@@ -1649,11 +1842,107 @@ impl App {
         Ok(info)
     }
 
+    /// Takes the file at `index` of the last transfer out of the queue
+    /// (undoable), so the transfer can go on without it ("Skip this file",
+    /// finding C1-M2).
+    pub fn skip_file(&self, index: usize) -> Result<QueueState, CmdError> {
+        self.ensure_restored();
+        if self.status().running {
+            return Err(already_running());
+        }
+        let mut inner = self.lock();
+        let id = inner.transfer_tracks.get(index).copied().ok_or_else(|| {
+            CmdError::new(
+                "QFO-E114",
+                "that file is no longer in the transfer",
+                "Start the transfer again from Arrange.",
+            )
+        })?;
+        inner.queue.remove(&[id]);
+        let state = Self::state_of(&inner);
+        drop(inner);
+        self.user_skipped.fetch_add(1, Ordering::SeqCst);
+        self.log.record(
+            qfo_log::Entry::info()
+                .t("Skipped file ")
+                .n(index + 1)
+                .t(" of the transfer: taken out of the queue"),
+        );
+        Ok(state)
+    }
+
+    /// Takes every track whose file cannot be found or used (QFO-E101 in
+    /// the destination check) out of the queue, in one undoable step
+    /// ("Remove missing files from the queue", finding C1-M2).
+    pub fn remove_unavailable(&self) -> Result<RemovedResult, CmdError> {
+        self.ensure_restored();
+        if self.status().running {
+            return Err(already_running());
+        }
+        let req = self.lock().last_request.unwrap_or(TransferRequest {
+            method: qfo_core::plan::OrderMethod::Both,
+            playlist: false,
+            verify: true,
+            conflict: qfo_core::transfer::ConflictPolicy::KeepBoth,
+            replace_earlier: false,
+        });
+        // Files that are no longer the ones the user added (replaced by a
+        // link): the plan refuses to look at them (QFO-E107), so they are
+        // taken out before it runs (C2-L2).
+        let replaced: Vec<TrackId> = {
+            let inner = self.lock();
+            inner
+                .queue
+                .tracks()
+                .iter()
+                .filter(|t| !inner.grants.allows(&t.path))
+                .map(|t| t.id)
+                .collect()
+        };
+        if !replaced.is_empty() {
+            self.lock().queue.remove(&replaced);
+        }
+        let missing: Vec<TrackId> = match self.make_plan(&req) {
+            Ok((p, _, _)) => p
+                .errors()
+                .filter(|i| i.code == ErrorCode::E101)
+                .filter_map(|i| i.index)
+                .filter_map(|i| p.files.get(i).map(|f| f.track_id))
+                .collect(),
+            // Nothing left to check (the queue is empty now).
+            Err(_) if !replaced.is_empty() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut inner = self.lock();
+        if !missing.is_empty() {
+            // One undoable step for all of them.
+            if !replaced.is_empty() {
+                inner.queue.undo();
+            }
+            let all: Vec<TrackId> = replaced.iter().chain(&missing).copied().collect();
+            inner.queue.remove(&all);
+        }
+        let removed = replaced.len() + missing.len();
+        let state = Self::state_of(&inner);
+        drop(inner);
+        if removed > 0 {
+            self.log.record(
+                qfo_log::Entry::info()
+                    .t("Removed ")
+                    .n(removed)
+                    .t(" missing or unusable files from the queue"),
+            );
+        }
+        Ok(RemovedResult { state, removed })
+    }
+
     /// Starts again with the last request (after a disconnect, a full disk
     /// or a cancel). The journal makes it continue where it stopped.
     pub fn resume_after_stop(self: &Arc<Self>) -> Result<StartInfo, CmdError> {
+        self.ensure_restored();
         let req = self.lock().last_request.ok_or_else(nothing_to_resume)?;
-        self.start(req)
+        // Goes on with the same transfer: what the user skipped still counts.
+        self.start_checked(req, false)
     }
 
     /// Runs a transfer. `busy` is released before the end event goes out,
@@ -1666,17 +1955,36 @@ impl App {
         req: TransferRequest,
         control: Arc<TransferControl>,
         busy: Busy<'_>,
+        run: u64,
     ) {
         let mut o = TransferOptions::new(self.journal_dir.clone());
+        // The dates follow the dialog's preview exactly (C1-L8): the same
+        // "now" if this is the plan it showed, and not too long ago.
+        o.now = self
+            .planned_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|(id, at)| {
+                *id == p.id()
+                    && at
+                        .elapsed()
+                        .is_ok_and(|age| age < Duration::from_secs(24 * 60 * 60))
+            })
+            .map(|(_, at)| at);
         o.conflict = req.conflict;
         o.verify = req.verify;
         o.replace_earlier = req.replace_earlier && req.verify;
         let emit = Arc::clone(&self.emit);
         let log = Arc::clone(&self.log);
         let last = Mutex::new(None::<Instant>);
+        let snapshot = &self.snapshot;
         let sink = move |e: Event| {
             if let Some(entry) = qfo_log::core_events::entry_for(&e) {
                 log.record(entry);
+            }
+            if let Some(s) = snapshot.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                s.follow(&e);
             }
             if let Event::Progress {
                 file_bytes,
@@ -1701,6 +2009,14 @@ impl App {
         let end = match result {
             Ok(report) => {
                 let verify = req.verify.then(|| {
+                    if let Some(s) = self
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_mut()
+                    {
+                        s.read_back_started = true;
+                    }
                     (self.emit)(
                         EV_TRANSFER,
                         serde_json::json!({ "event": "read_back_started" }),
@@ -1711,18 +2027,23 @@ impl App {
                         checked: v.checked,
                         hashes_matched: v.hashes_matched,
                         problems: v.problems.len(),
+                        other_audio: v.other_audio,
                     }
                 });
                 TransferEnd {
+                    run,
                     outcome: "finished",
                     error: None,
-                    copied: report.copied,
-                    skipped: report.skipped,
+                    copied: report.counts.copied_now,
+                    already_there: report.counts.already_there,
+                    done_before: report.counts.done_before,
+                    skipped: report.counts.skipped + self.user_skipped.swap(0, Ordering::SeqCst),
                     bytes: report.bytes_copied,
                     verify,
                 }
             }
             Err(e) => TransferEnd {
+                run,
                 outcome: if e.code == ErrorCode::E111 {
                     "cancelled"
                 } else {
@@ -1730,11 +2051,23 @@ impl App {
                 },
                 error: Some(e.into()),
                 copied: 0,
+                already_there: 0,
+                done_before: 0,
                 skipped: 0,
                 bytes: 0,
                 verify: None,
             },
         };
+        if let Some(s) = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .filter(|s| s.info.run == run)
+        {
+            s.running = false;
+            s.end = Some(end.clone());
+        }
         drop(busy);
         if let Some(e) = activity::transfer_end_entry(&end) {
             self.log.record(e);
@@ -1743,6 +2076,29 @@ impl App {
         // Free space changed (after the end event: listing drives can be
         // slow, and must not hold up the interface).
         self.set_volumes(qfo_devices::list_volumes());
+    }
+
+    /// The last transfer, for an interface that was reloaded (its web
+    /// process stopped, finding C1-M3): running, paused or ended, until the
+    /// interface dismisses it.
+    pub fn transfer_snapshot(&self) -> Option<TransferSnapshot> {
+        let mut s = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let status = self.status();
+        s.running = s.end.is_none() && status.running;
+        s.paused = s.running && status.paused;
+        Some(s)
+    }
+
+    /// The interface closed the last transfer's result.
+    pub fn dismiss_transfer(&self) {
+        let mut s = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        if s.as_ref().is_some_and(|s| s.end.is_some()) {
+            *s = None;
+        }
     }
 
     pub fn pause(&self) {
@@ -1827,6 +2183,7 @@ impl App {
             checked: v.checked,
             hashes_matched: v.hashes_matched,
             problems: v.problems.len(),
+            other_audio: v.other_audio,
         })
     }
 }

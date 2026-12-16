@@ -555,6 +555,15 @@ impl Drop for PhoneFile {
 }
 
 impl DestFs for PhoneFs {
+    /// One transfer at a time into a phone folder (C2-L5): a lock within
+    /// this process, per phone connection (backend) and folder. Another
+    /// program cannot reach the phone while QFO holds its MTP session, and
+    /// another QFO shares the journal lock.
+    fn lock_folder(&self, dir: &Path) -> io::Result<Option<qfo_core::destfs::FolderLock>> {
+        let backend = Arc::as_ptr(&self.inner.backend).cast::<()>().addr();
+        let key = Path::new(&format!("backend-{backend:x}")).join(dir);
+        Ok(qfo_core::destfs::FolderLock::in_process(&key))
+    }
     fn caps(&self) -> DestCaps {
         let c = self.dest_caps();
         DestCaps {

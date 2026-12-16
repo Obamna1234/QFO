@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import Icon from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import { app, type SettingsSection } from "../lib/state.svelte";
@@ -80,28 +81,28 @@
           <div class="dicon" role="img" title={kindLabel(v.kind)} aria-label={kindLabel(v.kind)}><Icon name={volumeIcon(v.kind, v.total_bytes)} /></div>
           <div class="dtext">
             <div class="dname">
-              <span class="nm">{v.name}</span>
+              <span class="nm">{safeText(v.name)}</span>
               {#if v.problem}
                 <span class="role off">Unavailable</span>
               {:else}
                 <span class="role" class:dest={v.role === "destination"}>{roleLabel(v.role)}</span>
               {/if}
             </div>
-            <div class="dmeta" title={v.problem ? `${v.problem.code}: ${v.problem.fix}` : undefined}>{volumeMeta(v)}</div>
+            <div class="dmeta" title={v.problem ? `${v.problem.code}: ${safeText(v.problem.fix)}` : undefined}>{volumeMeta(v)}</div>
           </div>
           {#if v.problem}
-            <p class="fix">{v.problem.fix} <span class="mono">{v.problem.code}</span></p>
+            <p class="fix">{safeText(v.problem.fix)} <span class="mono">{v.problem.code}</span></p>
           {:else if phoneReady(v)}
             <div class="acts">
-              <button type="button" class="link" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.queue.busy}>Add music</button>
-              <button type="button" class="link" onclick={() => app.chooseDestination(v.id)} disabled={app.picking || transferActive}>Send here</button>
+              <button type="button" class="link" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.restoring || app.queue.busy}>Add music</button>
+              <button type="button" class="link" onclick={() => app.chooseDestination(v.id)} disabled={app.picking || app.restoring || transferActive}>Send here</button>
             </div>
           {/if}
           {#if !v.problem}
           <div
             class="bar"
             role="meter"
-            aria-label="{v.name} used space"
+            aria-label="{safeText(v.name)} used space"
             aria-valuemin="0"
             aria-valuemax="100"
             aria-valuenow={Math.round(usedPercent(v))}

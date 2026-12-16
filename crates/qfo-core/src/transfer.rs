@@ -119,8 +119,12 @@ impl TransferControl {
         Arc::new(Self::default())
     }
 
+    /// Cancels; a cancelled transfer is no longer paused (finding C1-L7).
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut p) = self.paused.lock() {
+            *p = false;
+        }
         self.wake.notify_all();
     }
 
@@ -177,11 +181,49 @@ pub struct FileOutcome {
     pub read_back: Option<ReadBack>,
 }
 
+/// What happened to each of a plan's files, each counted once (finding
+/// C2-L4: "skipped" used to mix identical files already there, files a
+/// stopped run had finished, and files really left alone).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TransferCounts {
+    /// Copied (and verified) by this run.
+    pub copied_now: usize,
+    /// Already on the destination, identical, from an earlier transfer:
+    /// nothing written.
+    pub already_there: usize,
+    /// Finished by the run that stopped before this one resumed it.
+    pub done_before: usize,
+    /// Left alone because a different file has the name (conflict "skip").
+    pub skipped: usize,
+}
+
+impl TransferCounts {
+    /// Files that are on the destination as planned.
+    pub fn on_destination(&self) -> usize {
+        self.copied_now + self.already_there + self.done_before
+    }
+}
+
+/// How one file ended up (see [`TransferCounts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    Copied,
+    CopiedBefore,
+    Identical,
+    Skipped,
+}
+
 /// The result of a finished transfer.
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferReport {
+    /// Files in the journal that are done (copied by this run or an earlier
+    /// one it resumed).
     pub copied: usize,
+    /// Files in the journal that were left alone (identical or a name
+    /// taken). [`TransferReport::counts`] tells them apart.
     pub skipped: usize,
+    /// What happened to each file, counted once.
+    pub counts: TransferCounts,
     pub bytes_copied: u64,
     /// Queue position the run started from (non-zero when resuming).
     pub resumed_from: usize,
@@ -217,6 +259,9 @@ fn secs(t: SystemTime) -> u64 {
 /// Maps a destination I/O error to a QFO error, checking whether the drive
 /// is still there. `removed` says the destination folder is gone while its
 /// drive is still there (finding Q11).
+/// What to do when a drive refuses a file name (finding C1-L10).
+pub const NAME_REFUSED_FIX: &str = "This drive cannot store some characters of this name (such as emoji). Rename the file, or leave it out, then resume. A drive formatted as exFAT takes such names.";
+
 fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &'static str) -> QfoError {
     let code = match classify_io(e) {
         _ if removed => ErrorCode::E119,
@@ -363,6 +408,39 @@ struct Run<'a> {
 impl Run<'_> {
     /// A destination I/O error, telling an unplugged drive from a removed
     /// folder.
+    /// Whether creating `name` failed because of the name itself: some
+    /// drives (FAT through FUSE, some players) refuse characters such as
+    /// emoji with a misleading error ("read-only", "input/output error",
+    /// "invalid argument"). Then a plain name can be created in the same
+    /// folder (it is removed again at once). Finding C1-L10.
+    fn name_refused(&self, e: &io::Error, name: &str) -> bool {
+        if name.is_ascii() || !self.caps.local {
+            return false;
+        }
+        if !matches!(
+            classify_io(e),
+            IoClass::Permission | IoClass::Disconnected | IoClass::Other | IoClass::BadName
+        ) {
+            return false;
+        }
+        let dest = &self.plan.dest_dir;
+        if !self.fs.is_dir(dest) {
+            return false;
+        }
+        let probe = dest.join(format!(
+            ".qfo-name-check-{}{PART_SUFFIX}",
+            std::process::id()
+        ));
+        match self.fs.create_new(&probe) {
+            Ok(f) => {
+                drop(f);
+                let _ = self.fs.remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     fn dest_err(&self, e: &io::Error, what: &'static str) -> QfoError {
         let gone = !self.fs.is_dir(&self.plan.dest_dir);
         dest_error(e, gone, gone && self.folder_removed(), what)
@@ -625,6 +703,19 @@ impl Run<'_> {
                     "another transfer to this destination is already running",
                 )
             })?;
+        // ...and one transfer per destination folder, whatever journal
+        // folder the other one uses (finding C2-L5: two CLI runs with
+        // different --journal-dir overwrote each other's files).
+        let _folder_lock = self
+            .fs
+            .lock_folder(&plan.dest_dir)
+            .map_err(|e| self.dest_err(&e, "locking the destination folder"))?
+            .ok_or_else(|| {
+                QfoError::new(
+                    ErrorCode::E110,
+                    "another transfer into this folder is already running",
+                )
+            })?;
         let mut manifest = Manifest::load_for(&self.opts.journal_dir, &plan.dest_dir);
         let (mut journal, journal_problem) = self.open_journal(&mut manifest)?;
         let start = journal.first_unfinished().unwrap_or(journal.entries.len());
@@ -642,9 +733,9 @@ impl Run<'_> {
                     ErrorCode::E104,
                     Msg::new()
                         .t("not enough free space: ")
-                        .n(remaining)
-                        .t(" bytes to copy, ")
-                        .n(free)
+                        .bytes(remaining)
+                        .t(" to copy, ")
+                        .bytes(free)
                         .t(" free"),
                 ));
             }
@@ -680,6 +771,18 @@ impl Run<'_> {
         let mut done_bytes: u64 = 0;
         let started = Instant::now();
         let mut buf = vec![0u8; self.opts.chunk_size.clamp(4096, 64 * 1024 * 1024)];
+        // What a stopped run already did, when this one resumes it: its
+        // copies, and the files it found there (identical ones carry the
+        // earlier transfer's hash) or left alone.
+        let mut counts = TransferCounts::default();
+        for e in &journal.entries {
+            match e.status {
+                EntryStatus::Done => counts.done_before += 1,
+                EntryStatus::Skipped if e.hash.is_some() => counts.already_there += 1,
+                EntryStatus::Skipped => counts.skipped += 1,
+                EntryStatus::Pending | EntryStatus::InProgress => {}
+            }
+        }
 
         for i in start..journal.entries.len() {
             if matches!(
@@ -710,7 +813,13 @@ impl Run<'_> {
                 &mut done_bytes,
                 started,
             ) {
-                Ok(()) => {
+                Ok(placed) => {
+                    match placed {
+                        Placed::Copied => counts.copied_now += 1,
+                        Placed::CopiedBefore => counts.done_before += 1,
+                        Placed::Identical => counts.already_there += 1,
+                        Placed::Skipped => counts.skipped += 1,
+                    }
                     if journal.entries[i].status == EntryStatus::Skipped {
                         let before = self.bytes_before.get();
                         self.bytes_before.set(before + journal.entries[i].size);
@@ -812,13 +921,16 @@ impl Run<'_> {
             .filter(|f| f.status == EntryStatus::Skipped)
             .count();
         self.sink.emit(Event::TransferFinished {
-            copied,
-            skipped,
+            copied: counts.copied_now,
+            already_there: counts.already_there,
+            done_before: counts.done_before,
+            skipped: counts.skipped,
             bytes: done_bytes,
         });
         Ok(TransferReport {
             copied,
             skipped,
+            counts,
             bytes_copied: done_bytes,
             resumed_from: start,
             files,
@@ -840,7 +952,7 @@ impl Run<'_> {
         buf: &mut [u8],
         done_bytes: &mut u64,
         started: Instant,
-    ) -> Result<(), QfoError> {
+    ) -> Result<Placed, QfoError> {
         let plan = self.plan;
         let pf = &plan.files[i];
         let dest = &plan.dest_dir;
@@ -925,7 +1037,7 @@ impl Run<'_> {
                         verified: true,
                         read_back: Some(read_back),
                     });
-                    return Ok(());
+                    return Ok(Placed::CopiedBefore);
                 }
             }
         }
@@ -950,8 +1062,9 @@ impl Run<'_> {
                 index: i,
                 name,
                 reason,
+                identical: true,
             });
-            return Ok(());
+            return Ok(Placed::Identical);
         }
         // Set when an existing file is to be replaced by the new one.
         let mut replacing = false;
@@ -992,8 +1105,9 @@ impl Run<'_> {
                         index: i,
                         name,
                         reason,
+                        identical: false,
                     });
-                    return Ok(());
+                    return Ok(Placed::Skipped);
                 }
                 ConflictPolicy::KeepBoth => {
                     let mut n = 2;
@@ -1070,6 +1184,18 @@ impl Run<'_> {
                 journal.entries[i].part_name = None;
                 journal.entries[i].part_id = None;
                 journal.entries[i].in_place = false;
+                if self.name_refused(&e, &part_name) {
+                    let mut err = QfoError::new(
+                        ErrorCode::E106,
+                        Msg::new()
+                            .t("the drive refused the file name '")
+                            .file(name.clone())
+                            .t("'"),
+                    )
+                    .at(i);
+                    err.fix = NAME_REFUSED_FIX;
+                    return Err(err);
+                }
                 return Err(self.dest_err(&e, "creating a file"));
             }
         };
@@ -1196,7 +1322,7 @@ impl Run<'_> {
             verified: self.opts.verify,
             read_back,
         });
-        Ok(())
+        Ok(Placed::Copied)
     }
 
     /// Sets a file's times. A phone that turns out not to keep them is

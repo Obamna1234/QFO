@@ -630,3 +630,11 @@ button {
     animation: none !important;
   }
 }
+
+/* C2-L3: names and messages from outside QFO are isolated from the text
+   around them (like <bdi>), so a right-to-left name cannot reorder the
+   sentence it sits in. Their bidi control characters are removed by
+   safeText() (lib/display.ts) before they are shown. */
+:where(b, strong, small, span, em, code, label, a, button, h1, h2, h3, p, li) {
+  unicode-bidi: isolate;
+}

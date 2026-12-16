@@ -206,10 +206,12 @@ function plan(): PlanSummary {
     fits: true,
     too_large: 0,
     earlier_files: 0,
+    other_audio_files: 0,
     recommended: "both",
     playlist_name: "Road Trip.m3u8",
     examples: order.slice(0, 2).map((id, i) => `${String(i + 1).padStart(w, "0")} - ${rows.get(id)!.file}`),
     step_secs: phoneScene ? 1 : 2,
+    first_date_secs: (Math.floor(Date.now() / 1000) - order.length * 2 - 2) & ~1,
     blocked: false,
     resume: scene === "resume" ? { done: 47, total: order.length, bytes: 47 * 7_400_000 } : null,
     issues: [],
@@ -434,6 +436,14 @@ function handle(cmd: string, a: Args): unknown {
     case "start_transfer":
     case "retry_transfer":
       return startInfo();
+    case "skip_transfer_file":
+      change(order.filter((_, i) => i !== (a.index as number)));
+      return state();
+    case "transfer_snapshot":
+    case "dismiss_transfer":
+      return null;
+    case "remove_unavailable":
+      return { state: state(), removed: 0 };
     case "pause_transfer":
       void emit("qfo://transfer", { event: "paused" });
       return null;
@@ -457,7 +467,7 @@ function handle(cmd: string, a: Args): unknown {
     case "stop_and_close":
       return null;
     case "verify_transfer":
-      return { ok: true, checked: order.length, hashes_matched: order.length, problems: 0 };
+      return { ok: true, checked: order.length, hashes_matched: order.length, problems: 0, other_audio: 0 };
     case "log_view":
       return logView(a.since as number, a.includeNames as boolean);
     case "log_preview":
@@ -647,6 +657,8 @@ async function playScene() {
           fix: "Reconnect the destination drive, then resume. Files already copied are kept.",
         },
         copied: 0,
+        already_there: 0,
+        done_before: 0,
         skipped: 0,
         bytes: 0,
         verify: null,
@@ -661,6 +673,8 @@ async function playScene() {
           fix: "The drive is still connected, but the folder QFO was copying into is gone. Choose a folder again and start the transfer.",
         },
         copied: 0,
+        already_there: 0,
+        done_before: 0,
         skipped: 0,
         bytes: 0,
         verify: null,

@@ -14,7 +14,9 @@ use qfo_core::plan::{plan, OrderMethod, PlanOptions, Severity};
 use qfo_core::queue::Queue;
 use qfo_core::scan::{scan, ScanOptions};
 use qfo_core::sort::SortOptions;
-use qfo_core::transfer::{ConflictPolicy, TransferControl, TransferEngine, TransferOptions};
+use qfo_core::transfer::{
+    ConflictPolicy, TransferControl, TransferCounts, TransferEngine, TransferOptions,
+};
 use qfo_core::verify::{verify_destination, VerifyProblem};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -363,6 +365,17 @@ fn resume_after_disconnect() {
         .unwrap();
     assert_eq!(r.resumed_from, 3);
     assert_eq!(r.copied, 6);
+    // C2-L4: the 3 files finished before the stop are not "skipped".
+    assert_eq!(
+        r.counts,
+        TransferCounts {
+            copied_now: 3,
+            already_there: 0,
+            done_before: 3,
+            skipped: 0
+        }
+    );
+    assert_eq!(r.counts.on_destination(), 6);
     assert!(part_files(&dest).is_empty());
     let ev = sink.events();
     assert!(ev.iter().any(|e| matches!(e, Event::PartCleanedUp { .. })));
@@ -902,6 +915,15 @@ fn conflict_skip() {
         .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
         .unwrap();
     assert_eq!((r.copied, r.skipped), (1, 1));
+    // C2-L4: a different file with the name was left alone: really skipped.
+    assert_eq!(
+        (
+            r.counts.copied_now,
+            r.counts.already_there,
+            r.counts.skipped
+        ),
+        (1, 0, 1)
+    );
     assert_eq!(
         fs::read(dest.join(&p.files[0].dest_name)).unwrap(),
         b"old file"
@@ -1241,6 +1263,80 @@ fn second_engine_cannot_disturb_a_running_transfer() {
     assert!(Journal::load(&jdir).is_err());
 }
 
+/// C2-L5: two transfers into one folder with different journal folders
+/// (two CLI runs with different --journal-dir): the second is refused by
+/// the lock in the destination folder itself and touches nothing. The lock
+/// file is hidden, never in the playlist, and gone afterwards; one left by
+/// a crash blocks no one.
+#[test]
+fn one_transfer_per_destination_folder_whatever_the_journal_folder() {
+    use qfo_core::destfs::FOLDER_LOCK_NAME;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    for i in 0..3 {
+        let p = write_plain(&src, &format!("{i} - long.wav"));
+        let mut b = fs::read(&p).unwrap();
+        b.resize(16 * 4096, i as u8);
+        fs::write(&p, b).unwrap();
+    }
+    let q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    // A lock file left behind by a crash: not held, so it blocks no one.
+    fs::write(dest.join(FOLDER_LOCK_NAME), b"").unwrap();
+    let mut po = PlanOptions::new(OrderMethod::Both);
+    po.playlist = Some("Mix".into());
+    let p = Arc::new(plan(q.tracks(), &dest, &po, &StdFs).unwrap());
+    let jdir = t.path().join("journal-1");
+    let o = Arc::new(opts(&jdir));
+    // Paused before its first file: it holds its locks and waits.
+    let control = TransferControl::new();
+    control.pause();
+    let first = {
+        let (control, p, o) = (Arc::clone(&control), Arc::clone(&p), Arc::clone(&o));
+        std::thread::spawn(move || TransferEngine::new().run(&p, &StdFs, &o, &control, &NullSink))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while Journal::list(&jdir).map_or(true, |l| l.is_empty()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first run never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        dest.join(FOLDER_LOCK_NAME).exists(),
+        "held while the transfer runs"
+    );
+
+    let mut o2 = opts(&t.path().join("journal-2"));
+    o2.conflict = ConflictPolicy::Replace;
+    let second = TransferEngine::new().run(&p, &StdFs, &o2, &TransferControl::default(), &NullSink);
+    assert_eq!(second.unwrap_err().code, ErrorCode::E110);
+    let after: Vec<_> = fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "the refused run touched nothing");
+
+    control.resume();
+    let r = first.join().unwrap().unwrap();
+    assert_eq!(r.counts.copied_now, 3);
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+    assert!(!dest.join(FOLDER_LOCK_NAME).exists(), "removed at the end");
+    let playlist = fs::read_to_string(dest.join(r.playlist.unwrap())).unwrap();
+    assert!(!playlist.contains(FOLDER_LOCK_NAME), "{playlist}");
+    // Now the other journal folder may send there.
+    TransferEngine::new()
+        .run(&p, &StdFs, &o2, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert!(!dest.join(FOLDER_LOCK_NAME).exists());
+}
+
 /// R-M4: files from an earlier QFO transfer are recognised from the
 /// per-destination manifest, and the "replace the earlier set" option removes
 /// only those (still unchanged) after the new set is written and verified.
@@ -1305,9 +1401,11 @@ fn earlier_transfer_files_can_be_replaced() {
         && i.message
             .to_string()
             .starts_with("3 file(s) from an earlier")));
-    assert!(p2.issues.iter().any(
-        |i| i.code == ErrorCode::E117 && i.message.to_string().starts_with("1 other numbered")
-    ));
+    assert!(p2
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117
+            && i.message.to_string().starts_with("1 other audio file(s)")));
 
     let (_, r) = run(&q2, true);
     assert_eq!(r.copied, 2);
@@ -1324,7 +1422,11 @@ fn earlier_transfer_files_can_be_replaced() {
             "notes.txt"
         ]
     );
-    assert!(verify_destination(&r.journal, &StdFs).ok());
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.ok());
+    // The user's "001 - mine.wav" and the changed earlier "003 - c.wav".
+    assert_eq!(v.other_audio, 2);
+    assert!(!v.folder_in_order());
 
     // Running week 2 again: the files QFO already copied, unchanged, are
     // skipped, never copied again as "(2)", with or without the option
@@ -2141,4 +2243,284 @@ fn journal_log_replay_and_crash_points() {
     // Removing the journal removes its log.
     Journal::remove(&jdir, &dest).unwrap();
     assert!(!jpath.exists() && !lpath.exists());
+}
+
+/// C1-M4: sending to a folder with numbered names, then again with "keep
+/// names", leaves two sets that players interleave. The plan says so, and
+/// the read-back reports the other files instead of an unqualified "in
+/// order"; replacing the earlier set leaves a folder that is in order as a
+/// whole.
+#[test]
+fn a_second_set_in_the_same_folder_is_not_reported_as_in_order() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 6);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let run = |method: OrderMethod, replace: bool| {
+        let mut po = PlanOptions::new(method);
+        po.journal_dir = Some(jdir.clone());
+        let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+        let mut o = opts(&jdir);
+        o.replace_earlier = replace;
+        let r = TransferEngine::new()
+            .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+            .unwrap();
+        (p, verify_destination(&r.journal, &StdFs))
+    };
+    let (p, v) = run(OrderMethod::Both, false);
+    assert!(p.earlier_files.is_empty() && p.other_audio_files == 0);
+    assert!(v.folder_in_order(), "{v:?}");
+
+    // Again, keeping names: the numbered set is still there.
+    let (p, v) = run(OrderMethod::SequentialTimestamps, false);
+    assert_eq!(p.earlier_files.len(), 6);
+    assert!(p
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117
+            && i.message.to_string().contains("players will mix them")));
+    assert!(v.ok(), "the new files themselves are in order: {v:?}");
+    assert_eq!(v.other_audio, 6);
+    assert!(!v.folder_in_order());
+
+    // A third run that replaces the earlier set: only one set is left, and
+    // the folder as a whole is in order.
+    let (p, v) = run(OrderMethod::Both, true);
+    assert_eq!(p.earlier_files.len(), 12, "both earlier sets");
+    assert!(v.folder_in_order(), "{v:?}");
+    let audio: Vec<String> = dir_names(&dest)
+        .into_iter()
+        .filter(|n| n.ends_with(".wav"))
+        .collect();
+    assert_eq!(audio.len(), 6, "{audio:?}");
+
+    // Someone else's audio file in the folder is counted too.
+    fs::write(dest.join("zz other.mp3"), b"x").unwrap();
+    let mut po = PlanOptions::new(OrderMethod::Both);
+    po.journal_dir = Some(jdir.clone());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert_eq!(p.other_audio_files, 1);
+    assert!(p
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117
+            && i.message.to_string().starts_with("1 other audio file(s)")));
+}
+
+/// C1-L7: cancelling a paused transfer leaves it not paused.
+#[test]
+fn cancelling_clears_pause() {
+    let c = TransferControl::new();
+    c.pause();
+    assert!(c.is_paused());
+    c.cancel();
+    assert!(c.is_cancelled() && !c.is_paused());
+}
+
+/// C1-L8: the plan's first date is the one the transfer gives the first
+/// file (the dialog previews it), and a resumed transfer keeps its own.
+#[test]
+fn the_planned_first_date_is_the_real_one() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 5);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let mut po = PlanOptions::new(OrderMethod::Both);
+    po.journal_dir = Some(jdir.clone());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_001);
+    let mut o = opts(&jdir);
+    o.now = Some(now);
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(p.first_date_secs(now), r.journal.base_time_secs);
+    let first = dest.join(&r.journal.entries[0].planned_name);
+    let mtime = fs::metadata(first)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(mtime, p.first_date_secs(now));
+}
+
+/// C1-L9: "not enough space" says how much in MB/GB, not in raw bytes.
+#[test]
+fn not_enough_space_is_said_in_readable_sizes() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let small = FaultyFs::new(Faults {
+        free_bytes: Some(1_500_000),
+        ..Faults::default()
+    });
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &small,
+    )
+    .unwrap();
+    let e = p.errors().find(|i| i.code == ErrorCode::E104).unwrap();
+    let text = e.message.to_string();
+    assert!(
+        text.starts_with("not enough free space: 16.8 MB needed")
+            && text.ends_with(", 1.5 MB free"),
+        "{text}"
+    );
+    assert_eq!(qfo_core::error::format_bytes(218_114_229), "218 MB");
+    assert_eq!(qfo_core::error::format_bytes(512), "512 B");
+}
+
+/// A drive that refuses names with emoji the way FAT through FUSE does:
+/// "permission denied", although the folder is writable.
+struct RefusesEmoji;
+
+impl qfo_core::destfs::DestFs for RefusesEmoji {
+    fn create_new(&self, p: &Path) -> std::io::Result<Box<dyn qfo_core::destfs::DestFile>> {
+        let name = p.file_name().unwrap().to_string_lossy();
+        if name.chars().any(|c| c as u32 > 0xFFFF) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        StdFs.create_new(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        StdFs.open_read(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        StdFs.rename(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.remove_file(p)
+    }
+    fn exists(&self, p: &Path) -> std::io::Result<bool> {
+        StdFs.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        StdFs.is_dir(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.sync_dir(p)
+    }
+    fn set_times(&self, p: &Path, t: &qfo_core::destfs::Times) -> std::io::Result<()> {
+        StdFs.set_times(p, t)
+    }
+    fn list(&self, p: &Path) -> std::io::Result<Vec<qfo_core::destfs::ListedFile>> {
+        StdFs.list(p)
+    }
+    fn free_bytes(&self, p: &Path) -> std::io::Result<u64> {
+        StdFs.free_bytes(p)
+    }
+}
+
+/// C1-L10: a drive refusing an emoji name says so (E106, the name), not
+/// "read-only or write-protected"; leaves no check file behind; and a drive
+/// of unknown kind gets a warning up front.
+#[test]
+fn a_refused_file_name_is_called_that() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    write_plain(&src, "01 plain.wav");
+    write_plain(&src, "02 party \u{1F389}.wav");
+    let mut q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    q.sort(SortOptions::default());
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut po = PlanOptions::new(OrderMethod::SequentialTimestamps);
+    po.fs_override = Some(FsInfo {
+        kind: FsKind::Other,
+        name: "fuseblk".into(),
+        free_bytes: None,
+    });
+    let p = plan(q.tracks(), &dest, &po, &RefusesEmoji).unwrap();
+    assert!(p.issues.iter().any(|i| i.code == ErrorCode::E106
+        && i.message
+            .to_string()
+            .contains("cannot tell which file system")));
+    let e = TransferEngine::new()
+        .run(
+            &p,
+            &RefusesEmoji,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::E106, "{e:?}");
+    assert_eq!(e.file_index, Some(1));
+    assert!(
+        e.message
+            .to_string()
+            .starts_with("the drive refused the file name '02 party"),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.fix, qfo_core::transfer::NAME_REFUSED_FIX);
+    assert_eq!(dir_names(&dest), vec!["01 plain.wav"]);
+}
+
+/// C2-L4: sending the same files again writes nothing, and says so: they
+/// are "already there", not "skipped", and each file is counted once.
+#[test]
+fn sending_the_same_files_again_counts_them_as_already_there() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 5);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let o = opts(&t.path().join("journal"));
+    let run = || {
+        let p = plan(
+            q.tracks(),
+            &dest,
+            &PlanOptions::new(OrderMethod::Both),
+            &StdFs,
+        )
+        .unwrap();
+        let sink = VecSink::new();
+        let r = TransferEngine::new()
+            .run(&p, &StdFs, &o, &TransferControl::default(), &sink)
+            .unwrap();
+        (r, sink.events())
+    };
+    let (first, _) = run();
+    assert_eq!(first.counts.copied_now, 5);
+    let (again, ev) = run();
+    assert_eq!(
+        again.counts,
+        TransferCounts {
+            copied_now: 0,
+            already_there: 5,
+            done_before: 0,
+            skipped: 0
+        }
+    );
+    assert_eq!(again.bytes_copied, 0);
+    let identical = ev
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::FileSkipped {
+                    identical: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(identical, 5);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        Event::TransferFinished {
+            copied: 0,
+            already_there: 5,
+            done_before: 0,
+            skipped: 0,
+            ..
+        }
+    )));
 }

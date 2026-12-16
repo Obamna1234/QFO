@@ -453,6 +453,8 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     assert_eq!(info.files[0].name, plan.examples[0]);
     let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
+    // C1-M1: the end names the run its start reported.
+    assert_eq!(end["run"], info.run, "{end}");
     assert_eq!(end["running_at_end"], false, "{end}");
     assert_eq!(end["copied"], 3);
     assert_eq!(end["verify"]["ok"], true);
@@ -475,16 +477,48 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     // Resume after a finished run simply finds nothing left to copy.
     app.resume_after_stop().unwrap();
     let again = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    // R11: exactly that: it finishes, copies nothing, skips all three.
+    // R11: exactly that: it finishes, copies nothing, finds all three
+    // already there. C2-L4: they are not "skipped" (nothing is missing).
     assert_eq!(again["outcome"], "finished", "{again}");
     assert_eq!(again["copied"], 0, "{again}");
-    assert_eq!(again["skipped"], 3, "{again}");
+    assert_eq!(again["already_there"], 3, "{again}");
+    assert_eq!(again["done_before"], 0, "{again}");
+    assert_eq!(again["skipped"], 0, "{again}");
     assert_eq!(again["running_at_end"], false, "{again}");
     let after: Vec<String> = std::fs::read_dir(&dest)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(after.len(), 4, "nothing copied twice: {after:?}");
+
+    // C1-M3: a reloaded interface gets the ended run back until it is
+    // dismissed.
+    let snap = app.transfer_snapshot().expect("the last run");
+    assert!(!snap.running && snap.end.is_some());
+    assert_eq!(
+        (snap.copied, snap.skipped, snap.already_there),
+        (3, 0, 3),
+        "the resumed run found all three already there"
+    );
+    app.dismiss_transfer();
+    assert!(app.transfer_snapshot().is_none());
+
+    // C1-M4: sending the same tracks again with "keep names" would leave the
+    // numbered set in the folder. The plan counts it; left in place, the
+    // read-back reports the other files rather than an unqualified success.
+    assert_eq!(app.verify().unwrap().other_audio, 0);
+    let keep = TransferRequest {
+        method: OrderMethod::SequentialTimestamps,
+        ..request()
+    };
+    let p2 = app.plan(&keep).unwrap();
+    // The three numbered tracks and the playlist.
+    assert_eq!((p2.earlier_files, p2.other_audio_files), (4, 0));
+    app.start(keep).unwrap();
+    let mixed = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(mixed["outcome"], "finished", "{mixed}");
+    assert_eq!(mixed["verify"]["ok"], true, "{mixed}");
+    assert_eq!(mixed["verify"]["other_audio"], 3, "{mixed}");
 }
 
 #[test]
@@ -499,6 +533,335 @@ fn a_blocked_or_empty_plan_does_not_start() {
     assert!(!app.status().running, "a failed start clears the busy flag");
     // Nothing to resume yet.
     assert_eq!(app.resume_after_stop().unwrap_err().code, "QFO-E111");
+}
+
+/// C1-M3: the snapshot follows the run's events like the interface does.
+#[test]
+fn the_transfer_snapshot_follows_the_run() {
+    use qfo_core::events::Event;
+    let info = StartInfo {
+        run: 1,
+        files: Vec::new(),
+        total_bytes: 30,
+        destination: DestinationDto {
+            volume_id: None,
+            volume_name: "SD".into(),
+            volume_kind: None,
+            folder: String::new(),
+        },
+        method: OrderMethod::Both,
+        verify: true,
+        playlist_name: None,
+        resume: Some(ResumeDto {
+            done: 1,
+            total: 3,
+            bytes: 10,
+        }),
+    };
+    let mut s = TransferSnapshot::new(info, request());
+    assert_eq!((s.copied, s.verified, s.bytes_done), (1, 1, 10));
+    s.follow(&Event::FileStarted {
+        index: 1,
+        name: "b".into(),
+        size: 10,
+    });
+    s.follow(&Event::Progress {
+        index: 1,
+        file_bytes: 5,
+        file_size: 10,
+        bytes_done: 15,
+        bytes_total: 30,
+        bytes_per_sec: 1,
+    });
+    s.follow(&Event::Paused);
+    assert!(s.paused);
+    s.follow(&Event::Resumed);
+    s.follow(&Event::FileDone {
+        index: 1,
+        name: "b".into(),
+        verified: true,
+        read_back: None,
+    });
+    s.follow(&Event::FileSkipped {
+        index: 2,
+        name: "c".into(),
+        reason: "x".into(),
+        identical: false,
+    });
+    assert_eq!(
+        (
+            s.index,
+            s.copied,
+            s.verified,
+            s.skipped,
+            s.bytes_done,
+            s.paused
+        ),
+        (Some(1), 3, 2, 1, 15, false)
+    );
+}
+
+/// C1-M1: a second QFO sending to the same folder (it holds the
+/// destination's journal lock) is refused by the start itself, so the
+/// interface never shows a run that cannot happen.
+#[test]
+fn a_destination_another_qfo_is_sending_to_is_refused_at_start() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, events) = app(t.path());
+    let src = music(t.path(), "src", &["a", "b"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.set_destination(&dest).unwrap();
+    let held = qfo_core::journal::JournalLock::try_acquire(
+        &t.path().join("journal"),
+        &std::fs::canonicalize(&dest).unwrap(),
+    )
+    .unwrap()
+    .expect("the other instance's lock");
+    let e = app.start(request()).unwrap_err();
+    assert_eq!(e.code, "QFO-E110", "{e:?}");
+    assert!(!app.status().running);
+    assert!(!events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(n, _)| n == EV_TRANSFER_END));
+    drop(held);
+    let info = app.start(request()).unwrap();
+    assert!(info.run > 0);
+    while app.status().running {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// C1-L5: a queued file swapped for a link to a file the user did not
+/// choose: the check is refused naming the track and its position, so the
+/// interface can offer to take it out.
+#[cfg(unix)]
+#[test]
+fn a_queued_file_swapped_for_a_link_is_named() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let src = music(t.path(), "src", &["a", "b"]);
+    let outside = music(t.path(), "outside", &["x"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.sort(SortKey::FileName, false);
+    app.set_destination(&dest).unwrap();
+    std::fs::remove_file(src.join("b.mp3")).unwrap();
+    std::os::unix::fs::symlink(outside.join("x.mp3"), src.join("b.mp3")).unwrap();
+    let e = app.plan(&request()).unwrap_err();
+    assert_eq!((e.code.as_str(), e.index), ("QFO-E107", Some(1)), "{e:?}");
+    let text = e.message.to_string();
+    assert!(text.contains("'b.mp3' (track 2)"), "{text}");
+    let id = app.queue_state().order[1];
+    app.remove(&[id]);
+    assert!(app.plan(&request()).is_ok());
+}
+
+/// C1-L6: names and tags reach the interface without bidirectional
+/// controls ("\u{202E}gnp.exe" must not show as "exe.png").
+#[test]
+fn rows_carry_no_bidi_controls() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let src = music(
+        t.path(),
+        "src",
+        &["\u{202E}gnp.exe", "plain\u{2066}x\u{200B}y"],
+    );
+    app.grant(std::slice::from_ref(&src));
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    let rows = app.rows(&app.queue_state().order);
+    assert_eq!(rows.len(), 2);
+    for r in &rows {
+        for text in [&r.title, &r.artist, &r.album, &r.file] {
+            assert!(
+                !text.chars().any(
+                    |c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}')
+                ),
+                "{text:?}"
+            );
+        }
+    }
+    assert!(rows.iter().any(|r| r.file == "gnp.exe.mp3"), "{rows:?}");
+    assert!(rows.iter().any(|r| r.file == "plainxy.mp3"), "{rows:?}");
+}
+
+/// C1-L7: a transfer cancelled (or ended) while paused is not reported as
+/// paused afterwards.
+#[test]
+fn a_transfer_cancelled_while_paused_is_not_paused() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["a", "b", "c"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.set_destination(&dest).unwrap();
+    app.start(request()).unwrap();
+    app.pause();
+    app.cancel();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(
+        end["outcome"] == "cancelled" || end["outcome"] == "finished",
+        "{end}"
+    );
+    assert_eq!(
+        app.status(),
+        TransferStatus {
+            running: false,
+            paused: false
+        }
+    );
+}
+
+/// C2-L2: a queued file replaced by a link after the queue changed is not a
+/// dead end: "Skip this file" takes out that file (not the one that had its
+/// place in the last transfer), and "Remove missing files from the queue"
+/// takes out replaced and missing files in one undoable step.
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_link_can_be_skipped_or_removed() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["a", "b", "c", "d", "e"]);
+    let outside = music(t.path(), "outside", &["x"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.sort(SortKey::FileName, false);
+    app.set_destination(&dest).unwrap();
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+
+    // The queue changes ("a" goes), then "c" is replaced by a link.
+    let first = app.queue_state().order[0];
+    app.remove(&[first]);
+    let swap = |name: &str| {
+        std::fs::remove_file(src.join(name)).unwrap();
+        std::os::unix::fs::symlink(outside.join("x.mp3"), src.join(name)).unwrap();
+    };
+    swap("c.mp3");
+    let e = app.start(request()).unwrap_err();
+    assert_eq!((e.code.as_str(), e.index), ("QFO-E107", Some(1)), "{e:?}");
+    let names = |app: &App| -> Vec<String> {
+        let order = app.queue_state().order;
+        app.rows(&order).into_iter().map(|r| r.file).collect()
+    };
+    let state = app.skip_file(1).unwrap();
+    assert_eq!(state.order.len(), 3);
+    assert_eq!(
+        names(&app),
+        ["b.mp3", "d.mp3", "e.mp3"],
+        "the replaced file was skipped"
+    );
+    // Going on (Resume / Retry, as the interface does after a skip).
+    app.resume_after_stop().unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    // C2-L4: the user's skip is counted as skipped (the other three get
+    // new numbers in the new order, so they are copied now).
+    assert_eq!(
+        [&end["copied"], &end["already_there"], &end["skipped"]],
+        [3, 0, 1],
+        "{end}"
+    );
+
+    // "Remove missing files": a replaced one and a missing one, one step.
+    swap("d.mp3");
+    std::fs::remove_file(src.join("e.mp3")).unwrap();
+    assert_eq!(app.start(request()).unwrap_err().code, "QFO-E107");
+    let r = app.remove_unavailable().unwrap();
+    assert_eq!(r.removed, 2);
+    assert_eq!(names(&app), ["b.mp3"]);
+    assert_eq!(app.undo().order.len(), 3, "one undo brings both back");
+    app.redo();
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+
+    // Only replaced files, which leave the queue empty: still removed.
+    swap("b.mp3");
+    let r = app.remove_unavailable().unwrap();
+    assert_eq!((r.removed, r.state.order.len()), (1, 0));
+}
+
+/// C1-M2: a queued file that is gone blocks the transfer with an error
+/// naming its position; "Remove missing files from the queue" and "Skip
+/// this file" take tracks out (undoably) so the transfer can go on.
+#[test]
+fn missing_files_can_be_removed_or_skipped_and_the_transfer_goes_on() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["a", "b", "c", "d"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.sort(SortKey::FileName, false);
+    app.set_destination(&dest).unwrap();
+
+    // "b" is moved away: the check refuses, naming its position.
+    std::fs::rename(src.join("b.mp3"), t.path().join("b-moved.mp3")).unwrap();
+    let e = app.start(request()).unwrap_err();
+    assert_eq!((e.code.as_str(), e.index), ("QFO-E115", Some(1)), "{e:?}");
+    let json = serde_json::to_value(&e).unwrap();
+    assert_eq!(json["index"], 1);
+
+    let r = app.remove_unavailable().unwrap();
+    assert_eq!((r.removed, r.state.order.len()), (1, 3));
+    assert!(r.state.can_undo);
+    // Nothing else is missing: a second call removes nothing.
+    assert_eq!(app.remove_unavailable().unwrap().removed, 0);
+
+    // Skip: the file at a transfer position is taken out of the queue.
+    std::fs::remove_file(src.join("c.mp3")).unwrap();
+    let e = app.start(request()).unwrap_err();
+    assert_eq!(e.index, Some(1), "c is now second: {e:?}");
+    let state = app.skip_file(1).unwrap();
+    assert_eq!(state.order.len(), 2);
+    assert_eq!(app.skip_file(7).unwrap_err().code, "QFO-E114");
+
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 2, "{end}");
+    assert_eq!(end["verify"]["ok"], true, "{end}");
 }
 
 /// Q4: the queue, destination and options survive closing QFO; on the next
@@ -549,7 +912,7 @@ fn the_session_is_kept_and_an_unfinished_transfer_resumes() {
     let app = Arc::new(App::new(journal.clone(), emit(&tx)).with_session_dir(session.clone()));
     let s = app.restore_session().unwrap();
     assert_eq!(s.state.order.len(), 3);
-    assert_eq!(s.destination.unwrap().volume_name, "dest");
+    assert_eq!(s.destination.unwrap().folder, "dest");
     let size = std::fs::metadata(dest.join(j.entries[0].final_name.as_deref().unwrap()))
         .unwrap()
         .len();
@@ -581,6 +944,128 @@ fn the_session_is_kept_and_an_unfinished_transfer_resumes() {
     std::fs::write(session.join("session.json"), b"{ not json").unwrap();
     let fresh = App::new(journal, emit(&tx)).with_session_dir(session);
     assert!(fresh.restore_session().is_none());
+}
+
+/// C2-M1: acting during start-up (Add folder within a second of opening a
+/// big saved session) neither drops the restored queue nor overwrites the
+/// saved session: the change waits for the restore and applies on top.
+#[test]
+fn a_change_during_start_up_waits_for_the_restored_session() {
+    let t = tempfile::tempdir().unwrap();
+    let journal = t.path().join("journal");
+    let session = t.path().join("session");
+    std::fs::create_dir_all(&journal).unwrap();
+    let saved = music(t.path(), "saved", &["one", "two", "three", "four"]);
+    let later = music(t.path(), "later", &["five", "six"]);
+    let emit: Emit = Arc::new(|_, _| {});
+    {
+        let app = App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone());
+        assert!(app.restore_session().is_none(), "nothing saved yet");
+        app.grant(std::slice::from_ref(&saved));
+        app.add_paths(std::slice::from_ref(&saved)).unwrap();
+        app.save_session().unwrap();
+    }
+    let session_file = std::fs::read(session.join("session-queue.qfo.json")).unwrap();
+
+    // Closing before the session was read keeps it as it was.
+    let early = App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone());
+    early.save_session().unwrap();
+    assert_eq!(
+        std::fs::read(session.join("session-queue.qfo.json")).unwrap(),
+        session_file,
+        "an unread session is never overwritten"
+    );
+
+    // The user adds a folder before the interface asked for the session.
+    let app =
+        Arc::new(App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone()));
+    app.grant(std::slice::from_ref(&later));
+    let added = app.add_paths(std::slice::from_ref(&later)).unwrap();
+    assert_eq!(added.added, 2);
+    assert_eq!(app.queue_state().order.len(), 6, "restored 4 + added 2");
+    let s = app
+        .restore_session()
+        .expect("the restored session is still offered");
+    assert_eq!(s.state.order.len(), 6, "shown as it is now");
+    // Undo takes back the user's addition, not the restored queue.
+    assert!(s.state.can_undo);
+    assert_eq!(app.undo().order.len(), 4);
+    assert_eq!(app.redo().order.len(), 6);
+    app.save_session().unwrap();
+    drop(app);
+    let next = App::new(journal.clone(), Arc::clone(&emit)).with_session_dir(session.clone());
+    assert_eq!(next.restore_session().unwrap().state.order.len(), 6);
+
+    // Restoring in the background while changes arrive from other threads:
+    // every change lands after the restore, none is lost.
+    let app = Arc::new(App::new(journal, emit).with_session_dir(session));
+    app.grant(std::slice::from_ref(&later));
+    app.start_restore();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let app = Arc::clone(&app);
+            let later = later.clone();
+            std::thread::spawn(move || app.add_paths(&[later]).unwrap())
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    let s = app.restore_session().expect("restored");
+    assert!(s.state.order.len() >= 6, "{} tracks", s.state.order.len());
+    assert!(app.restore_session().is_none(), "offered once");
+}
+
+/// C1-L8 (cycle 2 remainder): the transfer dates its files exactly as the
+/// Transfer dialog's preview said, even when it starts seconds later; a
+/// folder on no listed drive is still named.
+#[test]
+fn the_dates_are_the_ones_the_dialog_showed() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal.clone(), emit));
+    let src = music(t.path(), "src", &["a", "b", "c"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    let d = app.set_destination(&dest).unwrap();
+    assert_eq!(
+        (d.volume_name.as_str(), d.folder.as_str()),
+        ("This computer", "dest")
+    );
+    let shown = app.plan(&request()).unwrap();
+    assert!(shown.first_date_secs > 0);
+    // The user reads the dialog for a while before starting.
+    std::thread::sleep(Duration::from_millis(2100));
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    let canonical = std::fs::canonicalize(&dest).unwrap();
+    let j = qfo_core::journal::Journal::load_for(&journal, &canonical)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        j.base_time_secs, shown.first_date_secs,
+        "the previewed dates"
+    );
+    let first = dest.join(j.entries[0].final_name.as_deref().unwrap());
+    let mtime = std::fs::metadata(first)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(mtime, shown.first_date_secs);
 }
 
 // ---------------------------------------------------------------- phones
@@ -1227,4 +1712,73 @@ fn the_activity_log_records_a_session_and_hides_names() {
     app.log_set_debug(false);
     assert!(!app.log().debug());
     assert_eq!(app.log_view(0, false).lines[0].text, "Debug logging off");
+}
+
+/// Upgrade data test: a session saved by the earliest QFO (session format 1
+/// beside a queue file in the earliest queue format, see
+/// `crates/qfo-core/tests/fixtures/upgrade/`) is restored by today's app with
+/// nothing lost, and its transfer still runs.
+#[test]
+fn the_earliest_saved_session_is_restored_and_still_transfers() {
+    let t = tempfile::tempdir().unwrap();
+    let root = real(t.path());
+    let esc = root.to_str().unwrap().replace('\\', "\\\\");
+    let journal = root.join("journal");
+    let session = root.join("session");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::create_dir_all(root.join("dest")).unwrap();
+    // A Windows checkout may turn line endings into CRLF.
+    let queue = include_str!("../../crates/qfo-core/tests/fixtures/upgrade/queue-v1-earliest.json")
+        .replace("\r\n", "\n")
+        .replace("@ROOT@", &esc);
+    // The fixture's file identity came from another computer (where it was
+    // saved, it matched): here it would name a different file.
+    let id = ",\n      \"source_id\": {\n        \"dev\": 2049,\n        \"ino\": 1311\n      }";
+    assert!(queue.contains(id));
+    let queue = queue.replace(id, "");
+    std::fs::write(session.join("session-queue.qfo.json"), queue).unwrap();
+    let saved = include_str!("../../crates/qfo-core/tests/fixtures/upgrade/session-v1.json")
+        .replace("@ROOT@", &esc);
+    std::fs::write(session.join("session.json"), saved).unwrap();
+    for (i, f) in [
+        "music/Night Drive/CD1/track 1.mp3",
+        "music/Night Drive/CD1/track 10.mp3",
+        "music/Voice memos/Voice memo 12.wav",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = root.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut bytes = MP3.to_vec();
+        bytes.extend_from_slice(format!("unique {i}").as_bytes());
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.send(v);
+        }
+    });
+    let app = Arc::new(App::new(journal, emit).with_session_dir(session));
+    let s = app.restore_session().expect("the old session is restored");
+    assert_eq!(s.state.name, "Road trip");
+    assert_eq!(s.state.order, [1, 3, 2], "the saved order is kept");
+    assert_eq!(s.destination.as_ref().unwrap().folder, "dest");
+    assert_eq!(s.unfinished, None);
+    let req = s.request.expect("the last transfer's options are kept");
+    assert_eq!(req, request());
+    let rows = app.rows(&s.state.order);
+    let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, ["Ignition", "Tunnel", "Voice memo 12"]);
+    assert_eq!(rows[0].album, "Night Drive");
+    assert_eq!((rows[0].disc, rows[0].track), (Some(1), Some(1)));
+    // The restored session transfers, with the restored options.
+    app.start(req).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 3, "{end}");
+    assert_eq!(end["verify"]["ok"], true, "{end}");
 }

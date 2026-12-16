@@ -1,0 +1,1 @@
+{"version":1,"name":"Road trip","dest":"@ROOT@/dest","request":{"method":"both","playlist":true,"verify":true,"conflict":"keep_both","replace_earlier":false}}

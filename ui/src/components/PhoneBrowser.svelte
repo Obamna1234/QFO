@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   // QFO's own phone browser: phones are not folders the system's file
   // dialogs can open. Everything listed comes from the backend, with
   // opaque tokens; only tokens go back (never a path).
@@ -143,8 +144,8 @@
     <div class="dialog-head">
       <span class="pic"><Icon name="phone" size={20} /></span>
       <div>
-        <h2 id="phone-title">{title}</h2>
-        <p>{level?.phone_name ?? ""}{source ? " · Pick folders or tracks, or add the whole folder you are in." : " · The music goes into the folder you are in."}</p>
+        <h2 id="phone-title">{safeText(title)}</h2>
+        <p>{safeText(level?.phone_name ?? "")}{source ? " · Pick folders or tracks, or add the whole folder you are in." : " · The music goes into the folder you are in."}</p>
       </div>
       <button type="button" class="btn icon ghost" aria-label="Close" onclick={() => (adding ? stopAdding() : browser.done(false))}><Icon name="x" /></button>
     </div>
@@ -153,9 +154,9 @@
       {#each level?.crumbs ?? [] as c, i (i)}
         {#if i > 0}<Icon name="chev-right" size={12} />{/if}
         {#if i < (level?.crumbs.length ?? 0) - 1}
-          <button type="button" class="crumb" onclick={() => open(c.token)} disabled={loading || working}>{c.name}</button>
+          <button type="button" class="crumb" onclick={() => open(c.token)} disabled={loading || working}>{safeText(c.name)}</button>
         {:else}
-          <span class="crumb here" aria-current="location">{c.name}</span>
+          <span class="crumb here" aria-current="location">{safeText(c.name)}</span>
         {/if}
       {/each}
     </nav>
@@ -164,7 +165,7 @@
       {#if error}
         <div class="problem" role="alert">
           <Icon name="err" size={16} />
-          <div><b><span class="mono">{error.code}</span> {error.message}</b>{#if error.fix}<small>{error.fix}</small>{/if}</div>
+          <div><b><span class="mono">{error.code}</span> {safeText(error.message)}</b>{#if error.fix}<small>{safeText(error.fix)}</small>{/if}</div>
         </div>
       {/if}
       {#if loading}
@@ -180,17 +181,17 @@
                   class:on={picked.has(e.token)}
                   role="checkbox"
                   aria-checked={picked.has(e.token)}
-                  aria-label="Pick {e.name}"
+                  aria-label="Pick {safeText(e.name)}"
                   onclick={() => toggle(e.token)}
                   data-autofocus={i === 0 ? true : undefined}
                 >{#if picked.has(e.token)}<Icon name="check" size={12} />{/if}</button>
               {/if}
               {#if e.folder}
                 <button type="button" class="entry" onclick={() => open(e.token)} disabled={working} data-autofocus={!source && i === 0 ? true : undefined}>
-                  <Icon name="folder" size={16} /><span class="nm">{e.name}</span><Icon name="chev-right" size={14} />
+                  <Icon name="folder" size={16} /><span class="nm">{safeText(e.name)}</span><Icon name="chev-right" size={14} />
                 </button>
               {:else}
-                <span class="entry file"><Icon name="music" size={16} /><span class="nm">{e.name}</span><span class="sz">{bytes(e.size)}</span></span>
+                <span class="entry file"><Icon name="music" size={16} /><span class="nm">{safeText(e.name)}</span><span class="sz">{bytes(e.size)}</span></span>
               {/if}
             </li>
           {:else}

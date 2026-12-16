@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   // "Preview before copying": exactly the text Copy to clipboard copies.
   // The backend keeps this preview's text and writes only that.
   import { onMount, tick } from "svelte";
@@ -105,8 +106,8 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <pre class="pre mono" tabindex="0" aria-label="Text to copy">{#each lines as l, i (i)}<span class={l.kind === "head" ? "head" : ""}
             >{l.time}{#if l.mark}<span class={l.kind}>{l.mark}</span>{/if}{#each placeholders(l.rest) as p, j (j)}{#if p.ph}<span
-                  class="ph">{p.text}</span
-                >{:else}{p.text}{/if}{/each}</span
+                  class="ph">{safeText(p.text)}</span
+                >{:else}{safeText(p.text)}{/if}{/each}</span
           >{"\n"}{/each}</pre>
       <div class="pv-opt">
         <button

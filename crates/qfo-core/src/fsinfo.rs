@@ -37,7 +37,8 @@ impl FsKind {
         let n = name.trim().to_ascii_lowercase();
         let n = n.strip_prefix("fuse.").unwrap_or(&n);
         match n {
-            "vfat" | "msdos" | "fat" | "fat32" | "fat16" | "fat12" => FsKind::Fat32,
+            // "fuse.fusefat": FAT through FUSE (finding C1-L10).
+            "vfat" | "msdos" | "fat" | "fat32" | "fat16" | "fat12" | "fusefat" => FsKind::Fat32,
             "exfat" => FsKind::ExFat,
             "ntfs" | "ntfs3" | "ntfs-3g" => FsKind::Ntfs,
             "ext4" | "ext3" | "ext2" => FsKind::Ext4,
@@ -774,6 +775,7 @@ mod tests {
         assert_eq!(FsKind::from_name("hfs"), FsKind::HfsPlus);
         assert_eq!(FsKind::from_name("btrfs"), FsKind::Other);
         assert_eq!(FsKind::from_name("fuseblk"), FsKind::Other);
+        assert_eq!(FsKind::from_name("fuse.fusefat"), FsKind::Fat32);
     }
 
     #[test]
