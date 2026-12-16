@@ -4,11 +4,12 @@
 
 use crate::app::{App, Confirmation};
 use crate::dto::*;
+use crate::file_dialog::Dialog;
 use qfo_core::audio::AUDIO_EXTENSIONS;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, State};
-use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 
 type Shared<'a> = State<'a, Arc<App>>;
 
@@ -82,6 +83,10 @@ pub fn confirm_natively<R: Runtime>(app: &AppHandle<R>, c: &Confirmation) -> boo
     if let Some(w) = app.get_webview_window("main") {
         d = d.parent(&w);
     }
+    #[cfg(feature = "e2e-hooks")]
+    if let Some(answer) = crate::e2e_hooks::confirm(&c.title) {
+        return answer;
+    }
     d.blocking_show()
 }
 
@@ -90,11 +95,7 @@ fn path_of(fp: FilePath) -> Option<PathBuf> {
 }
 
 /// A file dialog attached to the main window, starting in `start` if given.
-fn dialog<R: Runtime>(
-    app: &AppHandle<R>,
-    title: &str,
-    start: Option<PathBuf>,
-) -> FileDialogBuilder<R> {
+fn dialog<R: Runtime>(app: &AppHandle<R>, title: &str, start: Option<PathBuf>) -> Dialog<R> {
     let mut d = app.dialog().file().set_title(title);
     if let Some(w) = app.get_webview_window("main") {
         d = d.set_parent(&w);
@@ -102,7 +103,7 @@ fn dialog<R: Runtime>(
     if let Some(dir) = start {
         d = d.set_directory(dir);
     }
-    d
+    Dialog::new(d, title)
 }
 
 // ---------------------------------------------------------------- queue

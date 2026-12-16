@@ -1,0 +1,152 @@
+name: Real-user simulation
+
+# Weekly (and by hand), on real Windows, macOS and Linux machines (RomCrate style): builds the release app
+# and CLI exactly as a release would (no test hooks), makes a messy music library, uses the CLI like a user
+# at a terminal, opens the release app and checks it stays up, installs / updates / uninstalls it
+# (Linux .deb, Windows NSIS), and on Linux and Windows also drives a test build of the app through a whole
+# journey and a "difficult user" with a new seed each week. Logs and screenshots are kept for review.
+# No secrets are used.
+
+on:
+  schedule:
+    - cron: "41 3 * * 2" # every Tuesday
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Seed for the library and the difficult user (empty: this run's number)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulate
+  cancel-in-progress: false
+
+jobs:
+  simulate:
+    name: Simulate (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-22.04, exe: "", installer: "*.deb" }
+          - { name: Windows, os: windows-latest, exe: ".exe", installer: "*-setup.exe" }
+          - { name: macOS, os: macos-latest, exe: "", installer: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      QFO_SEED: ${{ inputs.seed || github.run_number }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - name: Work folder
+        run: echo "SIM=$RUNNER_TEMP/sim" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build the release app, installers and CLI (as a release would)
+        run: bash .github/scripts/build-release.sh "$SIM/release"
+
+      - name: CLI like a user (messy library plus 300 more tracks)
+        if: always()
+        run: bash .github/scripts/cli-e2e.sh "target/release/qfo$EXE" "$SIM/cli" 300
+
+      - name: Release app opens and keeps running (25 s)
+        if: always()
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get install -y -q xvfb imagemagick > /dev/null
+            xvfb-run -a -s "-screen 0 1400x900x24" bash .github/scripts/smoke-launch.sh target/release/qfo-app "$SIM/smoke" 25
+          else
+            bash .github/scripts/smoke-launch.sh "target/release/qfo-app$EXE" "$SIM/smoke" 25
+          fi
+
+      - name: WebDriver tools
+        if: always() && runner.os != 'macOS'
+        run: bash .github/scripts/install-e2e-tools.sh
+
+      - name: The last published release's installer (to update from)
+        if: always() && matrix.installer != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATTERN: ${{ matrix.installer }}
+        run: |
+          mkdir -p "$SIM/previous"
+          TAG=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" --pattern "$PATTERN" --dir "$SIM/previous" || true
+          fi
+          ls -la "$SIM/previous"
+
+      - name: Install, update and uninstall
+        if: always() && matrix.installer != ''
+        env:
+          PATTERN: ${{ matrix.installer }}
+        run: |
+          NEW=$(find "$SIM/release" -maxdepth 1 -name "$PATTERN" | head -n 1)
+          OLD=$(find "$SIM/previous" -maxdepth 1 -name "$PATTERN" 2>/dev/null | head -n 1 || true)
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 1400x900x24" bash .github/scripts/upgrade-test.sh "$NEW" target/release/qfo "$SIM/upgrade" "$OLD"
+          else
+            bash .github/scripts/upgrade-test.sh "$NEW" "target/release/qfo$EXE" "$SIM/upgrade" "$OLD"
+          fi
+
+      - name: Use the app like a person (test build, new seed)
+        if: always() && runner.os != 'macOS'
+        env:
+          QFO_E2E_OUT: ${{ runner.temp }}/sim/e2e
+          QFO_E2E_WORK: ${{ runner.temp }}
+          QFO_APP: target/debug/qfo-app${{ matrix.exe }}
+          QFO_CLI: target/debug/qfo${{ matrix.exe }}
+        run: |
+          npx tauri build --debug --no-bundle --ci --features e2e-hooks
+          cargo build --locked -p qfo-cli
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 1400x900x24" node e2e/run.mjs
+          else
+            node e2e/run.mjs
+          fi
+
+      - name: Summary
+        if: always()
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          {
+            echo "### Simulation on $NAME (seed $QFO_SEED)"
+            echo
+            cat "$SIM/e2e/report.md" 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The built installers are not kept here (release.yml makes those): logs and screenshots only.
+          rm -rf "$SIM/release" "$SIM/previous" "$SIM/cli/library" "$SIM/cli/dest" "$SIM/upgrade/library" "$SIM/upgrade/To the car"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: simulate-${{ matrix.name }}
+          path: ${{ runner.temp }}/sim
+          retention-days: 14

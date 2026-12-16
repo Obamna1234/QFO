@@ -5,6 +5,9 @@ mod activity;
 mod app;
 mod commands;
 mod dto;
+#[cfg(feature = "e2e-hooks")]
+mod e2e_hooks;
+mod file_dialog;
 mod grants;
 
 #[cfg(test)]
@@ -36,6 +39,16 @@ fn phone_backend() -> Option<Arc<dyn qfo_devices::phone::PhoneBackend>> {
     {
         None
     }
+}
+
+/// The app's own data folder (resume journals, the session, the phone key
+/// salt). End-to-end test builds may use a test folder instead.
+fn data_dir<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<std::path::PathBuf> {
+    #[cfg(feature = "e2e-hooks")]
+    if let Some(d) = e2e_hooks::data_dir() {
+        return Ok(d);
+    }
+    app.path().app_data_dir()
 }
 
 /// How often the Troubleshooting panel hears that the log changed.
@@ -77,15 +90,16 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
             // The resume journals live in the app's own data folder.
-            let journal_dir = app.path().app_data_dir()?.join("journals");
+            let data = data_dir(app)?;
+            let journal_dir = data.join("journals");
             std::fs::create_dir_all(&journal_dir)?;
             let emit: Emit = Arc::new(move |name, payload| {
                 let _ = handle.emit(name, payload);
             });
-            let session_dir = app.path().app_data_dir()?.join("session");
+            let session_dir = data.join("session");
             // Phone keys are salted per installation (before any phone is
             // seen).
-            qfo_core::phonepath::set_install_salt(app::install_salt(&app.path().app_data_dir()?));
+            qfo_core::phonepath::set_install_salt(app::install_salt(&data));
             let asker = app.handle().clone();
             log.record(qfo_log::Entry::info().t("QFO started. Debug logging off"));
             log.record(qfo_log::Entry::info().t("Watching for devices"));
@@ -111,6 +125,8 @@ fn main() {
             }
             app.manage(state);
             app.manage(Watcher(watches));
+            #[cfg(feature = "e2e-hooks")]
+            e2e_hooks::watch_close_requests(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -237,6 +253,54 @@ mod tests {
         assert!(!app.contains("[[bin]]"));
         assert!(cli.contains("[[bin]]\nname = \"qfo\"\n"));
         assert!(include_str!("../tauri.conf.json").contains("\"productName\": \"QFO\""));
+    }
+
+    /// The end-to-end test hooks answer file dialogs from a file: they
+    /// must never be part of a release. The feature is off by default,
+    /// refuses to compile without debug assertions, and no workflow that
+    /// builds a release or an installer turns it on.
+    #[test]
+    fn release_builds_have_no_test_hooks() {
+        let manifest = include_str!("../Cargo.toml").replace("\r\n", "\n");
+        let features = manifest
+            .split("[features]")
+            .nth(1)
+            .expect("[features] section")
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(features.contains("e2e-hooks = []"), "{features}");
+        let default = features
+            .lines()
+            .find(|l| l.trim_start().starts_with("default"))
+            .unwrap_or("default = []");
+        assert!(!default.contains("e2e"), "{default}");
+        let hooks = include_str!("e2e_hooks.rs").replace("\r\n", "\n");
+        assert!(hooks.contains("#[cfg(not(debug_assertions))]\ncompile_error!"));
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        assert!(main.contains("#[cfg(feature = \"e2e-hooks\")]\nmod e2e_hooks;"));
+        // Release builds: never.
+        for f in [
+            include_str!("../../.github/workflows/release.yml"),
+            include_str!("../../.github/scripts/build-release.sh"),
+        ] {
+            assert!(
+                !f.contains("e2e-hooks"),
+                "a release build turns the test hooks on"
+            );
+        }
+        // Other workflows only with a debug build.
+        for f in [
+            include_str!("../../.github/workflows/simulate.yml"),
+            include_str!("../../.github/workflows/e2e.yml"),
+        ] {
+            for line in f.lines().filter(|l| l.contains("--features e2e-hooks")) {
+                assert!(
+                    line.contains("--debug"),
+                    "test hooks outside a debug build: {line}"
+                );
+            }
+        }
     }
 
     #[test]

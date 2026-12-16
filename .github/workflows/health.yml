@@ -1,0 +1,77 @@
+name: Health check
+
+# Every day (Sevbify style): checks that everything QFO depends on still works, and fails loudly (a red run
+# and GitHub's failure e-mail to the owner) if not:
+#   - Rust and npm dependencies still resolve exactly from the lockfiles,
+#   - no new known vulnerabilities or licence / source problems (cargo audit, cargo deny, npm audit),
+#   - the qfo CLI still builds, and a small real transfer with each order method is byte-identical and in
+#     order on disk.
+# Also run by hand: Actions > Health check > Run workflow. No secrets are used.
+
+on:
+  schedule:
+    - cron: "29 5 * * *" # every day
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    name: Dependencies, audits and a tiny transfer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Rust dependencies resolve from Cargo.lock
+        run: cargo fetch --locked
+
+      - name: npm dependencies resolve from package-lock.json
+        run: npm ci --ignore-scripts
+
+      - name: cargo audit
+        if: always()
+        run: |
+          cargo install --locked cargo-audit@0.23.0
+          cargo audit
+
+      - name: cargo deny (advisories, licences, bans, sources)
+        if: always()
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories licenses bans sources
+
+      - name: npm audit
+        if: always()
+        run: npm audit --audit-level=high
+
+      - name: The CLI builds
+        if: always()
+        run: cargo build --locked --release -p qfo-cli
+
+      - name: A tiny transfer works (each order method, byte-identical, in order)
+        if: always()
+        run: bash .github/scripts/cli-e2e.sh target/release/qfo "$RUNNER_TEMP/health"
+
+      - name: Fail loudly
+        if: failure()
+        run: |
+          {
+            echo "## Health check FAILED"
+            echo
+            echo "Something QFO depends on stopped working (a dependency, a new advisory, or the CLI itself)."
+            echo "See the failed step above. Nothing is released while this is red."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=Health check::QFO's daily health check failed. See the run summary."
+          exit 1

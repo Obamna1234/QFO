@@ -1,0 +1,254 @@
+name: Release (draft only)
+
+# Builds QFO's installers for a version tag, adds SHA256SUMS and a minisign signature over it, and creates
+# a DRAFT GitHub release. It never publishes anything: the owner reviews the draft and publishes it by hand,
+# and only after every test has passed on that exact commit and the owner has said "release it"
+# (CLAUDE.md). Beta first: a tag like v0.2.0-1 makes a pre-release draft (a number after the dash, because
+# Windows .msi installers allow nothing else), v0.2.0 the stable one. No version is bumped here.
+#
+# Runs only for a pushed v* tag, or by hand for an existing v* tag. Before anything is built, the gate
+# checks the tag's commit is on main, its CI and end-to-end runs are green, and the version in the code is
+# the tag's. Builds get no secrets. Only the `sign` job uses the protected `release` environment (main and
+# v* tags only), for MINISIGN_SECRET_KEY / MINISIGN_PASSWORD, which are never printed.
+#
+# Installers are not code-signed (no Windows certificate, no Apple Developer ID / notarisation yet): the
+# signed SHA256SUMS is how a download is checked (docs/RELEASING.md).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to make a draft release for: v0.2.0-1 (beta) or v0.2.0 (stable)"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Gate (tag on main, CI and e2e green, versions match)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.check.outputs.sha }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - name: Which tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then TAG="$INPUT_TAG"; else TAG="$REF_NAME"; fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$'; then
+            echo "::error title=Release::'$TAG' is not a version tag like v0.2.0-1 (beta) or v0.2.0 (stable)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          case "$TAG" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag commit is on main, green, and has the tag's version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error title=Release::$TAG ($SHA) is not on main"; exit 1
+          fi
+          V="${TAG#v}"
+          for f in "src-tauri/tauri.conf.json:$(jq -r .version src-tauri/tauri.conf.json)" \
+                   "package.json:$(jq -r .version package.json)" \
+                   "Cargo.toml:$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"; do
+            if [ "${f#*:}" != "$V" ]; then
+              echo "::error title=Release::${f%%:*} says version ${f#*:}, the tag says $V (ask the owner before bumping)"; exit 1
+            fi
+          done
+          for wf in ci.yml e2e.yml; do
+            ok=$(gh api "repos/$REPO/actions/workflows/$wf/runs?head_sha=$SHA&status=success&per_page=1" --jq '.total_count')
+            if [ "${ok:-0}" -lt 1 ]; then
+              echo "::error title=Release::$wf has no green run on $SHA. Run it on this commit and wait for it to pass."; exit 1
+            fi
+            echo "$wf passed on $SHA"
+          done
+          if gh api "repos/$REPO/releases/tags/$TAG" --jq '.draft' > "$RUNNER_TEMP/draft" 2>/dev/null && [ "$(cat "$RUNNER_TEMP/draft")" = "false" ]; then
+            echo "::error title=Release::$TAG is already published; a published release is never replaced"; exit 1
+          fi
+          test -f docs/minisign.pub || { echo "::error title=Release::docs/minisign.pub (the release public key) is not in this commit"; exit 1; }
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: gate
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-22.04, exe: "" }
+          - { name: Windows, os: windows-latest, exe: ".exe" }
+          - { name: macOS, os: macos-latest, exe: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    # No secrets here, and no build cache (a cache could be written by a branch build).
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf xvfb imagemagick
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build installers and the CLI
+        run: bash .github/scripts/build-release.sh "$RUNNER_TEMP/out"
+
+      - name: The release app opens and keeps running (25 s)
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 1400x900x24" bash .github/scripts/smoke-launch.sh target/release/qfo-app "$RUNNER_TEMP/smoke" 25
+          else
+            bash .github/scripts/smoke-launch.sh "target/release/qfo-app$EXE" "$RUNNER_TEMP/smoke" 25
+          fi
+
+      - name: Install, update from the last release, uninstall (Linux .deb)
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/scripts/install-e2e-tools.sh
+          mkdir -p "$RUNNER_TEMP/previous"
+          PREV=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
+          if [ -n "$PREV" ]; then gh release download "$PREV" --pattern '*.deb' --dir "$RUNNER_TEMP/previous" || true; fi
+          NEW=$(find "$RUNNER_TEMP/out" -maxdepth 1 -name '*.deb' | head -n 1)
+          OLD=$(find "$RUNNER_TEMP/previous" -maxdepth 1 -name '*.deb' | head -n 1)
+          xvfb-run -a -s "-screen 0 1400x900x24" bash .github/scripts/upgrade-test.sh "$NEW" target/release/qfo "$RUNNER_TEMP/upgrade" "$OLD"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.name }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Checksums, signature and draft release
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # The only job with the release secrets: protected environment, main and v* tags only.
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Only the expected files
+        run: |
+          ls -la dist
+          extra=""
+          for f in dist/*; do
+            n=$(basename "$f")
+            if ! printf '%s\n' "$n" | grep -qxE 'QFO_[0-9A-Za-z.+-]+_(amd64\.deb|x64-setup\.exe|x64_en-US\.msi|(aarch64|x64)\.dmg)|QFO-[0-9A-Za-z.+-]+\.x86_64\.rpm|qfo-[0-9A-Za-z.+-]+-[a-z0-9_]+-[a-z0-9_-]+\.(tar\.gz|zip)'; then
+              extra="$extra $n"
+            fi
+          done
+          if [ -n "$extra" ]; then echo "::error title=Release::unexpected files:$extra"; exit 1; fi
+          for want in '*.deb' '*-setup.exe' '*.msi' '*.dmg' 'qfo-*'; do
+            if [ -z "$(find dist -maxdepth 1 -name "$want")" ]; then echo "::error title=Release::missing $want"; exit 1; fi
+          done
+
+      - name: Install minisign
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign > /dev/null
+
+      - name: SHA-256 checksums
+        run: bash .github/scripts/checksums.sh dist
+
+      - name: Sign the checksums (key from the release environment, never printed)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: bash .github/scripts/sign-checksums.sh dist/SHA256SUMS "QFO $TAG"
+
+      - name: Verify with the public key in the repository
+        run: bash .github/scripts/verify-checksums.sh dist docs/minisign.pub
+
+      - name: Create the draft release (never published here)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          PRERELEASE: ${{ needs.gate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo "**Draft: not published.** The owner publishes it by hand after the release review."
+            echo
+            echo "Check a download: \`minisign -Vm SHA256SUMS -p minisign.pub\` (public key in docs/minisign.pub),"
+            echo "then \`sha256sum -c SHA256SUMS --ignore-missing\`."
+            echo "The installers are not code-signed yet: Windows SmartScreen and macOS Gatekeeper will warn."
+            echo
+            awk '/^## /{n++} n==1' CHANGELOG.md
+          } > "$RUNNER_TEMP/notes.md"
+          flags=(--draft --verify-tag --title "QFO $TAG" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "::error title=Release::$TAG is already published"; exit 1
+            fi
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" "${flags[@]}" dist/*
+          fi
+          echo "Draft release $TAG ready for review: nothing was published." >> "$GITHUB_STEP_SUMMARY"

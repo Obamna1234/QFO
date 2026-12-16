@@ -36,5 +36,11 @@ getrandom = "0.3.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
 
+[features]
+# Test hooks for the end-to-end UI tests (e2e/): file dialog answers and a
+# test data folder. Debug builds only (a release build with it does not
+# compile); never turned on by the release or simulation workflows.
+e2e-hooks = []
+
 [dev-dependencies]
 tempfile = "3.27.0"
