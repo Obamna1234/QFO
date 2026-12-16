@@ -17,6 +17,7 @@ import {
   type Volume,
 } from "./api";
 import * as sel from "./selection";
+import { stepTarget } from "./reorder";
 import { plural } from "./format";
 import { isActive, type Phase } from "./transfer";
 
@@ -238,6 +239,27 @@ export class AppState {
   async move(ids: number[], to: number): Promise<void> {
     if (!ids.length) return;
     await this.op(() => api.queueMove(ids, to));
+  }
+
+  private moves: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Moves the selected tracks one step up or down (Alt+Arrow). Steps run one
+   * after another, each from the order the one before left, so fast key
+   * presses are never lost (finding R9). Resolves to the new position, or
+   * null if nothing moved.
+   */
+  stepSelected(dir: -1 | 1): Promise<number | null> {
+    const next = this.moves.then(async () => {
+      const q = this.queue;
+      const to = stepTarget(q.order, q.selection.ids, dir);
+      if (to === null) return null;
+      await this.move(q.selectedInOrder(), to);
+      q.focus = to;
+      return to;
+    });
+    this.moves = next.catch(() => null);
+    return next;
   }
 
   async saveQueue(): Promise<void> {

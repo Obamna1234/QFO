@@ -9,7 +9,7 @@
     revealScroll,
     visibleWindow,
   } from "../lib/virtual";
-  import { dropTarget, isNoOpDrop, stepTarget } from "../lib/reorder";
+  import { dropTarget, isNoOpDrop } from "../lib/reorder";
   import * as sel from "../lib/selection";
   import { isMac, tableAction } from "../lib/keys";
   import { volumeIcon } from "../lib/devices";
@@ -185,11 +185,8 @@
     if (!selectedIds.size && shown[q.focus] !== undefined) {
       q.selection = { ids: new Set([shown[q.focus]]), anchor: q.focus };
     }
-    const to = stepTarget(q.order, q.selection.ids, dir);
+    const to = await app.stepSelected(dir);
     if (to === null) return;
-    const ids = q.selectedInOrder();
-    await app.move(ids, to);
-    q.focus = to;
     reveal(to);
     app.announce(`Moved to position ${to + 1} of ${q.order.length}`);
   }

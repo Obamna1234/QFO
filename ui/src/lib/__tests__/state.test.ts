@@ -183,3 +183,34 @@ describe("file dialogs (Q10)", () => {
     expect(calls.map((c) => c.cmd)).toContain("chooseDestination");
   });
 });
+
+describe("keyboard moves (R9)", () => {
+  it("applies every fast Alt+Arrow press, one after another", async () => {
+    const { applyMove } = await import("../reorder");
+    const app = new AppState();
+    await app.queue.apply(qs([1, 2, 3, 4, 5]));
+    let order = [1, 2, 3, 4, 5];
+    replies.queueMove = (ids, to) =>
+      new Promise((r) =>
+        setTimeout(() => {
+          order = applyMove(order, new Set(ids as number[]), to as number);
+          r(qs(order));
+        }, 5),
+      );
+    app.queue.selection = { ids: new Set([1]), anchor: 0 };
+    const presses = [app.stepSelected(1), app.stepSelected(1), app.stepSelected(1)];
+    expect(await Promise.all(presses)).toEqual([1, 2, 3]);
+    expect(app.queue.order).toEqual([2, 3, 4, 1, 5]);
+    expect(app.queue.focus).toBe(3);
+    // A failed step does not block the ones after it.
+    replies.queueMove = () => {
+      throw { code: "QFO-E199", message: "no", fix: "" };
+    };
+    await app.stepSelected(1);
+    replies.queueMove = (ids, to) => {
+      order = applyMove(order, new Set(ids as number[]), to as number);
+      return qs(order);
+    };
+    expect(await app.stepSelected(-1)).toBe(2);
+  });
+});
