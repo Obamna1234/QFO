@@ -5,3 +5,7 @@
 # test wrote to a temporary file. The test now builds the header at run time; this
 # entry only covers the commit that still had it as a literal.
 d8b505c0412004be42dfd0c77c43f4e8fe61148f:crates/qfo-core/tests/hostile.rs:private-key:867
+#
+# A made-up 32-hex-digit phone key in an activity-log test (not a credential).
+# The test now builds it at run time; this entry covers the commit with the literal.
+bb307cfd0cf01b55e850b28e4db3b203cee52233:src-tauri/src/activity.rs:generic-api-key:288

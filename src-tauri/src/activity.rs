@@ -290,9 +290,9 @@ mod tests {
         {
             log.record(e);
         }
-        let key = "0123456789abcdef0123456789abcdef";
-        let p0 = vec![phone(key, PhoneState::Locked)];
-        let p1 = vec![phone(key, PhoneState::Ready)];
+        let key = "0123456789abcdef".repeat(2);
+        let p0 = vec![phone(&key, PhoneState::Locked)];
+        let p1 = vec![phone(&key, PhoneState::Ready)];
         for e in phone_changes(&[], &p0)
             .into_iter()
             .chain(phone_changes(&p0, &p1))

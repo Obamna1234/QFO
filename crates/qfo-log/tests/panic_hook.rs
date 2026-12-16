@@ -11,7 +11,7 @@ fn a_panic_is_recorded_without_personal_data() {
     let r = std::thread::Builder::new()
         .name("worker".into())
         .spawn(|| {
-            let p = "/home/bob/Music/Secret Album/Hidden Track.mp3";
+            let p = "/home/bob/Music/Mystery Album/Hidden Track.mp3";
             panic!("could not open {p} for bob@example.com");
         })
         .unwrap()
@@ -25,7 +25,7 @@ fn a_panic_is_recorded_without_personal_data() {
     assert!(l.text.starts_with("Crash (internal error): could not open <HOME>/Music/<folder-1>/<file-1>.mp3 for <email> at "), "{}", l.text);
     assert!(l.text.ends_with(" in thread worker"), "{}", l.text);
     let text = log.export(ExportOptions::default()).text;
-    for secret in ["bob", "Secret Album", "Hidden Track", "example.com"] {
+    for secret in ["bob", "Mystery Album", "Hidden Track", "example.com"] {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
     assert!(l.fix.as_deref().unwrap().contains("Copy the log"));
