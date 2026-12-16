@@ -1327,14 +1327,15 @@ fn earlier_transfer_files_can_be_replaced() {
     );
     assert!(verify_destination(&r.journal, &StdFs).ok());
 
-    // Running week 2 again: same-named earlier files are replaced, not
-    // copied again as "(2)"; without the option they are kept beside.
-    let (_, r) = run(&q2, true);
-    assert_eq!(r.copied, 2);
-    assert!(!dir_names(&dest).iter().any(|n| n.contains("(2)")));
-    let (_, r) = run(&q2, false);
-    assert_eq!(r.copied, 2);
-    assert!(dir_names(&dest).iter().any(|n| n.contains("(2)")));
+    // Running week 2 again: the files QFO already copied, unchanged, are
+    // skipped, never copied again as "(2)", with or without the option
+    // (R11).
+    for replace in [true, false] {
+        let (_, r) = run(&q2, replace);
+        assert_eq!((r.copied, r.skipped), (0, 2));
+        assert!(!dir_names(&dest).iter().any(|n| n.contains("(2)")));
+        assert!(verify_destination(&r.journal, &StdFs).ok());
+    }
     // The manifest only lists files QFO wrote.
     let m = qfo_core::manifest::Manifest::load_for(&jdir, &p2.dest_dir);
     assert!(m
@@ -1718,7 +1719,8 @@ fn resume_after_the_queue_changed() {
         .run(&p2, &StdFs, &o, &TransferControl::default(), &NullSink)
         .unwrap();
     assert_eq!(r.resumed_from, 0);
-    assert_eq!(r.copied, 3);
+    // "002 - b" is already there, exactly as the stopped run copied it.
+    assert_eq!((r.copied, r.skipped), (2, 1));
     assert!(part_files(&dest).is_empty());
     // Only the new set, in the new numbering, is left.
     let names: Vec<String> = r.files.iter().map(|f| f.name.clone()).collect();

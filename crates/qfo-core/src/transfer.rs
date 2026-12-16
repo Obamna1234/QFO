@@ -613,15 +613,11 @@ impl Run<'_> {
         });
 
         // Earlier QFO files by folded name, looked up once per file.
-        let earlier: HashMap<String, ManifestEntry> = if self.opts.replace_earlier {
-            manifest
-                .by_name()
-                .into_iter()
-                .map(|(k, e)| (k, e.clone()))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let earlier: HashMap<String, ManifestEntry> = manifest
+            .by_name()
+            .into_iter()
+            .map(|(k, e)| (k, e.clone()))
+            .collect();
         let mut planned = NameSet::new();
         for f in &plan.files {
             planned.insert(&f.dest_name);
@@ -860,6 +856,31 @@ impl Run<'_> {
                 }
             }
         }
+        if exists(&name)? && self.already_copied(&name, &mut src, meta0.len(), manifest, buf)? {
+            // QFO copied exactly this file here before, and it is unchanged:
+            // it is skipped whatever the conflict choice, never copied
+            // again as "name (2)" (finding R11).
+            let mut reason = "already copied by an earlier transfer".to_string();
+            if let Some(t) = &times {
+                if self.fs.set_times(&dest.join(&name), t).is_err() {
+                    reason.push_str(
+                        "; its time could not be changed, so players may show it out of order",
+                    );
+                }
+            }
+            let hash = manifest.get(&fold_key(&name)).map(|m| m.hash.clone());
+            let e = &mut journal.entries[i];
+            e.status = EntryStatus::Skipped;
+            e.final_name = Some(name.clone());
+            e.hash = hash;
+            self.record(journal, i)?;
+            self.sink.emit(Event::FileSkipped {
+                index: i,
+                name,
+                reason,
+            });
+            return Ok(());
+        }
         if exists(&name)? {
             // A file an earlier QFO transfer wrote, unchanged since: with
             // `replace_earlier` it is replaced (after verification).
@@ -1072,6 +1093,38 @@ impl Run<'_> {
     /// Whether `name` in the destination is a file an earlier QFO transfer
     /// wrote, unchanged since (same BLAKE3 as recorded), and the user asked
     /// to replace the earlier set.
+    /// Whether the file at `name` is one an earlier QFO transfer wrote
+    /// (the manifest knows it), unchanged since, with the same contents as
+    /// the source. Leaves `src` at its start.
+    fn already_copied(
+        &self,
+        name: &str,
+        src: &mut std::fs::File,
+        src_len: u64,
+        manifest: &HashMap<String, ManifestEntry>,
+        buf: &mut [u8],
+    ) -> Result<bool, QfoError> {
+        let Some(entry) = manifest.get(&fold_key(name)) else {
+            return Ok(false);
+        };
+        if entry.size != src_len {
+            return Ok(false);
+        }
+        let src_hash = self
+            .hash(src, buf)
+            .map_err(|e| self.or_cancelled(source_error(&e, "reading the source failed")))?;
+        src.seek(SeekFrom::Start(0))
+            .map_err(|e| source_error(&e, "reading the source failed"))?;
+        if src_hash.to_hex().as_str() != entry.hash {
+            return Ok(false);
+        }
+        let unchanged = self.earlier_unchanged(entry, &self.plan.dest_dir.join(name), buf);
+        if self.control.is_cancelled() {
+            return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+        }
+        Ok(matches!(unchanged, Ok(true)))
+    }
+
     fn replaceable_earlier(
         &self,
         name: &str,

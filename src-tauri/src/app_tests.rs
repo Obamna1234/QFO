@@ -373,8 +373,16 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     // Resume after a finished run simply finds nothing left to copy.
     app.resume_after_stop().unwrap();
     let again = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert_ne!(again["outcome"], "failed", "{again}");
+    // R11: exactly that: it finishes, copies nothing, skips all three.
+    assert_eq!(again["outcome"], "finished", "{again}");
+    assert_eq!(again["copied"], 0, "{again}");
+    assert_eq!(again["skipped"], 3, "{again}");
     assert_eq!(again["running_at_end"], false, "{again}");
+    let after: Vec<String> = std::fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(after.len(), 4, "nothing copied twice: {after:?}");
 }
 
 #[test]
