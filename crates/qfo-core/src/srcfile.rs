@@ -84,6 +84,19 @@ pub fn open_source(
     Ok((file, id))
 }
 
+/// The identity of an open file (volume serial and file index) and whether
+/// it is a reparse point.
+#[cfg(windows)]
+pub(crate) fn handle_id(file: &File) -> io::Result<(SourceId, bool)> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    platform::info(file).map(|i| {
+        (
+            platform::id_of(&i),
+            i.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+        )
+    })
+}
+
 #[cfg(unix)]
 mod platform {
     use super::{SourceError, SourceId};
@@ -151,7 +164,7 @@ mod platform {
         FILE_TYPE_DISK,
     };
 
-    fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    pub(super) fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid; the handle
         // is open for the duration of the call; the call fills `info`.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -162,7 +175,7 @@ mod platform {
         Ok(info)
     }
 
-    fn id_of(i: &BY_HANDLE_FILE_INFORMATION) -> SourceId {
+    pub(super) fn id_of(i: &BY_HANDLE_FILE_INFORMATION) -> SourceId {
         SourceId {
             dev: u64::from(i.dwVolumeSerialNumber),
             ino: (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow),

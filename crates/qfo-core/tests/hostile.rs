@@ -24,6 +24,8 @@ use qfo_core::verify::verify_destination;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path};
 
 // ------------------------------------------------------------ memory meter
@@ -979,6 +981,88 @@ fn source_replaced_after_scan_is_refused() {
     )
     .unwrap();
     assert!(again.is_blocked());
+}
+
+/// Runs `f` on another thread and fails the test if it takes longer than
+/// 20 seconds (instead of hanging the test run).
+#[cfg(unix)]
+fn within_20s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("hung for 20 seconds")
+}
+
+/// N3: a FIFO, or a link to `/dev/zero`, planted in the destination never
+/// hangs reading back, verification or `--replace-earlier`: destination
+/// files are opened without following links, without blocking, and only
+/// if they are regular files.
+#[cfg(unix)]
+#[test]
+fn destination_fifos_and_device_links_do_not_hang() {
+    use qfo_core::destfs::DestFs;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dest = t.path().join("dest");
+    let jdir = t.path().join("j");
+    fs::create_dir_all(&dest).unwrap();
+    write_plain(&src, "a.wav");
+    let (_, p) = scanned_plan(&src, &dest);
+    let fifo = dest.join("050 - fifo.wav");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    let zero = dest.join("051 - zero.wav");
+    std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+
+    for path in [&fifo, &zero] {
+        let path = path.clone();
+        let (v, r) = within_20s(move || {
+            (
+                StdFs.open_verify(&path).map(|_| ()),
+                StdFs.open_read(&path).map(|_| ()),
+            )
+        });
+        assert!(v.is_err() && r.is_err());
+    }
+
+    let hash = blake3::hash(b"").to_hex().to_string();
+    let mut m = qfo_core::manifest::Manifest::new(&p.dest_dir);
+    m.record("050 - fifo.wav", 0, &hash);
+    m.record("051 - zero.wav", 0, &hash);
+    m.save(&jdir).unwrap();
+    let r = within_20s(move || {
+        let mut o = TransferOptions::new(&jdir);
+        o.replace_earlier = true;
+        TransferEngine::new()
+            .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+            .map(|r| (r.removed_earlier, verify_destination(&r.journal, &StdFs)))
+    });
+    let (removed, report) = r.unwrap();
+    assert!(removed.is_empty());
+    assert!(report.ok(), "{:?}", report.problems);
+    assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    assert!(fs::symlink_metadata(&zero)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// N3: hashing stops as soon as it is told to (a cancelled transfer never
+/// reads a huge file to the end first).
+#[test]
+fn hashing_stops_when_cancelled() {
+    let calls = std::cell::Cell::new(0);
+    let stop = || {
+        calls.set(calls.get() + 1);
+        calls.get() > 3
+    };
+    let mut endless = std::io::repeat(0);
+    let mut buf = vec![0u8; 4096];
+    assert!(qfo_core::transfer::hash_reader_until(&mut endless, &mut buf, &stop).is_err());
+    assert_eq!(calls.get(), 4);
 }
 
 /// M2: a link swapped in after the scan is never followed (the pen test

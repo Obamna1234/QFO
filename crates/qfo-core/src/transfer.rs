@@ -671,13 +671,18 @@ impl Run<'_> {
             // An earlier run may have renamed this file into place just before
             // it stopped. If it matches the source, it is done.
             if crate::naming::is_safe_name(&prev) && exists(&prev)? {
-                let src_hash = hash_reader(&mut src, buf)
-                    .map_err(|e| source_error(&e, "reading the source failed"))?;
+                let src_hash = self.hash(&mut src, buf).map_err(|e| {
+                    self.or_cancelled(source_error(&e, "reading the source failed"))
+                })?;
                 src.seek(SeekFrom::Start(0))
                     .map_err(|e| source_error(&e, "reading the source failed"))?;
                 let back = self.fs.open_verify(&dest.join(&prev)).and_then(|mut v| {
-                    hash_reader(&mut v.reader, buf).map(|h| (h == src_hash, v.read_back))
+                    self.hash(&mut v.reader, buf)
+                        .map(|h| (h == src_hash, v.read_back))
                 });
+                if self.control.is_cancelled() {
+                    return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+                }
                 if let Ok((true, read_back)) = back {
                     if let Some(t) = &times {
                         self.fs
@@ -855,8 +860,9 @@ impl Run<'_> {
                 .fs
                 .open_verify(&part)
                 .map_err(|e| dest_error(&e, self.fs, dest, "reading back"))?;
-            let back = hash_reader(&mut v.reader, buf)
-                .map_err(|e| dest_error(&e, self.fs, dest, "reading back"))?;
+            let back = self
+                .hash(&mut v.reader, buf)
+                .map_err(|e| self.or_cancelled(dest_error(&e, self.fs, dest, "reading back")))?;
             if back != hash {
                 return Err(QfoError::new(
                     ErrorCode::E108,
@@ -892,6 +898,21 @@ impl Run<'_> {
             read_back,
         });
         Ok(())
+    }
+
+    /// BLAKE3 of `r`, giving up once the transfer is cancelled.
+    fn hash(&self, r: &mut dyn Read, buf: &mut [u8]) -> io::Result<blake3::Hash> {
+        hash_reader_until(r, buf, &|| self.control.is_cancelled())
+    }
+
+    /// `err`, or "cancelled" if the transfer was cancelled meanwhile (the
+    /// error then only says that reading stopped).
+    fn or_cancelled(&self, err: QfoError) -> QfoError {
+        if self.control.is_cancelled() {
+            QfoError::new(ErrorCode::E111, "the transfer was cancelled")
+        } else {
+            err
+        }
     }
 
     /// Whether `name` in the destination is a file an earlier QFO transfer
@@ -935,7 +956,7 @@ impl Run<'_> {
             return Ok(false);
         }
         let mut v = self.fs.open_verify(path)?;
-        let h = hash_reader(&mut v.reader, buf)?;
+        let h = self.hash(&mut v.reader, buf)?;
         Ok(h.to_hex().as_str() == entry.hash)
     }
 
@@ -961,6 +982,9 @@ impl Run<'_> {
         }
         let mut removed = Vec::new();
         for entry in manifest.files.clone() {
+            if self.control.is_cancelled() {
+                break;
+            }
             if current.contains(&fold_key(&entry.name)) {
                 continue;
             }
@@ -1056,8 +1080,22 @@ pub fn is_qfo_written_kind(name: &str) -> bool {
 
 /// BLAKE3 of everything `r` yields.
 pub fn hash_reader(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<blake3::Hash> {
+    hash_reader_until(r, buf, &|| false)
+}
+
+/// Like [`hash_reader`], but checks `stop` before every read and gives up
+/// (with an error) once it returns true, so a cancelled transfer never waits
+/// for a whole large file to be read (finding N3).
+pub fn hash_reader_until(
+    r: &mut dyn Read,
+    buf: &mut [u8],
+    stop: &dyn Fn() -> bool,
+) -> io::Result<blake3::Hash> {
     let mut h = blake3::Hasher::new();
     loop {
+        if stop() {
+            return Err(io::Error::other("cancelled"));
+        }
         match r.read(buf) {
             Ok(0) => break,
             Ok(n) => {

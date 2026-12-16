@@ -113,12 +113,21 @@ pub trait DestFs: Send + Sync {
     /// The identity and length of the regular file at `path` (links are
     /// not followed), used to recognise QFO's own partial files.
     fn file_info(&self, path: &Path) -> io::Result<(SourceId, u64)> {
-        let (f, id) = open_source(path, None).map_err(|e| match e {
-            SourceError::Io(e) => e,
-            other => io::Error::new(io::ErrorKind::InvalidInput, other.to_string()),
-        })?;
+        let (f, id) = open_regular(path)?;
         Ok((id, f.metadata()?.len()))
     }
+}
+
+/// Opens an existing destination file for reading the way source files are
+/// opened ([`open_source`]): never following a link, never blocking on a
+/// FIFO or device, and only if it is a regular file (finding N3: a FIFO or a
+/// link to `/dev/zero` planted in the destination must not hang
+/// verification).
+pub(crate) fn open_regular(path: &Path) -> io::Result<(File, SourceId)> {
+    open_source(path, None).map_err(|e| match e {
+        SourceError::Io(e) => e,
+        other => io::Error::new(io::ErrorKind::InvalidInput, other.to_string()),
+    })
 }
 
 /// The real file system.
@@ -151,7 +160,7 @@ impl DestFs for StdFs {
     }
 
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
-        Ok(Box::new(File::open(path)?))
+        Ok(Box::new(open_regular(path)?.0))
     }
 
     fn open_verify(&self, path: &Path) -> io::Result<VerifyRead> {
@@ -342,7 +351,7 @@ mod uncached {
     }
 
     pub fn open(path: &Path) -> io::Result<VerifyRead> {
-        let f = File::open(path)?;
+        let (f, _) = super::open_regular(path)?;
         let len = f.metadata()?.len();
         let read_back = if len == 0 {
             ReadBack::Device
@@ -572,13 +581,14 @@ mod aligned {
 mod uncached {
     use super::aligned::{alignment, Unbuffered};
     use super::{ReadBack, VerifyRead};
-    use std::fs::{File, OpenOptions};
+    use std::fs::OpenOptions;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDiskFreeSpaceW, GetVolumePathNameW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN,
+        GetDiskFreeSpaceW, GetVolumePathNameW, FILE_FLAG_NO_BUFFERING,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
     };
 
     fn wide(p: &Path) -> Vec<u16> {
@@ -606,20 +616,31 @@ mod uncached {
     }
 
     pub fn open(path: &Path) -> io::Result<VerifyRead> {
+        // First the safe open (no links, regular files only), then an
+        // unbuffered handle that must reach the very same file.
+        let (f, id) = super::open_regular(path)?;
         if let Some(align) = sector_size(path).ok().and_then(alignment) {
-            if let Ok(f) = OpenOptions::new()
+            if let Ok(u) = OpenOptions::new()
                 .read(true)
-                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)
+                .custom_flags(
+                    FILE_FLAG_NO_BUFFERING
+                        | FILE_FLAG_SEQUENTIAL_SCAN
+                        | FILE_FLAG_OPEN_REPARSE_POINT,
+                )
                 .open(path)
             {
-                return Ok(VerifyRead {
-                    reader: Box::new(Unbuffered::new(f, align)),
-                    read_back: ReadBack::Device,
-                });
+                // A reparse point (say a cloud placeholder) is read through
+                // the safe handle instead, which its filter serves.
+                if crate::srcfile::handle_id(&u).ok() == Some((id, false)) {
+                    return Ok(VerifyRead {
+                        reader: Box::new(Unbuffered::new(u, align)),
+                        read_back: ReadBack::Device,
+                    });
+                }
             }
         }
         Ok(VerifyRead {
-            reader: Box::new(File::open(path)?),
+            reader: Box::new(f),
             read_back: ReadBack::MaybeCached,
         })
     }
@@ -633,7 +654,7 @@ mod uncached {
 
     pub fn open(path: &Path) -> io::Result<VerifyRead> {
         Ok(VerifyRead {
-            reader: Box::new(std::fs::File::open(path)?),
+            reader: Box::new(super::open_regular(path)?.0),
             read_back: ReadBack::MaybeCached,
         })
     }
