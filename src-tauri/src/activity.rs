@@ -357,6 +357,7 @@ mod tests {
     #[test]
     fn a_mixed_folder_is_logged_as_a_warning() {
         let end = |other_audio| TransferEnd {
+            run: 1,
             outcome: "finished",
             error: None,
             copied: 3,

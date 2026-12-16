@@ -453,6 +453,8 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     assert_eq!(info.files[0].name, plan.examples[0]);
     let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
+    // C1-M1: the end names the run its start reported.
+    assert_eq!(end["run"], info.run, "{end}");
     assert_eq!(end["running_at_end"], false, "{end}");
     assert_eq!(end["copied"], 3);
     assert_eq!(end["verify"]["ok"], true);
@@ -516,6 +518,41 @@ fn a_blocked_or_empty_plan_does_not_start() {
     assert!(!app.status().running, "a failed start clears the busy flag");
     // Nothing to resume yet.
     assert_eq!(app.resume_after_stop().unwrap_err().code, "QFO-E111");
+}
+
+/// C1-M1: a second QFO sending to the same folder (it holds the
+/// destination's journal lock) is refused by the start itself, so the
+/// interface never shows a run that cannot happen.
+#[test]
+fn a_destination_another_qfo_is_sending_to_is_refused_at_start() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, events) = app(t.path());
+    let src = music(t.path(), "src", &["a", "b"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.set_destination(&dest).unwrap();
+    let held = qfo_core::journal::JournalLock::try_acquire(
+        &t.path().join("journal"),
+        &std::fs::canonicalize(&dest).unwrap(),
+    )
+    .unwrap()
+    .expect("the other instance's lock");
+    let e = app.start(request()).unwrap_err();
+    assert_eq!(e.code, "QFO-E110", "{e:?}");
+    assert!(!app.status().running);
+    assert!(!events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(n, _)| n == EV_TRANSFER_END));
+    drop(held);
+    let info = app.start(request()).unwrap();
+    assert!(info.run > 0);
+    while app.status().running {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// C1-M2: a queued file that is gone blocks the transfer with an error

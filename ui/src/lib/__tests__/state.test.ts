@@ -204,6 +204,32 @@ describe("a stopped transfer's source problems (C1-M2)", () => {
   });
 });
 
+describe("a run that ends before its start answers (C1-M1)", () => {
+  it("shows the end instead of 'Sending… 0%' forever", async () => {
+    const app = new AppState();
+    const E110 = { code: "QFO-E110", message: "another transfer to this destination is already running", fix: "" };
+    replies.startTransfer = () => {
+      // The backend's run fails at once; its end event overtakes the reply.
+      app.onTransferEnd({ run: 7, outcome: "failed", copied: 0, skipped: 0, bytes: 0, error: E110, verify: null });
+      return { ...info(3), run: 7 };
+    };
+    expect(await app.startTransfer(REQ)).toBe(true);
+    expect(app.progress.phase).toBe("failed");
+    expect(app.progress.end?.error?.code).toBe("QFO-E110");
+    expect(app.transferActive).toBe(false);
+  });
+
+  it("ignores the end of another run", async () => {
+    const app = new AppState();
+    replies.startTransfer = () => ({ ...info(3), run: 8 });
+    await app.startTransfer(REQ);
+    app.onTransferEnd({ run: 3, outcome: "failed", copied: 0, skipped: 0, bytes: 0, error: null, verify: null });
+    expect(app.progress.phase).toBe("running");
+    app.onTransferEnd({ run: 8, outcome: "cancelled", copied: 0, skipped: 0, bytes: 0, error: null, verify: null });
+    expect(app.progress.phase).toBe("cancelled");
+  });
+});
+
 describe("file dialogs (Q10)", () => {
   it("opens one dialog at a time, however fast the clicks", async () => {
     const app = new AppState();

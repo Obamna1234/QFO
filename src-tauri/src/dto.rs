@@ -237,6 +237,8 @@ impl From<SortKey> for SortBy {
 /// The end of a transfer run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TransferEnd {
+    /// The run this ends ([`StartInfo::run`]).
+    pub run: u64,
     /// "finished", "failed" or "cancelled".
     pub outcome: &'static str,
     pub error: Option<CmdError>,
@@ -274,6 +276,9 @@ pub struct PlannedRow {
 /// What a started transfer will do, for the progress screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StartInfo {
+    /// This run's number. Its end event carries it, so the interface can
+    /// tell an end that arrives before the start's reply (C1-M1).
+    pub run: u64,
     pub files: Vec<PlannedRow>,
     pub total_bytes: u64,
     pub destination: DestinationDto,

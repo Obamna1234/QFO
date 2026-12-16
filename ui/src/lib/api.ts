@@ -155,6 +155,8 @@ export interface PlannedRow {
 }
 
 export interface StartInfo {
+  /** This run's number; its end event carries the same one. */
+  run?: number;
   files: PlannedRow[];
   total_bytes: number;
   destination: Destination;
@@ -175,6 +177,7 @@ export interface VerifyResult {
 }
 
 export interface TransferEnd {
+  run?: number;
   outcome: "finished" | "failed" | "cancelled";
   error: CmdError | null;
   copied: number;

@@ -26,7 +26,7 @@ use qfo_devices::{volume_for, Volume, VolumeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -194,6 +194,8 @@ pub struct App {
     session_dir: Option<PathBuf>,
     engine: TransferEngine,
     busy: AtomicBool,
+    /// The number of the last run started.
+    runs: AtomicU64,
     /// A file dialog is open (or its choice is being added): another one
     /// is not opened on top (finding Q10).
     picking: Arc<AtomicBool>,
@@ -330,6 +332,7 @@ impl App {
             session_dir: None,
             engine: TransferEngine::new(),
             busy: AtomicBool::new(false),
+            runs: AtomicU64::new(0),
             picking: Arc::default(),
             control: Mutex::new(None),
             places: None,
@@ -1603,6 +1606,19 @@ impl App {
             .at(first.and_then(|i| i.index)));
         }
         self.confirm_replacing(&req, &p, &io)?;
+        // Another QFO (a second instance) sending to this folder: refused
+        // here, before the start is reported, rather than only by the run
+        // (finding C1-M1). The run takes the lock for itself.
+        if let Ok(None) =
+            qfo_core::journal::JournalLock::try_acquire(&self.journal_dir, &p.dest_dir)
+        {
+            return Err(CmdError::new(
+                "QFO-E110",
+                "another transfer to this destination is already running (in another QFO window?)",
+                ErrorCode::E110.suggested_fix(),
+            ));
+        }
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
         let info = {
             let mut inner = self.lock();
             inner.last_request = Some(req);
@@ -1612,6 +1628,7 @@ impl App {
             }
             let vols = inner.vols();
             StartInfo {
+                run,
                 files: p
                     .files
                     .iter()
@@ -1638,7 +1655,7 @@ impl App {
             .name("qfo-transfer".into())
             .spawn(move || {
                 let busy = Busy(&me.busy);
-                me.run(p, io, req, control, busy)
+                me.run(p, io, req, control, busy, run)
             })
             .map_err(|e| {
                 CmdError::new(
@@ -1737,6 +1754,7 @@ impl App {
         req: TransferRequest,
         control: Arc<TransferControl>,
         busy: Busy<'_>,
+        run: u64,
     ) {
         let mut o = TransferOptions::new(self.journal_dir.clone());
         o.conflict = req.conflict;
@@ -1786,6 +1804,7 @@ impl App {
                     }
                 });
                 TransferEnd {
+                    run,
                     outcome: "finished",
                     error: None,
                     copied: report.copied,
@@ -1795,6 +1814,7 @@ impl App {
                 }
             }
             Err(e) => TransferEnd {
+                run,
                 outcome: if e.code == ErrorCode::E111 {
                     "cancelled"
                 } else {

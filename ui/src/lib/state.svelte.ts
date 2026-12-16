@@ -497,6 +497,9 @@ export class AppState {
     };
     this.view = "transfers";
     this.announce(`Transfer started: ${plural(info.files.length, "track")}`);
+    const early = this.earlyEnds.get(info.run);
+    this.earlyEnds.clear();
+    if (early) this.onTransferEnd(early);
   }
 
   // The phase changes only when the backend reports it ("paused",
@@ -570,7 +573,18 @@ export class AppState {
     }
   }
 
+  /** End events of runs whose start has not been reported yet (C1-M1). */
+  private earlyEnds = new Map<number | undefined, TransferEnd>();
+
   onTransferEnd(e: TransferEnd): void {
+    // A run can end (a second QFO holds the destination, the drive is gone)
+    // before its start command has answered: keep the end for it, or the
+    // screen would show "Sending… 0%" forever (finding C1-M1).
+    if (!this.transferInfo || e.run !== this.transferInfo.run) {
+      this.earlyEnds.set(e.run, e);
+      if (this.earlyEnds.size > 4) this.earlyEnds.delete(this.earlyEnds.keys().next().value);
+      return;
+    }
     const p = this.progress;
     p.end = e;
     p.phase = e.outcome;
