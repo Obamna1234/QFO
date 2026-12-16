@@ -1,0 +1,18 @@
+[package]
+name = "qfo"
+description = "QFO (Quick File Organiser): order-preserving music transfer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+qfo-core = { path = "../crates/qfo-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"

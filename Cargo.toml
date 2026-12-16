@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/qfo-core",
+  "crates/qfo-devices",
+  "crates/qfo-log",
+  "crates/qfo-cli",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT"
+repository = "https://github.com/Obamna1234/QFO"
+authors = ["QFO contributors"]
+publish = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
