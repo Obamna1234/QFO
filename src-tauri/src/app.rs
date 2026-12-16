@@ -543,8 +543,8 @@ impl App {
         let inner = self.lock();
         let v = inner.volumes.iter().find(|v| v.id == id)?;
         if v.id == "home" {
-            let music = v.mount.join("Music");
-            if music.is_dir() {
+            // The user's Music folder (finding R4), if it is on this volume.
+            if let Some(music) = qfo_devices::music_folder().filter(|m| m.starts_with(&v.mount)) {
                 return Some(music);
             }
         }

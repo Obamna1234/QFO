@@ -62,6 +62,34 @@ pub fn volume_for<'a>(path: &Path, volumes: &'a [Volume]) -> Option<&'a Volume> 
         .max_by_key(|v| v.mount.as_os_str().len())
 }
 
+/// The user's Music folder, where "Browse music" on "This computer" starts
+/// (finding R4): the Music known folder on Windows, `XDG_MUSIC_DIR` on
+/// Linux, `~/Music` on macOS. `None` if there is none.
+pub fn music_folder() -> Option<PathBuf> {
+    platform::music_folder().filter(|m| m.is_dir())
+}
+
+/// `XDG_MUSIC_DIR` from `user-dirs.dirs` text: `"$HOME/..."` or an
+/// absolute path. A value equal to the home folder means "not set" (the
+/// XDG convention for a disabled folder).
+pub fn xdg_music_dir(user_dirs: &str, home: &Path) -> Option<PathBuf> {
+    let line = user_dirs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix("XDG_MUSIC_DIR="))?;
+    let v = line.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if v.contains("..") || v.contains('\\') {
+        return None;
+    }
+    let p = match v.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None if v.starts_with('/') => PathBuf::from(v),
+        None => return None,
+    };
+    (p != home && p.is_absolute()).then_some(p)
+}
+
 /// Lists the mounted plain drives, home volume first.
 pub fn list_volumes() -> Vec<Volume> {
     let mut v = platform::list();
@@ -274,6 +302,19 @@ mod unix {
 mod platform {
     use super::*;
 
+    pub fn music_folder() -> Option<PathBuf> {
+        let home = unix::home()?;
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|c| c.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        std::fs::read_to_string(config.join("user-dirs.dirs"))
+            .ok()
+            .and_then(|t| xdg_music_dir(&t, &home))
+            .filter(|m| m.is_dir())
+            .or_else(|| Some(home.join("Music")))
+    }
+
     fn removable(dev: &str) -> bool {
         // /sys/dev/block/MAJ:MIN is the device (or partition); a partition's
         // `removable` flag lives on its parent disk.
@@ -345,6 +386,10 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+
+    pub fn music_folder() -> Option<PathBuf> {
+        unix::home().map(|h| h.join("Music"))
+    }
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -448,6 +493,33 @@ mod platform {
             .into_owned()
     }
 
+    /// The user's Music folder (the known folder, which may be moved or
+    /// redirected, for example into OneDrive).
+    pub fn music_folder() -> Option<PathBuf> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_Music, SHGetKnownFolderPath};
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: `p` is a valid out pointer; flags 0 and a null token ask
+        // for the current user's folder without creating it.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Music, 0, std::ptr::null_mut(), &mut p) };
+        let out = if hr >= 0 && !p.is_null() {
+            // SAFETY: on success `p` is a NUL-terminated string from the shell.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let len = unsafe { (0..).take_while(|&i| *p.add(i) != 0).count() };
+            // SAFETY: `p` holds `len` u16s before the NUL.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            let w = unsafe { std::slice::from_raw_parts(p, len) };
+            Some(PathBuf::from(std::ffi::OsString::from_wide(w)))
+        } else {
+            None
+        };
+        // SAFETY: the shell allocated `p` (or it is null); freed once.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { CoTaskMemFree(p as *const core::ffi::c_void) };
+        out.filter(|m| m.is_absolute())
+    }
+
     /// Restores the thread error mode when dropped.
     struct ErrorMode(u32);
 
@@ -474,7 +546,9 @@ mod platform {
         if n == 0 || n > buf.len() {
             return Vec::new();
         }
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute());
         let mut out = Vec::new();
         for root in buf[..n].split(|&c| c == 0).filter(|s| !s.is_empty()) {
             let mut root_z: Vec<u16> = root.to_vec();
@@ -534,6 +608,13 @@ mod platform {
                 (false, true) => format!("Local Disk ({letter})"),
                 (false, false) => format!("{label} ({letter})"),
             };
+            // As on Linux and macOS, the home volume stands for the user's
+            // own folder, not the whole drive (finding R4): Browse starts
+            // there, and only files inside it count as "This PC".
+            let mount = match (&home, is_home) {
+                (Some(h), true) => h.clone(),
+                _ => mount,
+            };
             out.push(Volume {
                 id: if is_home {
                     "home".to_string()
@@ -556,6 +637,10 @@ mod platform {
 mod platform {
     use super::*;
 
+    pub fn music_folder() -> Option<PathBuf> {
+        None
+    }
+
     pub fn list() -> Vec<Volume> {
         Vec::new()
     }
@@ -563,6 +648,40 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+
+    /// R4: "Browse music" starts in the user's own Music folder, also when
+    /// it is renamed (another language) or moved.
+    #[test]
+    fn xdg_music_folder() {
+        let home = Path::new("/home/alex");
+        let dirs = "# written by xdg-user-dirs-update\n\
+                    XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n\
+                    XDG_MUSIC_DIR=\"$HOME/Musik\"\n";
+        assert_eq!(
+            xdg_music_dir(dirs, home),
+            Some(PathBuf::from("/home/alex/Musik"))
+        );
+        assert_eq!(
+            xdg_music_dir("XDG_MUSIC_DIR=\"/data/music\"", home),
+            Some(PathBuf::from("/data/music"))
+        );
+        for bad in [
+            "XDG_MUSIC_DIR=\"$HOME/\"",
+            "XDG_MUSIC_DIR=\"$HOME\"",
+            "XDG_MUSIC_DIR=\"relative\"",
+            "XDG_MUSIC_DIR=\"$HOME/../bob\"",
+            "#XDG_MUSIC_DIR=\"$HOME/Music\"",
+            "XDG_MUSIC_DIR=$HOME/Music",
+            "",
+        ] {
+            assert_eq!(xdg_music_dir(bad, home), None, "{bad}");
+        }
+        // Whatever the platform answers is a real, absolute folder.
+        if let Some(m) = music_folder() {
+            assert!(m.is_absolute() && m.is_dir());
+        }
+    }
+
     use super::*;
 
     const MOUNTINFO: &str = "\
