@@ -865,6 +865,17 @@ fn missing_source_stops_cleanly() {
     assert_eq!(err.code, ErrorCode::E101);
     assert_eq!(err.file_index, Some(1));
     assert_eq!(dir_names(&dest).len(), 1);
+    // Planning again reports the missing file up front.
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    assert!(p
+        .errors()
+        .any(|i| i.code == ErrorCode::E101 && i.index == Some(1)));
 }
 
 #[test]

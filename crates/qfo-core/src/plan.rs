@@ -248,9 +248,18 @@ pub fn plan(
             name = with_counter(&sanitize_name_with_limit(&raw, limit), n, limit);
             n += 1;
         }
-        let size = std::fs::metadata(&t.path)
-            .map(|m| m.len())
-            .unwrap_or(t.size);
+        let size = match std::fs::metadata(&t.path) {
+            Ok(m) if m.is_file() => m.len(),
+            _ => {
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E101,
+                    Some(i),
+                    format!("'{original}' cannot be found"),
+                ));
+                t.size
+            }
+        };
         total_bytes = total_bytes.saturating_add(size);
 
         if let Some(max) = info.kind.max_file_size() {
