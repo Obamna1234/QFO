@@ -167,6 +167,10 @@ pub struct Plan {
     /// `replace_earlier` removes those not part of this transfer, after it
     /// has verified every new file.
     pub earlier_files: Vec<String>,
+    /// Other audio files in the destination folder: not from an earlier QFO
+    /// transfer and not named like a file of this plan. A player that plays
+    /// the folder mixes them into the order (finding C1-M4).
+    pub other_audio_files: usize,
     /// Set when this plan continues an unfinished transfer (finding Q4).
     pub resume: Option<ResumeInfo>,
     pub issues: Vec<PlanIssue>,
@@ -675,8 +679,10 @@ pub fn plan_from(
     }
 
     // Files from earlier transfers (finding R-M4).
+    // Players play a folder as a whole: any other audio file in it is
+    // mixed into the order (finding C1-M4).
     let mut earlier_files = Vec::new();
-    let mut foreign_numbered = 0usize;
+    let mut other_audio_files = 0usize;
     if let Ok(listing) = fs.list(&dest_dir) {
         for f in &listing {
             let key = fold_key(&f.name);
@@ -688,8 +694,8 @@ pub fn plan_from(
                     earlier_files.push(f.name.clone())
                 }
                 _ => {
-                    if !used.contains(&f.name) && looks_numbered(&f.name) {
-                        foreign_numbered += 1;
+                    if !used.contains(&f.name) && has_audio_extension(Path::new(&f.name)) {
+                        other_audio_files += 1;
                     }
                 }
             }
@@ -701,20 +707,22 @@ pub fn plan_from(
             Severity::Warning,
             ErrorCode::E117,
             None,
-            Msg::new()
-                .n(earlier_files.len())
-                .t(" file(s) from an earlier QFO transfer are in this folder"),
+            Msg::new().n(earlier_files.len()).t(
+                " file(s) from an earlier QFO transfer are in this folder; unless they are replaced, players will mix them into the new order",
+            ),
         ));
     }
-    if foreign_numbered > 0 && opts.method.renames() {
-        issues.push(issue(
+    if other_audio_files > 0 {
+        let mut it = issue(
             Severity::Warning,
             ErrorCode::E117,
             None,
-            Msg::new().n(foreign_numbered).t(
-                " other numbered file(s) are in this folder; players may mix them into the order",
+            Msg::new().n(other_audio_files).t(
+                " other audio file(s) are in this folder; players will mix them into your order",
             ),
-        ));
+        );
+        it.fix = Some("To keep the order exact, choose an empty folder or make a new one.");
+        issues.push(it);
     }
 
     let playlist_name = opts.playlist.as_ref().map(|p| {
@@ -741,16 +749,10 @@ pub fn plan_from(
         reclaim_bytes,
         playlist_name,
         earlier_files,
+        other_audio_files,
         resume,
         issues,
     })
-}
-
-/// Whether a name starts like a numbered prefix: three or more digits, then
-/// " - " (QFO's own pattern, from this or another tool).
-fn looks_numbered(name: &str) -> bool {
-    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
-    digits >= 3 && name[digits..].starts_with(" - ")
 }
 
 /// One playlist entry.

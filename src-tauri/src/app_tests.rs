@@ -485,6 +485,23 @@ fn a_transfer_runs_end_to_end_and_verifies() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(after.len(), 4, "nothing copied twice: {after:?}");
+
+    // C1-M4: sending the same tracks again with "keep names" would leave the
+    // numbered set in the folder. The plan counts it; left in place, the
+    // read-back reports the other files rather than an unqualified success.
+    assert_eq!(app.verify().unwrap().other_audio, 0);
+    let keep = TransferRequest {
+        method: OrderMethod::SequentialTimestamps,
+        ..request()
+    };
+    let p2 = app.plan(&keep).unwrap();
+    // The three numbered tracks and the playlist.
+    assert_eq!((p2.earlier_files, p2.other_audio_files), (4, 0));
+    app.start(keep).unwrap();
+    let mixed = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(mixed["outcome"], "finished", "{mixed}");
+    assert_eq!(mixed["verify"]["ok"], true, "{mixed}");
+    assert_eq!(mixed["verify"]["other_audio"], 3, "{mixed}");
 }
 
 #[test]

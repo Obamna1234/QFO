@@ -5,6 +5,7 @@
   import { api, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
   import { bytes, clock, eta, plural, playlistFile, splitPrefix, transferSeconds } from "../lib/format";
   import { isPlugged, volumeIcon } from "../lib/devices";
+  import { mixWarnings } from "../lib/transfer";
 
   let { onClose }: { onClose: () => void } = $props();
 
@@ -14,7 +15,9 @@
   let playlist = $state(last?.playlist ?? true);
   let verify = $state(last?.verify ?? true);
   let conflict = $state<Conflict>(last?.conflict ?? "keep_both");
-  let replaceEarlier = $state(last?.replace_earlier ?? false);
+  // On by default: earlier files left in the folder are mixed into the new
+  // order by players (C1-M4).
+  let replaceEarlier = $state(true);
   let plan = $state.raw<PlanSummary | null>(null);
   let planning = $state(false);
   let starting = $state(false);
@@ -28,7 +31,7 @@
     playlist,
     verify,
     conflict,
-    replace_earlier: replaceEarlier && verify,
+    replace_earlier: replaceEarlier && verify && (plan?.earlier_files ?? 0) > 0,
   });
 
   async function refresh() {
@@ -147,7 +150,10 @@
   const tracks = $derived(plan?.tracks ?? app.queue.order.length);
   const destName = $derived(plan?.destination.volume_name ?? app.destination?.volume_name ?? "the destination");
   const errors = $derived(plan?.issues.filter((i) => i.severity === "error") ?? []);
-  const warnings = $derived(plan?.issues.filter((i) => i.severity === "warning" && i.code !== "QFO-E117") ?? []);
+  const warnings = $derived([
+    ...(plan ? mixWarnings(plan, replaceEarlier && verify) : []),
+    ...(plan?.issues.filter((i) => i.severity === "warning" && i.code !== "QFO-E117") ?? []),
+  ]);
   const canStart = $derived(!!plan && !plan.blocked && plan.fits && !planning && !starting);
   const estimate = $derived.by(() => {
     if (!plan) return "";

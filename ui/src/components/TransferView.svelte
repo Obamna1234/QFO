@@ -3,7 +3,7 @@
   import { app } from "../lib/state.svelte";
   import { bytes, playlistFile, plural } from "../lib/format";
   import type { OrderMethod } from "../lib/api";
-  import { isActive, timeLeftText, transferTitle } from "../lib/transfer";
+  import { finishedTitle, isActive, timeLeftText, transferTitle } from "../lib/transfer";
 
   const p = $derived(app.progress);
   const info = $derived(app.transferInfo);
@@ -226,11 +226,7 @@
             <span class="ai"><Icon name="check" size={20} /></span>
             <div>
               <b>
-                {p.end?.verify?.ok
-                  ? `All ${plural(n, "track")} copied and verified in order`
-                  : p.end?.verify
-                    ? "Copied, but the read-back found a problem"
-                    : `All ${plural(n, "track")} copied in order`}
+                {finishedTitle(n, p.end?.verify)}
               </b>
               <p>
                 {bytes(p.end?.bytes ?? 0)} written{p.end?.skipped ? `, ${p.end.skipped} skipped` : ""}. You can unplug

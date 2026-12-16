@@ -1,6 +1,7 @@
 // What the transfer screen says in each phase, kept out of the component
 // so it can be tested (findings Q7, Q9).
-import { eta } from "./format";
+import type { Issue, PlanSummary, VerifyResult } from "./api";
+import { eta, plural } from "./format";
 
 export type Phase = "idle" | "running" | "paused" | "finished" | "failed" | "cancelled";
 
@@ -39,4 +40,43 @@ export function timeLeftText(phase: Phase, seconds: number): string {
     default:
       return "—";
   }
+}
+
+/**
+ * Warnings about other audio files in the destination folder: players play
+ * a folder as a whole, so they mix those into the order (finding C1-M4).
+ * `replacing`: the earlier QFO files will be replaced.
+ */
+export function mixWarnings(
+  plan: Pick<PlanSummary, "earlier_files" | "other_audio_files">,
+  replacing: boolean,
+): Issue[] {
+  const out: Issue[] = [];
+  if (plan.earlier_files > 0 && !replacing) {
+    out.push({
+      severity: "warning",
+      code: "QFO-E117",
+      message: `${plural(plan.earlier_files, "file")} from an earlier QFO transfer will stay in this folder, and players will mix them into your order.`,
+      fix: "Tick Replace to remove them once the new files are verified, or choose an empty folder.",
+    });
+  }
+  if (plan.other_audio_files > 0) {
+    out.push({
+      severity: "warning",
+      code: "QFO-E117",
+      message: `${plural(plan.other_audio_files, "other audio file")} ${plan.other_audio_files === 1 ? "is" : "are"} in this folder; players will mix ${plan.other_audio_files === 1 ? "it" : "them"} into your order.`,
+      fix: "To keep the order exact, choose an empty folder or make a new one.",
+    });
+  }
+  return out;
+}
+
+/** The headline of a finished transfer. */
+export function finishedTitle(tracks: number, verify: VerifyResult | null | undefined): string {
+  const all = `All ${plural(tracks, "track")}`;
+  if (!verify) return `${all} copied in order`;
+  if (!verify.ok) return "Copied, but the read-back found a problem";
+  if (verify.other_audio > 0)
+    return `${tracks === 1 ? "Your track is" : `Your ${plural(tracks, "track")} are`} in order, but ${plural(verify.other_audio, "other file")} in this folder ${verify.other_audio === 1 ? "is" : "are"} mixed in`;
+  return `${all} copied and verified in order`;
 }

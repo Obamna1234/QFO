@@ -206,6 +206,7 @@ function plan(): PlanSummary {
     fits: true,
     too_large: 0,
     earlier_files: 0,
+    other_audio_files: 0,
     recommended: "both",
     playlist_name: "Road Trip.m3u8",
     examples: order.slice(0, 2).map((id, i) => `${String(i + 1).padStart(w, "0")} - ${rows.get(id)!.file}`),
@@ -457,7 +458,7 @@ function handle(cmd: string, a: Args): unknown {
     case "stop_and_close":
       return null;
     case "verify_transfer":
-      return { ok: true, checked: order.length, hashes_matched: order.length, problems: 0 };
+      return { ok: true, checked: order.length, hashes_matched: order.length, problems: 0, other_audio: 0 };
     case "log_view":
       return logView(a.since as number, a.includeNames as boolean);
     case "log_preview":

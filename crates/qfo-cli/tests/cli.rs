@@ -110,7 +110,19 @@ fn full_pipeline() {
 
     let o = qfo(&["verify", "--journal-dir", s(&journal)]);
     assert!(o.status.success());
-    assert!(String::from_utf8_lossy(&o.stdout).contains("OK"));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("OK: contents and order match"));
+
+    // C1-M4: another audio file in the folder is mixed in by players, so
+    // verify no longer reports an unqualified match.
+    fs::write(dest.join("zz other.wav"), b"x").unwrap();
+    let o = qfo(&["verify", "--journal-dir", s(&journal)]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{text}");
+    assert!(
+        text.contains("but 1 other audio file(s) in this folder are mixed in"),
+        "{text}"
+    );
+    fs::remove_file(dest.join("zz other.wav")).unwrap();
 
     // Tamper with a file: verify now fails with exit code 1.
     fs::write(dest.join(&names[1]), b"changed").unwrap();

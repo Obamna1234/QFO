@@ -1518,6 +1518,7 @@ impl App {
             fits,
             too_large,
             earlier_files: p.earlier_files.len(),
+            other_audio_files: p.other_audio_files,
             recommended: recommended_method(p.fs.kind),
             playlist_name: p.playlist_name.clone(),
             examples: p
@@ -1711,6 +1712,7 @@ impl App {
                         checked: v.checked,
                         hashes_matched: v.hashes_matched,
                         problems: v.problems.len(),
+                        other_audio: v.other_audio,
                     }
                 });
                 TransferEnd {
@@ -1827,6 +1829,7 @@ impl App {
             checked: v.checked,
             hashes_matched: v.hashes_matched,
             problems: v.problems.len(),
+            other_audio: v.other_audio,
         })
     }
 }

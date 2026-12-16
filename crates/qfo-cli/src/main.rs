@@ -303,7 +303,13 @@ fn cmd_verify(a: &Args) -> Result<Output, Failure> {
         };
         text.push_str(&format!("  ! {}\n", shown(&line)));
     }
-    if report.ok() {
+    if report.ok() && report.other_audio > 0 {
+        text.push_str(&format!(
+            "OK: contents and order of the transferred files match, but {} other audio file(s) in this folder are mixed in\n",
+            report.other_audio
+        ));
+        Ok(Output::Done(text, to_json(&report)))
+    } else if report.ok() {
         text.push_str("OK: contents and order match\n");
         Ok(Output::Done(text, to_json(&report)))
     } else {

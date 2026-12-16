@@ -19,7 +19,7 @@ import {
 import * as sel from "./selection";
 import { stepTarget } from "./reorder";
 import { plural } from "./format";
-import { isActive, type Phase } from "./transfer";
+import { finishedTitle, isActive, type Phase } from "./transfer";
 import { ALL_CHIPS, type Chips } from "./logview";
 
 export type View = "arrange" | "transfers" | "settings";
@@ -529,11 +529,7 @@ export class AppState {
       p.copied = this.transferInfo?.files.length ?? p.copied;
       p.bytesDone = p.bytesTotal;
       p.readBack = e.verify ? (e.verify.ok ? "done" : "fail") : "wait";
-      this.announce(
-        e.verify?.ok
-          ? `Done. ${plural(p.copied, "track")} copied and verified in order.`
-          : `Done. ${plural(p.copied, "track")} copied.`,
-      );
+      this.announce(e.verify?.ok ? `Done. ${finishedTitle(p.copied, e.verify)}.` : `Done. ${plural(p.copied, "track")} copied.`);
     } else if (e.outcome === "failed") {
       this.announce(`Transfer stopped: ${e.error?.message ?? "an error"}`);
     } else {

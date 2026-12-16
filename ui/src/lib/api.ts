@@ -118,6 +118,8 @@ export interface PlanSummary {
   fits: boolean;
   too_large: number;
   earlier_files: number;
+  /** Other audio files already in the folder (not from QFO). */
+  other_audio_files: number;
   recommended: OrderMethod;
   /** The playlist's file name, with ".m3u8". */
   playlist_name: string | null;
@@ -166,6 +168,8 @@ export interface VerifyResult {
   checked: number;
   hashes_matched: number;
   problems: number;
+  /** Other audio files in the folder, which players mix in with these. */
+  other_audio: number;
 }
 
 export interface TransferEnd {

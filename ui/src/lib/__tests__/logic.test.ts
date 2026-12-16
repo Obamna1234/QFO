@@ -11,7 +11,7 @@ import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
 import { bytes, discTrack, eta, playTime, playlistFile, splitPrefix, trackTime, transferSeconds } from "../format";
-import { isActive, timeLeftText, transferTitle } from "../transfer";
+import { finishedTitle, isActive, mixWarnings, timeLeftText, transferTitle } from "../transfer";
 import { fsLabel, isPhone, isPlugged, kindLabel, phoneReady, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
@@ -305,6 +305,30 @@ describe("transfer wording (Q7)", () => {
     expect(timeLeftText("running", 30)).toBe("About 30 s");
     expect(timeLeftText("paused", 30)).toBe("Paused");
     expect(isActive("paused")).toBe(true);
+  });
+});
+
+describe("other files in the destination folder (C1-M4)", () => {
+  const v = { ok: true, checked: 190, hashes_matched: 190, problems: 0, other_audio: 0 };
+  it("never calls a mixed folder simply 'in order'", () => {
+    expect(finishedTitle(190, v)).toBe("All 190 tracks copied and verified in order");
+    const mixed = finishedTitle(190, { ...v, other_audio: 190 });
+    expect(mixed).toBe("Your 190 tracks are in order, but 190 other files in this folder are mixed in");
+    expect(mixed).not.toMatch(/verified in order/);
+    expect(finishedTitle(1, { ...v, other_audio: 1 })).toBe("Your track is in order, but 1 other file in this folder is mixed in");
+    expect(finishedTitle(3, { ...v, ok: false })).toMatch(/problem/);
+    expect(finishedTitle(3, null)).toBe("All 3 tracks copied in order");
+  });
+  it("warns in the dialog unless the earlier set is replaced", () => {
+    expect(mixWarnings({ earlier_files: 0, other_audio_files: 0 }, false)).toEqual([]);
+    const kept = mixWarnings({ earlier_files: 190, other_audio_files: 0 }, false);
+    expect(kept).toHaveLength(1);
+    expect(kept[0].message).toMatch(/190 files from an earlier QFO transfer .* mix them into your order/);
+    expect(mixWarnings({ earlier_files: 190, other_audio_files: 0 }, true)).toEqual([]);
+    const other = mixWarnings({ earlier_files: 190, other_audio_files: 2 }, true);
+    expect(other).toHaveLength(1);
+    expect(other[0].message).toMatch(/^2 other audio files are in this folder/);
+    expect(other[0].fix).toMatch(/empty folder/);
   });
 });
 

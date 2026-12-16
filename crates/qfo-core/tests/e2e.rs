@@ -1305,9 +1305,11 @@ fn earlier_transfer_files_can_be_replaced() {
         && i.message
             .to_string()
             .starts_with("3 file(s) from an earlier")));
-    assert!(p2.issues.iter().any(
-        |i| i.code == ErrorCode::E117 && i.message.to_string().starts_with("1 other numbered")
-    ));
+    assert!(p2
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117
+            && i.message.to_string().starts_with("1 other audio file(s)")));
 
     let (_, r) = run(&q2, true);
     assert_eq!(r.copied, 2);
@@ -1324,7 +1326,11 @@ fn earlier_transfer_files_can_be_replaced() {
             "notes.txt"
         ]
     );
-    assert!(verify_destination(&r.journal, &StdFs).ok());
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.ok());
+    // The user's "001 - mine.wav" and the changed earlier "003 - c.wav".
+    assert_eq!(v.other_audio, 2);
+    assert!(!v.folder_in_order());
 
     // Running week 2 again: the files QFO already copied, unchanged, are
     // skipped, never copied again as "(2)", with or without the option
@@ -2141,4 +2147,67 @@ fn journal_log_replay_and_crash_points() {
     // Removing the journal removes its log.
     Journal::remove(&jdir, &dest).unwrap();
     assert!(!jpath.exists() && !lpath.exists());
+}
+
+/// C1-M4: sending to a folder with numbered names, then again with "keep
+/// names", leaves two sets that players interleave. The plan says so, and
+/// the read-back reports the other files instead of an unqualified "in
+/// order"; replacing the earlier set leaves a folder that is in order as a
+/// whole.
+#[test]
+fn a_second_set_in_the_same_folder_is_not_reported_as_in_order() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 6);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let run = |method: OrderMethod, replace: bool| {
+        let mut po = PlanOptions::new(method);
+        po.journal_dir = Some(jdir.clone());
+        let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+        let mut o = opts(&jdir);
+        o.replace_earlier = replace;
+        let r = TransferEngine::new()
+            .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+            .unwrap();
+        (p, verify_destination(&r.journal, &StdFs))
+    };
+    let (p, v) = run(OrderMethod::Both, false);
+    assert!(p.earlier_files.is_empty() && p.other_audio_files == 0);
+    assert!(v.folder_in_order(), "{v:?}");
+
+    // Again, keeping names: the numbered set is still there.
+    let (p, v) = run(OrderMethod::SequentialTimestamps, false);
+    assert_eq!(p.earlier_files.len(), 6);
+    assert!(p
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117
+            && i.message.to_string().contains("players will mix them")));
+    assert!(v.ok(), "the new files themselves are in order: {v:?}");
+    assert_eq!(v.other_audio, 6);
+    assert!(!v.folder_in_order());
+
+    // A third run that replaces the earlier set: only one set is left, and
+    // the folder as a whole is in order.
+    let (p, v) = run(OrderMethod::Both, true);
+    assert_eq!(p.earlier_files.len(), 12, "both earlier sets");
+    assert!(v.folder_in_order(), "{v:?}");
+    let audio: Vec<String> = dir_names(&dest)
+        .into_iter()
+        .filter(|n| n.ends_with(".wav"))
+        .collect();
+    assert_eq!(audio.len(), 6, "{audio:?}");
+
+    // Someone else's audio file in the folder is counted too.
+    fs::write(dest.join("zz other.mp3"), b"x").unwrap();
+    let mut po = PlanOptions::new(OrderMethod::Both);
+    po.journal_dir = Some(jdir.clone());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert_eq!(p.other_audio_files, 1);
+    assert!(p
+        .issues
+        .iter()
+        .any(|i| i.code == ErrorCode::E117
+            && i.message.to_string().starts_with("1 other audio file(s)")));
 }

@@ -1,12 +1,14 @@
 //! Reading the destination back after a transfer: are all files there with
 //! the right contents, and will players see them in the chosen order?
 
+use crate::audio::has_audio_extension;
 use crate::destfs::{DestFs, ReadBack};
 use crate::journal::{EntryStatus, Journal};
 use crate::naming::{fold_key, natural_key};
 use crate::transfer::hash_reader;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
@@ -59,6 +61,12 @@ pub struct VerifyReport {
     /// Matched hashes whose bytes were read from the device rather than the
     /// OS cache (see [`crate::destfs::ReadBack`]).
     pub read_from_device: usize,
+    /// Audio files in the destination folder that are not part of this
+    /// transfer (an earlier transfer's set, or anything else). They are not a
+    /// problem with the transferred files, but a player that plays the
+    /// folder mixes them into the order, so "in order" is only true for
+    /// the transferred files (finding C1-M4).
+    pub other_audio: usize,
     pub problems: Vec<VerifyProblem>,
 }
 
@@ -66,6 +74,21 @@ impl VerifyReport {
     pub fn ok(&self) -> bool {
         self.problems.is_empty()
     }
+
+    /// Whether the transferred files are in order and are the only audio
+    /// files in the folder, so the whole folder plays in the chosen order.
+    pub fn folder_in_order(&self) -> bool {
+        self.ok() && self.other_audio == 0
+    }
+}
+
+/// How many audio files in `listing` have names not in `ours` (keys made
+/// with [`fold_key`]): what a player would mix into the transferred files.
+fn count_other_audio(listing: &[crate::destfs::ListedFile], ours: &HashSet<String>) -> usize {
+    listing
+        .iter()
+        .filter(|f| has_audio_extension(Path::new(&f.name)) && !ours.contains(&fold_key(&f.name)))
+        .count()
 }
 
 fn first_out_of_order<K: Ord>(keys: &[K]) -> Option<usize> {
@@ -100,6 +123,12 @@ pub fn verify_destination(journal: &Journal, fs: &dyn DestFs) -> VerifyReport {
             return report;
         }
     };
+    let ours: HashSet<String> = journal
+        .entries
+        .iter()
+        .map(|e| fold_key(e.final_name.as_deref().unwrap_or(&e.planned_name)))
+        .collect();
+    report.other_audio = count_other_audio(&listing, &ours);
     // Keyed by NFC, because some file systems store names decomposed (NFD).
     let by_name: HashMap<String, &crate::destfs::ListedFile> = listing
         .iter()

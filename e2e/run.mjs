@@ -466,6 +466,38 @@ if (cfg.only.includes("journey")) {
     });
   }
 
+  // C1-M4: sending again to the folder that has the numbered set, keeping
+  // names, must not leave two interleaved sets behind a "verified in order".
+  await step("Send again to the same folder with Keep names (earlier set replaced by default)", async () => {
+    if (!finalOrder) throw blocked("needs the saved queue order");
+    const dest = join(destRoot, METHODS[0].id);
+    const keep = METHODS[1];
+    await click("Transfer", { exact: true });
+    await d.waitFor('[role=dialog][aria-labelledby="xfer-title"]');
+    answer(dest);
+    await click("Change", { within: "[role=dialog]" });
+    await until(async () => JSON.stringify(await d.invoke("destination")).includes(METHODS[0].id), { what: "the first destination again" });
+    await click(keep.title, { within: "[role=dialog]", exact: false });
+    const replace = await until(
+      () => d.exec('return document.querySelector("[role=dialog] [aria-labelledby=re-label]")?.getAttribute("aria-checked")'),
+      { what: "the Replace earlier files option" },
+    );
+    if (replace !== "true") throw new Error(`"Replace files from an earlier QFO transfer" is ${replace}, expected on by default`);
+    await click("Start transfer", { within: "[role=dialog]" });
+    await d.waitFor(`//button[normalize-space(.)='Done']`, { xpath: true, ms: 180_000 });
+    const banner = await d.exec('return document.querySelector(".alert.good b")?.textContent?.trim()');
+    await click("Done", { exact: true });
+    const files = audioFiles(dest);
+    const want = finalOrder.map((p) => sha256(readFileSync(p)));
+    const byTime = [...files].sort((a, b) => a.mtime - b.mtime).map((f) => f.hash);
+    const problems = [];
+    if (files.length !== want.length) problems.push(`${files.length} audio files in the folder, expected ${want.length} (earlier set not replaced)`);
+    else if (JSON.stringify(byTime) !== JSON.stringify(want)) problems.push("file dates do not sort into the queue order");
+    if (/mixed in/.test(banner ?? "")) problems.push(`banner says "${banner}"`);
+    if (problems.length) throw new Error(problems.join("; "));
+    return `Replace was on by default; "${banner}"; the folder holds exactly ${files.length} files, dated in order`;
+  });
+
   await step("Troubleshooting panel shows the activity", async () => {
     await click("Settings", { exact: true });
     await click("Troubleshooting", { exact: true });

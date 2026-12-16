@@ -159,6 +159,9 @@ pub struct PlanSummary {
     /// Files of 4 GB or more (FAT32 only).
     pub too_large: usize,
     pub earlier_files: usize,
+    /// Other audio files already in the folder (not QFO's): players mix
+    /// them into the order.
+    pub other_audio_files: usize,
     pub recommended: OrderMethod,
     pub playlist_name: Option<String>,
     /// The first planned names, as examples.
@@ -230,6 +233,9 @@ pub struct VerifyDto {
     pub checked: usize,
     pub hashes_matched: usize,
     pub problems: usize,
+    /// Other audio files in the destination folder, which players mix in
+    /// with the transferred ones (finding C1-M4).
+    pub other_audio: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
