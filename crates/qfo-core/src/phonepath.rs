@@ -67,9 +67,25 @@ pub fn is_path_part(s: &str) -> bool {
 
 static INSTALL_SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
 
+/// A fresh random salt from the operating system.
+fn random_salt() -> [u8; 32] {
+    let mut salt = [0u8; 32];
+    // The OS random source does not fail on supported systems; if it ever
+    // did, a time-derived salt is still better than a fixed one.
+    if getrandom::fill(&mut salt).is_err() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        salt = *blake3::hash(&now.to_le_bytes()).as_bytes();
+    }
+    salt
+}
+
 /// Sets this installation's random salt for device keys (once, before any
-/// phone is seen; later calls are ignored). Without one, keys are salted
-/// with zeros (tests and the command-line tool).
+/// phone is seen; later calls are ignored). Without one (tests and the
+/// command-line tool), a random salt is made for this process, so keys are
+/// never unsalted; they then only match within that one run.
 pub fn set_install_salt(salt: [u8; 32]) {
     let _ = INSTALL_SALT.set(salt);
 }
@@ -80,7 +96,7 @@ pub fn set_install_salt(salt: [u8; 32]) {
 /// same phone has another key on another installation (S-L3).
 pub fn device_key(manufacturer: &str, model: &str, serial: &str) -> String {
     device_key_with(
-        INSTALL_SALT.get().unwrap_or(&[0; 32]),
+        INSTALL_SALT.get_or_init(random_salt),
         manufacturer,
         model,
         serial,
@@ -322,8 +338,9 @@ mod tests {
         // Field boundaries matter.
         assert_ne!(device_key("ab", "c", ""), device_key("a", "bc", ""));
         // Another installation (another salt): another key.
-        let a = device_key_with(&[1; 32], "samsung", "SM-S921B", "R5CW1234567");
-        let b = device_key_with(&[2; 32], "samsung", "SM-S921B", "R5CW1234567");
+        let (salt_a, salt_b) = (random_salt(), random_salt());
+        let a = device_key_with(&salt_a, "samsung", "SM-S921B", "R5CW1234567");
+        let b = device_key_with(&salt_b, "samsung", "SM-S921B", "R5CW1234567");
         assert!(is_device_key(&a) && is_device_key(&b));
         assert_ne!(a, b);
         // 16 hex digits (the old, unsalted keys) are not keys any more.
