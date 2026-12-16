@@ -1,0 +1,53 @@
+# cargo-fuzz targets. Not part of the main workspace (see `exclude` in the
+# root Cargo.toml); they need a nightly toolchain:
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run sanitize_name
+#   cargo +nightly fuzz run read_tags
+#   cargo +nightly fuzz run queue_json
+#   cargo +nightly fuzz run m3u_write
+[package]
+name = "qfo-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+qfo-core = { path = "../crates/qfo-core" }
+
+# Keep this crate out of the parent workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "sanitize_name"
+path = "fuzz_targets/sanitize_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "read_tags"
+path = "fuzz_targets/read_tags.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "queue_json"
+path = "fuzz_targets/queue_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "m3u_write"
+path = "fuzz_targets/m3u_write.rs"
+test = false
+doc = false
+bench = false

@@ -7,6 +7,8 @@ members = [
   "crates/qfo-cli",
   "src-tauri",
 ]
+# cargo-fuzz targets build separately with nightly (see fuzz/Cargo.toml).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
