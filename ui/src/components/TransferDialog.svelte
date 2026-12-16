@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { api, asError, type CmdError, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
@@ -65,7 +65,9 @@
       first = false;
       return;
     }
-    void refresh();
+    // Only these two re-check. refresh() reads `request`, which follows the
+    // plan (earlier_files): tracked, every answer would ask again, forever.
+    untrack(() => void refresh());
   });
 
   onMount(() => {
