@@ -1256,4 +1256,29 @@ fn damaged_journals_never_panic() {
         .unwrap();
     assert_eq!(r.copied, 2);
     assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+
+    // L2: a journal with the right plan id but another destination folder
+    // cannot make the engine delete a partial file in that folder.
+    let elsewhere = t.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let victim = elsewhere.join("001 - x.mp3.qfo-part");
+    fs::write(&victim, b"someone else's").unwrap();
+    let mut j = Journal::new(&p, 0);
+    j.dest_dir = elsewhere.clone();
+    j.entries[0].part_name = Some("001 - x.mp3.qfo-part".into());
+    let jdir = t.path().join("jd2");
+    fs::create_dir(&jdir).unwrap();
+    fs::write(
+        Journal::path_for(&jdir, &p.dest_dir),
+        serde_json::to_vec(&j).unwrap(),
+    )
+    .unwrap();
+    let _ = TransferEngine::new().run(
+        &p,
+        &StdFs,
+        &TransferOptions::new(&jdir),
+        &TransferControl::default(),
+        &NullSink,
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"someone else's");
 }

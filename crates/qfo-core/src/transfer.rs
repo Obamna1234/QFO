@@ -330,14 +330,18 @@ impl Run<'_> {
     }
 
     /// Removes `.qfo-part` files this journal says QFO created. Nothing else
-    /// is ever deleted.
+    /// is ever deleted, and only in this plan's destination folder: never in
+    /// a folder a (possibly tampered) journal names (finding L2).
     fn clean_parts(&self, journal: &Journal) {
+        if journal.dest_dir != self.plan.dest_dir {
+            return;
+        }
         for e in &journal.entries {
             if let Some(part) = &e.part_name {
                 if !part.ends_with(PART_SUFFIX) {
                     continue;
                 }
-                let p = journal.dest_dir.join(part);
+                let p = self.plan.dest_dir.join(part);
                 if self.fs.exists(&p).unwrap_or(false) && self.fs.remove_file(&p).is_ok() {
                     self.sink.emit(Event::PartCleanedUp { name: part.clone() });
                 }
