@@ -46,6 +46,14 @@ pub enum ErrorCode {
     E118,
     /// The destination folder was deleted or moved during the transfer.
     E119,
+    /// Another program on this computer is using the phone.
+    E120,
+    /// The phone shows no storage: it is locked or not in "File transfer" mode.
+    E121,
+    /// The phone does not keep the file dates QFO sets.
+    E122,
+    /// This kind of device cannot be used (for example an iPhone).
+    E123,
     /// Another input/output error.
     E199,
 }
@@ -73,6 +81,10 @@ impl ErrorCode {
             ErrorCode::E117 => "QFO-E117",
             ErrorCode::E118 => "QFO-E118",
             ErrorCode::E119 => "QFO-E119",
+            ErrorCode::E120 => "QFO-E120",
+            ErrorCode::E121 => "QFO-E121",
+            ErrorCode::E122 => "QFO-E122",
+            ErrorCode::E123 => "QFO-E123",
             ErrorCode::E199 => "QFO-E199",
         }
     }
@@ -99,6 +111,10 @@ impl ErrorCode {
             ErrorCode::E117 => "Choose to replace the earlier QFO files (they are removed only after the new ones are verified), or pick an empty folder.",
             ErrorCode::E118 => "QFO works only with drives on this computer. Copy the music onto this computer first, or choose a drive that is plugged into it.",
             ErrorCode::E119 => "The drive is still connected, but the folder QFO was copying into is gone. Choose a folder again and start the transfer.",
+            ErrorCode::E120 => "Another program is using the phone. Close the file manager window showing it (or Android File Transfer, Smart Switch, or a photo importer), or unmount it, then try again.",
+            ErrorCode::E121 => "Unlock the phone, pull down its notifications, tap the USB notification and choose \"File transfer\", then try again.",
+            ErrorCode::E122 => "Choose the numbered-prefix method (or Both): file names keep the order on every player. QFO also writes the files one at a time, a few seconds apart.",
+            ErrorCode::E123 => "QFO cannot send music to this device over USB. iPhones only take music through Apple's own Music app or Finder.",
             ErrorCode::E199 => "Try again. If it keeps happening, copy the log and ask for help.",
         }
     }
@@ -171,6 +187,7 @@ pub fn classify_io(e: &io::Error) -> IoClass {
         K::InvalidFilename => return IoClass::BadName,
         K::PermissionDenied | K::ReadOnlyFilesystem => return IoClass::Permission,
         K::NotFound => return IoClass::NotFound,
+        K::NotConnected => return IoClass::Disconnected,
         _ => {}
     }
     if let Some(code) = e.raw_os_error() {
@@ -253,6 +270,10 @@ mod tests {
             ErrorCode::E117,
             ErrorCode::E118,
             ErrorCode::E119,
+            ErrorCode::E120,
+            ErrorCode::E121,
+            ErrorCode::E122,
+            ErrorCode::E123,
             ErrorCode::E199,
         ];
         let mut seen = std::collections::HashSet::new();

@@ -14,7 +14,7 @@ use crate::naming::{
     NameLimit, NameSet,
 };
 use crate::queue::{Track, TrackId};
-use crate::srcfile::{open_source, SourceError, SourceId};
+use crate::srcfile::{LocalSource, SourceError, SourceFs, SourceId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -271,16 +271,38 @@ fn path_too_long(dir: &Path, name: &str) -> Option<(Severity, usize)> {
     }
 }
 
-/// Plans copying `tracks` (in this order) into `dest_dir`.
+/// Plans copying `tracks` (in this order, from this computer's drives)
+/// into `dest_dir`.
 pub fn plan(
     tracks: &[Track],
     dest_dir: &Path,
     opts: &PlanOptions,
     fs: &dyn DestFs,
 ) -> Result<Plan, QfoError> {
+    plan_from(tracks, dest_dir, opts, &LocalSource, fs)
+}
+
+/// The destination folder to plan with: on this computer, checked and
+/// with links resolved; on a phone, a well-formed phone path.
+fn checked_dest(dest_dir: &Path, fs: &dyn DestFs) -> Result<PathBuf, QfoError> {
+    if !fs.caps().local {
+        if crate::phonepath::PhonePath::parse(dest_dir).is_none() {
+            return Err(QfoError::new(
+                ErrorCode::E116,
+                "the destination is not a folder on a phone",
+            ));
+        }
+        if !fs.is_dir(dest_dir) {
+            return Err(QfoError::new(
+                ErrorCode::E103,
+                "the phone folder is not there or the phone is not connected",
+            ));
+        }
+        return Ok(dest_dir.to_path_buf());
+    }
     // Checked before touching the path: a network path would connect to
     // another computer.
-    if !fsinfo::is_local_path(dest_dir) {
+    if !fsinfo::is_local_path(dest_dir) || crate::phonepath::has_phone_scheme(dest_dir) {
         return Err(QfoError::new(
             ErrorCode::E116,
             "the destination is a network or device path; QFO only copies to drives on this computer",
@@ -297,9 +319,31 @@ pub fn plan(
     let dest_dir = std::fs::canonicalize(dest_dir)
         .map_err(|e| QfoError::new(ErrorCode::E116, format!("cannot open the destination: {e}")))?;
     places.check(&dest_dir, "The destination")?;
+    Ok(dest_dir)
+}
+
+/// [`plan`], reading the sources through `src` (which may route phone
+/// paths to a phone), into a destination on a drive or a phone.
+pub fn plan_from(
+    tracks: &[Track],
+    dest_dir: &Path,
+    opts: &PlanOptions,
+    src: &dyn SourceFs,
+    fs: &dyn DestFs,
+) -> Result<Plan, QfoError> {
+    let caps = fs.caps();
+    let dest_dir = checked_dest(dest_dir, fs)?;
     let mut info = match &opts.fs_override {
         Some(i) => i.clone(),
-        None => fsinfo::detect(&dest_dir).unwrap_or_else(|_| FsInfo::unknown()),
+        None => match fs.fs_info(&dest_dir) {
+            Some(i) => i,
+            None if caps.local => fsinfo::detect(&dest_dir).unwrap_or_else(|_| FsInfo::unknown()),
+            None => FsInfo {
+                kind: FsKind::Mtp,
+                name: "MTP".to_string(),
+                free_bytes: None,
+            },
+        },
     };
     if let Ok(free) = fs.free_bytes(&dest_dir) {
         info.free_bytes = Some(free);
@@ -332,9 +376,9 @@ pub fn plan(
         // Opened the same safe way the transfer opens it: no links, no
         // FIFOs, and the very file that was scanned. It must look like audio,
         // so a tampered queue cannot send any readable file (finding M3).
-        let opened = open_source(&t.path, t.source_id.as_ref()).and_then(|(mut f, _)| {
-            let len = f.metadata()?.len();
-            Ok((len, sniff_reader(&mut f)?.is_some()))
+        let opened = src.open(&t.path, t.source_id.as_ref()).and_then(|mut f| {
+            let len = f.size();
+            Ok((len, sniff_reader(&mut *f)?.is_some()))
         });
         let size = match opened {
             Ok((len, true)) if has_audio_extension(&t.path) => len,
@@ -378,37 +422,54 @@ pub fn plan(
                     format!("'{original}' is larger than 4 GB, which FAT32 cannot store"),
                 ));
             }
-        }
-        if let Some((sev, len)) = path_too_long(&dest_dir, &name) {
-            issues.push(issue(
-                sev,
-                ErrorCode::E106,
-                Some(i),
-                format!("the full path of '{name}' is {len} characters long"),
-            ));
-        }
-        let target = dest_dir.join(&name);
-        if let Ok(src) = std::fs::canonicalize(&t.path) {
-            let same_dir = src.parent() == Some(dest_dir.as_path());
-            let same_name = src
-                .file_name()
-                .map(|n| {
-                    let n = n.to_string_lossy();
-                    if info.kind.case_insensitive() {
-                        names_clash(&n, &name)
-                    } else {
-                        n == name
-                    }
-                })
-                .unwrap_or(false);
-            if src == target || (same_dir && same_name) {
-                issues.push(issue(
+        } else if let Some(max) = caps.max_file_size {
+            if size > max {
+                let mut it = issue(
                     Severity::Error,
-                    ErrorCode::E109,
+                    ErrorCode::E105,
                     Some(i),
-                    format!("'{original}' would be copied onto itself"),
+                    format!("'{original}' is too large to send to this device"),
+                );
+                it.fix =
+                    Some("Leave this file out, or copy it with the phone maker's own tool.".into());
+                issues.push(it);
+            }
+        }
+        if caps.local {
+            if let Some((sev, len)) = path_too_long(&dest_dir, &name) {
+                issues.push(issue(
+                    sev,
+                    ErrorCode::E106,
+                    Some(i),
+                    format!("the full path of '{name}' is {len} characters long"),
                 ));
             }
+        }
+        let target = dest_dir.join(&name);
+        let same_name = t
+            .path
+            .file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                if info.kind.case_insensitive() {
+                    names_clash(&n, &name)
+                } else {
+                    n == name
+                }
+            })
+            .unwrap_or(false);
+        let same_dir = || {
+            t.path
+                .parent()
+                .is_some_and(|p| src.same_place(p, &dest_dir))
+        };
+        if src.same_place(&t.path, &target) || (same_name && same_dir()) {
+            issues.push(issue(
+                Severity::Error,
+                ErrorCode::E109,
+                Some(i),
+                format!("'{original}' would be copied onto itself"),
+            ));
         }
         if fs.exists(&target).unwrap_or(false) {
             existing.push(name.clone());
@@ -432,6 +493,30 @@ pub fn plan(
         });
     }
 
+    // A device that does not keep the dates QFO sets (some phones): QFO spaces the files in time so the device's own dates follow the
+    // order, but timestamps alone are not trusted to keep it.
+    if opts.method.sets_times() && !caps.set_times {
+        let step = info.kind.mtime_step_secs().max(1);
+        if opts.method.renames() {
+            let mut it = issue(
+                Severity::Warning,
+                ErrorCode::E122,
+                None,
+                format!(
+                    "this device does not keep the file dates QFO sets; the numbered names keep the order, and QFO writes the files one at a time, {step} s apart, so their dates follow it too"
+                ),
+            );
+            it.fix = Some("Nothing to do: the numbered names keep the order.".into());
+            issues.push(it);
+        } else {
+            issues.push(issue(
+                Severity::Error,
+                ErrorCode::E122,
+                None,
+                "this device does not keep the file dates QFO sets, so sequential timestamps alone cannot keep the order".to_string(),
+            ));
+        }
+    }
     if renamed_for_safety > 0 && !opts.method.renames() {
         issues.push(issue(
             Severity::Warning,

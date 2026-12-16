@@ -82,10 +82,63 @@ pub struct VerifyRead {
     pub read_back: ReadBack,
 }
 
+/// What a destination can do. Drives on this computer can do everything;
+/// phones (MTP) cannot rename a file being written into place, and some do
+/// not keep the dates QFO sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DestCaps {
+    /// A folder on this computer: the plan checks for network paths,
+    /// resolves links and detects the file system.
+    pub local: bool,
+    /// Files can be written under a temporary name and renamed into place.
+    /// Without it, files are written under their final name (after every
+    /// check), and a partial file is deleted if writing fails.
+    pub rename: bool,
+    /// Modification times can be set (and are kept).
+    pub set_times: bool,
+    /// The device records when each file arrived (a phone's media index,
+    /// "date added", counts in seconds): files are written at least a
+    /// second apart so that order is kept too.
+    pub arrival_order: bool,
+    /// The largest file the connection can send, if limited.
+    pub max_file_size: Option<u64>,
+}
+
+impl DestCaps {
+    /// A drive or folder on this computer.
+    pub const LOCAL: DestCaps = DestCaps {
+        local: true,
+        rename: true,
+        set_times: true,
+        arrival_order: false,
+        max_file_size: None,
+    };
+}
+
 /// The destination operations QFO needs.
 pub trait DestFs: Send + Sync {
+    /// What this destination can do.
+    fn caps(&self) -> DestCaps {
+        DestCaps::LOCAL
+    }
+    /// What kind of storage `dir` is on, for destinations that are not on
+    /// this computer (`None`: detect it from the file system).
+    fn fs_info(&self, _dir: &Path) -> Option<crate::fsinfo::FsInfo> {
+        None
+    }
     /// Creates a new file; fails if it already exists.
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn DestFile>>;
+    /// Creates a new file that will hold exactly `size` bytes, dated
+    /// `modified` where the device takes a date when a file is created
+    /// (phones need the size first). Fails if the file already exists.
+    fn create_sized(
+        &self,
+        path: &Path,
+        _size: u64,
+        _modified: Option<SystemTime>,
+    ) -> io::Result<Box<dyn DestFile>> {
+        self.create_new(path)
+    }
     /// Opens a file for reading back.
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
     /// Opens a flushed file for verification, bypassing or emptying the OS
