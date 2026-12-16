@@ -18,8 +18,10 @@
 //   TAURI_DRIVER     tauri-driver binary (default: tauri-driver on PATH)
 //   QFO_NATIVE_DRIVER  native WebDriver (Windows: msedgedriver.exe matching WebView2)
 //   QFO_E2E_ONLY     "journey", "chaos" or both (default both)
+//   QFO_E2E_STRICT   1: a BLOCKED step fails the run as well (CI sets this, so the release gate
+//                    never accepts a run that checked less than it should)
 //
-// Exit code: 0 if no step failed, 1 otherwise.
+// Exit code: 0 if no step failed (and, when strict, none was blocked), 1 otherwise.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -27,6 +29,7 @@ import { tmpdir } from "node:os";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { Driver, KEY, sleep } from "./lib/webdriver.mjs";
 import { makeLibrary, rng, sha256 } from "./lib/library.mjs";
+import { runOutcome } from "./lib/outcome.mjs";
 
 const env = process.env;
 const cfg = {
@@ -39,7 +42,14 @@ const cfg = {
   driver: env.TAURI_DRIVER || "tauri-driver",
   native: env.QFO_NATIVE_DRIVER || "",
   only: (env.QFO_E2E_ONLY || "journey,chaos").split(","),
+  strict: env.QFO_E2E_STRICT === "1",
 };
+/**
+ * Steps that may be BLOCKED even in strict mode, by system. Empty: every
+ * step must run on the systems CI tests (finding P-M1). Add a step here only
+ * with a reason it cannot run there.
+ */
+const MAY_BLOCK = { linux: [], win32: [], darwin: [] }[process.platform] ?? [];
 if (!cfg.app || !cfg.cli) {
   console.error("set QFO_APP (test build of the app) and QFO_CLI (the qfo tool)");
   process.exit(2);
@@ -760,7 +770,8 @@ try {
 }
 writeReport();
 if (existsSync(join(hooks, "dialogs.log"))) writeFileSync(join(cfg.out, "dialogs.log"), readFileSync(join(hooks, "dialogs.log")));
-const failed = steps.filter((s) => s.status === "fail").length;
-console.log(`\n${steps.filter((s) => s.status === "pass").length} passed, ${failed} failed, ${steps.filter((s) => s.status === "blocked").length} blocked, ${steps.filter((s) => s.status === "skipped").length} skipped. Report: ${join(cfg.out, "report.md")}`);
+const outcome = runOutcome(steps, { strict: cfg.strict, mayBlock: MAY_BLOCK });
+console.log(`\n${steps.filter((s) => s.status === "pass").length} passed, ${outcome.failed.length} failed, ${outcome.blocked.length} blocked, ${steps.filter((s) => s.status === "skipped").length} skipped. Report: ${join(cfg.out, "report.md")}`);
+if (outcome.blockedFails.length) console.log(`Strict mode: the run fails because ${outcome.blockedFails.length} step(s) were blocked: ${outcome.blockedFails.join("; ")}`);
 if (!env.QFO_E2E_KEEP) rmSync(work, { recursive: true, force: true });
-process.exit(failed ? 1 : 0);
+process.exit(outcome.exitCode);

@@ -57,6 +57,9 @@ jobs:
       QFO_E2E_OUT: ${{ github.workspace }}/e2e-report
       QFO_APP: target/debug/qfo-app${{ matrix.exe }}
       QFO_CLI: target/debug/qfo${{ matrix.exe }}
+      # A BLOCKED step (a tool missing, a step it needs failed) fails the run: the release gate
+      # must never accept a run that checked less than it should (finding P-M1).
+      QFO_E2E_STRICT: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
