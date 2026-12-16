@@ -1,8 +1,12 @@
 //! Sorting the queue.
 //!
-//! Auto-sort orders by album artist (falling back to the track artist, or
-//! "Various Artists" for compilations), then album, disc, track and finally the
-//! file name in natural order. Missing disc and track numbers are taken from
+//! Auto-sort orders by album artist, then album, disc, track and finally the
+//! file name in natural order. The artist is decided per album (tracks with
+//! the same album title in the same folder), so tags that differ between
+//! tracks cannot split an album (finding R-M6): an album artist found on any
+//! of its tracks is used for all of them; otherwise, if any track is marked
+//! as part of a compilation, "Various Artists"; otherwise the track artist
+//! of more than half of the tracks; otherwise "Various Artists". Missing disc and track numbers are taken from
 //! the file name ("03 - x.mp3", "Disc 2 - 05 x.mp3"). Text is compared
 //! case-insensitively after Unicode NFKC normalisation, with accents ignored
 //! first and used only to break ties. The sort is stable, so a partial album
@@ -11,6 +15,8 @@
 use crate::naming::{fold_key, leading_number, natural_key, NaturalChunk};
 use crate::queue::Track;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
@@ -117,14 +123,69 @@ enum Key {
     Name(Vec<NaturalChunk>),
 }
 
-fn key(t: &Track, opts: SortOptions) -> Key {
+/// The album a track belongs to for auto-sort: its folded album title and
+/// its folder. `None` for tracks without an album title.
+fn album_group(t: &Track) -> Option<(String, PathBuf)> {
+    let album = t.tags.album.as_deref()?;
+    let (key, _) = text_key(Some(album), false);
+    let folder = t.path.parent().map(Path::to_path_buf).unwrap_or_default();
+    Some((key.primary, folder))
+}
+
+/// The artist each album group is sorted under (see the module docs).
+fn album_artists(tracks: &[Track]) -> HashMap<(String, PathBuf), String> {
+    #[derive(Default)]
+    struct Group<'a> {
+        tracks: usize,
+        album_artist: Option<&'a str>,
+        compilation: bool,
+        /// Folded track artist -> (count, first spelling seen).
+        artists: HashMap<String, (usize, &'a str)>,
+    }
+    let mut groups: HashMap<(String, PathBuf), Group<'_>> = HashMap::new();
+    for t in tracks {
+        let Some(k) = album_group(t) else { continue };
+        let g = groups.entry(k).or_default();
+        g.tracks += 1;
+        if g.album_artist.is_none() {
+            g.album_artist = t.tags.album_artist.as_deref();
+        }
+        g.compilation |= t.tags.compilation;
+        if let Some(a) = t.tags.artist.as_deref() {
+            g.artists
+                .entry(text_key(Some(a), false).0.primary)
+                .or_insert((0, a))
+                .0 += 1;
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(k, g)| {
+            let majority = g
+                .artists
+                .values()
+                .find(|(n, _)| *n * 2 > g.tracks)
+                .map(|(_, a)| *a);
+            let artist = match (g.album_artist, g.compilation, majority) {
+                (Some(a), _, _) => a,
+                (None, true, _) => VARIOUS_ARTISTS,
+                (None, false, Some(a)) => a,
+                (None, false, None) if g.artists.is_empty() => "",
+                (None, false, None) => VARIOUS_ARTISTS,
+            };
+            (k, artist.to_string())
+        })
+        .collect()
+}
+
+fn key(t: &Track, opts: SortOptions, album_artist: Option<&str>) -> Key {
     let name = natural_key(&file_name(t));
     match opts.by {
         SortBy::Auto | SortBy::Artist => {
             let artist = if opts.by == SortBy::Auto {
-                t.tags
-                    .album_artist
-                    .as_deref()
+                album_artist
+                    .filter(|a| !a.is_empty())
+                    .or(t.tags.album_artist.as_deref())
                     .or(if t.tags.compilation {
                         Some(VARIOUS_ARTISTS)
                     } else {
@@ -156,7 +217,17 @@ fn key(t: &Track, opts: SortOptions) -> Key {
 
 /// Sorts `tracks` in place (stable).
 pub fn sort_tracks(tracks: &mut [Track], opts: SortOptions) {
-    tracks.sort_by_cached_key(|t| key(t, opts));
+    if opts.by == SortBy::Auto {
+        let artists = album_artists(tracks);
+        tracks.sort_by_cached_key(|t| {
+            let a = album_group(t)
+                .and_then(|g| artists.get(&g))
+                .map(String::as_str);
+            key(t, opts, a)
+        });
+    } else {
+        tracks.sort_by_cached_key(|t| key(t, opts, None));
+    }
 }
 
 #[cfg(test)]
@@ -164,12 +235,17 @@ mod tests {
     use super::*;
     use crate::queue::TrackId;
     use crate::tags::TrackTags;
-    use std::path::PathBuf;
 
+    /// A track in a folder per artist and album, as in most libraries.
     fn t(id: u64, name: &str, tags: TrackTags) -> Track {
+        let folder = format!(
+            "/music/{}/{}",
+            tags.artist.as_deref().unwrap_or("_"),
+            tags.album.as_deref().unwrap_or("_")
+        );
         Track {
             id: TrackId(id),
-            path: PathBuf::from(format!("/music/{name}")),
+            path: PathBuf::from(format!("{folder}/{name}")),
             size: 1,
             tags,
             source_id: None,
@@ -268,6 +344,43 @@ mod tests {
         ];
         // Artist M < Various Artists; the compilation tracks are in track order.
         assert_eq!(sorted(v, SortOptions::default()), vec![2, 3, 1, 4]);
+    }
+
+    fn at(id: u64, folder: &str, aa: Option<&str>, artist: &str, album: &str, n: u32) -> Track {
+        let mut tr = t(id, "x.mp3", tags(aa, artist, album, None, Some(n)));
+        tr.path = PathBuf::from(format!("/music/{folder}/{n:02}.mp3"));
+        tr
+    }
+
+    /// R-M6: tags that differ between the tracks of one album (same album
+    /// title, same folder) no longer split it.
+    #[test]
+    fn albums_are_not_split_by_inconsistent_tags() {
+        // Album artist on one track only; a "feat." track artist.
+        let mut v = vec![
+            at(1, "Band - Debut", Some("Band"), "Band", "Debut", 1),
+            at(2, "Band - Debut", None, "Band feat. Guest", "Debut", 2),
+            at(3, "Band - Debut", None, "Band", "Debut", 3),
+            at(4, "Middle", None, "Middle", "M", 1),
+            // Compilation flag on one track only.
+            at(5, "Hits", None, "Zed", "Hits", 1),
+            at(6, "Hits", None, "Abe", "Hits", 2),
+            at(7, "Hits", None, "Kim", "Hits", 3),
+            // No album artist, no flag, artists all differ: Various Artists.
+            at(8, "Mix", None, "Yan", "Mix", 2),
+            at(9, "Mix", None, "Ann", "Mix", 1),
+            // Majority artist, one guest track.
+            at(10, "Solo", None, "Cleo", "Solo", 1),
+            at(11, "Solo", None, "Other", "Solo", 2),
+            at(12, "Solo", None, "Cleo", "Solo", 3),
+        ];
+        v[5].tags.compilation = true;
+        // Same album title in another folder is another album.
+        v.push(at(13, "Other Debut", None, "Aaron", "Debut", 1));
+        assert_eq!(
+            sorted(v, SortOptions::default()),
+            vec![13, 1, 2, 3, 10, 11, 12, 4, 5, 6, 7, 9, 8]
+        );
     }
 
     #[test]
