@@ -718,6 +718,8 @@ mod tests {
 
     /// R4: "Browse music" starts in the user's own Music folder, also when
     /// it is renamed (another language) or moved.
+    // XDG paths are Unix paths; `/home/alex` is not absolute on Windows.
+    #[cfg(unix)]
     #[test]
     fn xdg_music_folder() {
         let home = Path::new("/home/alex");
