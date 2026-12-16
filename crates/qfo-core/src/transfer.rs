@@ -405,6 +405,7 @@ impl Run<'_> {
         if journal.dest_dir != self.plan.dest_dir {
             return;
         }
+        let same_plan = journal.plan_id == self.plan.id();
         for e in &journal.entries {
             if let Some(part) = &e.part_name {
                 if !part.ends_with(PART_SUFFIX) {
@@ -416,8 +417,23 @@ impl Run<'_> {
                 // name and recording the identity, it had written nothing
                 // yet, so only an empty file can be its own.
                 let ours = match (self.fs.file_info(&p), e.part_id) {
-                    (Ok((id, _)), Some(want)) => id == want,
-                    (Ok((_, len)), None) => len == 0,
+                    (Ok((id, _)), Some(want)) if id == want => true,
+                    (Ok((_, 0)), _) => true,
+                    // A drive that was unplugged and plugged in again can
+                    // give the same file another identity (a new device
+                    // number; FAT has no stable inode numbers at all), so
+                    // QA's resume after a real unplug failed with E112
+                    // (finding Q1). Such a file is still ours if all it
+                    // holds is a partial copy of this entry's source: then
+                    // removing it loses nothing.
+                    (Ok((_, len)), _) => {
+                        same_plan
+                            && self
+                                .plan
+                                .files
+                                .get(e.index)
+                                .is_some_and(|f| self.is_partial_copy(&p, len, f))
+                    }
                     (Err(_), _) => false,
                 };
                 if ours && self.fs.remove_file(&p).is_ok() {
@@ -425,6 +441,37 @@ impl Run<'_> {
                 }
             }
         }
+    }
+
+    /// Whether the regular file at `part` (`len` bytes) holds nothing but
+    /// a partial copy of `file`'s source: no longer than the source, and
+    /// every byte either the source's byte at that position or zero (data a
+    /// drive pulled out mid-write had not stored yet reads back as zeros).
+    fn is_partial_copy(&self, part: &Path, len: u64, file: &crate::plan::PlannedFile) -> bool {
+        if len > file.size {
+            return false;
+        }
+        let Ok((mut src, _)) = open_source(&file.source, file.source_id.as_ref()) else {
+            return false;
+        };
+        let Ok(mut dst) = self.fs.open_read(part) else {
+            return false;
+        };
+        let mut a = vec![0u8; 64 * 1024];
+        let mut b = vec![0u8; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let n = (left as usize).min(a.len());
+            if dst.read_exact(&mut a[..n]).is_err() || src.read_exact(&mut b[..n]).is_err() {
+                return false;
+            }
+            if a[..n].iter().zip(&b[..n]).any(|(x, y)| *x != *y && *x != 0) {
+                return false;
+            }
+            left -= n as u64;
+        }
+        // Nothing beyond the length looked at.
+        matches!(dst.read(&mut a[..1]), Ok(0))
     }
 
     fn go(self) -> Result<TransferReport, QfoError> {
@@ -524,9 +571,13 @@ impl Run<'_> {
                 Err(e) => {
                     let e = e.at(i);
                     // Remove our partial file if the drive still lets us.
+                    // Only a removal that worked forgets it: a file that
+                    // "does not exist" because the drive is gone is still
+                    // there when it comes back, and the journal must keep
+                    // saying it is ours so a resume cleans it up (Q1).
                     if let Some(part) = journal.entries[i].part_name.clone() {
                         let p = plan.dest_dir.join(&part);
-                        if self.fs.remove_file(&p).is_ok() || !self.fs.exists(&p).unwrap_or(true) {
+                        if self.fs.remove_file(&p).is_ok() {
                             journal.entries[i].part_name = None;
                             journal.entries[i].part_id = None;
                             journal.entries[i].status = EntryStatus::Pending;

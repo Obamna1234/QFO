@@ -378,6 +378,121 @@ fn resume_after_disconnect() {
     assert!(v.ok(), "{:?}", v.problems);
 }
 
+/// A drive that is really pulled out: unlike [`FaultyFs`], whose calls
+/// fail, the destination's files then simply "do not exist" (the mount point
+/// is empty), and removing them fails with "not found".
+struct Unplugged(FaultyFs);
+
+impl qfo_core::destfs::DestFs for Unplugged {
+    fn create_new(&self, p: &Path) -> std::io::Result<Box<dyn qfo_core::destfs::DestFile>> {
+        self.0.create_new(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        self.0.open_read(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.0.rename(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        if self.0.is_disconnected() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        self.0.remove_file(p)
+    }
+    fn exists(&self, p: &Path) -> std::io::Result<bool> {
+        if self.0.is_disconnected() {
+            return Ok(false);
+        }
+        self.0.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        !self.0.is_disconnected() && self.0.is_dir(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.0.sync_dir(p)
+    }
+    fn set_times(&self, p: &Path, t: &qfo_core::destfs::Times) -> std::io::Result<()> {
+        self.0.set_times(p, t)
+    }
+    fn list(&self, p: &Path) -> std::io::Result<Vec<qfo_core::destfs::ListedFile>> {
+        self.0.list(p)
+    }
+    fn free_bytes(&self, p: &Path) -> std::io::Result<u64> {
+        self.0.free_bytes(p)
+    }
+}
+
+/// Q1: after a real unplug and replug, resume removes QFO's own partial
+/// file even though the drive said it was gone when the copy failed, and
+/// even though the file now has another identity (a new device number, or
+/// FAT's unstable inode numbers) and its unflushed tail reads as zeros.
+/// A same-named file with other contents is still never removed.
+#[test]
+fn resume_after_unplug_and_replug() {
+    for foreign in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let q = simple_queue(t.path(), 4);
+        let dest = t.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let jdir = t.path().join("journal");
+        let p = plan(
+            q.tracks(),
+            &dest,
+            &PlanOptions::new(OrderMethod::NumberedPrefix),
+            &StdFs,
+        )
+        .unwrap();
+        let size = p.files[0].size;
+        let unplugged = Unplugged(FaultyFs::new(Faults {
+            disconnect_after_bytes: Some(size * 2 + size / 2),
+            ..Faults::default()
+        }));
+        let mut o = opts(&jdir);
+        o.chunk_size = 4096;
+        let err = TransferEngine::new()
+            .run(&p, &unplugged, &o, &TransferControl::default(), &NullSink)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::E103);
+        let parts = part_files(&dest);
+        assert_eq!(parts.len(), 1);
+        // The journal still knows the partial file is QFO's.
+        let j = Journal::load(&jdir).unwrap().unwrap();
+        assert_eq!(j.entries[2].part_name.as_deref(), Some(parts[0].as_str()));
+        assert!(j.entries[2].part_id.is_some());
+
+        // Replugged: the same file comes back as another inode, its last
+        // chunk never reached the flash and reads as zeros.
+        let part = dest.join(&parts[0]);
+        let mut bytes = fs::read(&part).unwrap();
+        if foreign {
+            bytes[0] ^= 0xFF;
+        }
+        let n = bytes.len();
+        bytes[n - 100..].fill(0);
+        let moved = dest.join("moved");
+        fs::write(&moved, &bytes).unwrap();
+        fs::remove_file(&part).unwrap();
+        fs::rename(&moved, &part).unwrap();
+
+        let sink = VecSink::new();
+        let r = TransferEngine::new().run(&p, &StdFs, &o, &TransferControl::default(), &sink);
+        if foreign {
+            assert_eq!(r.unwrap_err().code, ErrorCode::E112);
+            assert_eq!(fs::read(&part).unwrap(), bytes);
+        } else {
+            let r = r.unwrap();
+            assert_eq!(r.resumed_from, 2);
+            assert_eq!(r.copied, 4);
+            assert!(part_files(&dest).is_empty());
+            assert!(sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::PartCleanedUp { .. })));
+            assert!(verify_destination(&r.journal, &StdFs).ok());
+        }
+    }
+}
+
 #[test]
 fn disconnect_before_a_file_starts() {
     let t = tempfile::tempdir().unwrap();
