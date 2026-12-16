@@ -243,6 +243,46 @@ pub fn list_volumes(state: Shared<'_>) -> Vec<VolumeDto> {
     state.volumes()
 }
 
+// ---------------------------------------------------------------- phones
+//
+// QFO's own phone browser: the interface gets opaque tokens for the
+// folders and files the backend listed, and sends only those back.
+
+#[tauri::command]
+pub async fn phone_browse(
+    state: Shared<'_>,
+    volume_id: String,
+    folder: Option<u64>,
+) -> Result<PhoneFolderDto, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_browse(&volume_id, folder)).await?
+}
+
+#[tauri::command]
+pub async fn phone_create_folder(
+    state: Shared<'_>,
+    folder: u64,
+    name: String,
+) -> Result<PhoneFolderDto, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_create_folder(folder, &name)).await?
+}
+
+#[tauri::command]
+pub async fn phone_add(state: Shared<'_>, items: Vec<u64>) -> Result<AddResult, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_add(&items)).await?
+}
+
+#[tauri::command]
+pub async fn phone_set_destination(
+    state: Shared<'_>,
+    folder: u64,
+) -> Result<DestinationDto, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_set_destination(folder)).await?
+}
+
 // ------------------------------------------------------------- transfer
 
 #[tauri::command]

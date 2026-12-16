@@ -126,6 +126,12 @@ function idleProgress(): ProgressState {
   };
 }
 
+export interface PhoneBrowserState {
+  mode: "source" | "destination";
+  volumeId: string;
+  done: (ok: boolean) => void;
+}
+
 export class AppState {
   view = $state<View>("arrange");
   settings = $state<SettingsSection>("appearance");
@@ -146,6 +152,8 @@ export class AppState {
   unfinished = $state.raw<ResumeInfo | null>(null);
   /** The user tried to close QFO while a transfer runs. */
   closeAsk = $state(false);
+  /** QFO's phone browser, when open: adding from a phone, or choosing a folder on it. */
+  phoneBrowser = $state.raw<PhoneBrowserState | null>(null);
   queue = new QueueStore();
 
   fail(e: unknown): void {
@@ -192,7 +200,67 @@ export class AppState {
   }
 
   async addFolder(volumeId: string | null = null): Promise<void> {
+    if (this.isPhoneVolume(volumeId)) {
+      await this.openPhone("source", volumeId!);
+      return;
+    }
     await this.adding(() => api.addFolder(volumeId));
+  }
+
+  private isPhoneVolume(id: string | null): boolean {
+    return !!id && this.volumes.some((v) => v.id === id && v.kind === "phone");
+  }
+
+  /**
+   * Opens QFO's phone browser. Resolves when it closes: true if music was
+   * added (source) or a folder was chosen (destination).
+   */
+  openPhone(mode: "source" | "destination", volumeId: string): Promise<boolean> {
+    if (this.picking) return Promise.resolve(false);
+    const v = this.volumes.find((x) => x.id === volumeId);
+    if (v?.problem) {
+      this.error = v.problem;
+      return Promise.resolve(false);
+    }
+    this.picking = true;
+    return new Promise((resolve) => {
+      this.phoneBrowser = {
+        mode,
+        volumeId,
+        done: (ok) => {
+          this.phoneBrowser = null;
+          this.picking = false;
+          resolve(ok);
+        },
+      };
+    });
+  }
+
+  /** Adds what was picked in the phone browser. */
+  async addFromPhone(items: number[]): Promise<boolean> {
+    if (!items.length) return false;
+    this.queue.busy = true;
+    try {
+      const r = await this.run(() => api.phoneAdd(items));
+      if (!r) return false;
+      await this.queue.apply(r.state);
+      this.announce(this.addedText(r.added, r.skipped));
+      this.view = "arrange";
+      this.volumes = (await this.run(api.listVolumes)) ?? this.volumes;
+      return true;
+    } finally {
+      this.queue.busy = false;
+    }
+  }
+
+  /** Sends the music to the phone folder picked in the phone browser. */
+  async sendToPhoneFolder(folder: number): Promise<boolean> {
+    const d = await this.run(() => api.phoneSetDestination(folder));
+    if (!d) return false;
+    this.destination = d;
+    this.volumes = (await this.run(api.listVolumes)) ?? this.volumes;
+    this.announce(`Sending to ${d.volume_name}${d.folder ? ` / ${d.folder}` : ""}`);
+    return true;
   }
 
   private async adding(f: () => Promise<{ state: QueueState; added: number; skipped: number } | null>) {
@@ -283,6 +351,7 @@ export class AppState {
   // ---------------------------------------------------- drives and destination
 
   async chooseDestination(volumeId: string | null = null): Promise<boolean> {
+    if (this.isPhoneVolume(volumeId)) return this.openPhone("destination", volumeId!);
     const d = await this.pick(() => api.chooseDestination(volumeId));
     if (d) {
       this.destination = d;

@@ -30,6 +30,9 @@ pub enum VolumeKind {
     /// not report as removable, or that QFO cannot ask about: shown as an
     /// external drive, without claiming it can be unplugged (finding R10).
     External,
+    /// A phone or player reached over MTP (see [`crate::phone`]): not a
+    /// mounted file system.
+    Phone,
 }
 
 /// One mounted volume.
@@ -153,6 +156,7 @@ fn rank(k: VolumeKind) -> u8 {
         VolumeKind::Removable => 1,
         VolumeKind::External => 2,
         VolumeKind::Internal => 3,
+        VolumeKind::Phone => 4,
     }
 }
 

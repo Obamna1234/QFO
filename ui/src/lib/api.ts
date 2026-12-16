@@ -1,12 +1,16 @@
 // The bridge to the Rust backend. The interface only ever sends track ids,
 // volume ids and options: every path comes from a dialog or a drop that the
-// backend handles itself.
+// backend handles itself. QFO's phone browser gets opaque tokens for the
+// folders and files the backend listed, and sends only those back.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-/** "external": a drive in /Volumes or /media not known to be removable (finding R10). */
-export type VolumeKind = "home" | "internal" | "removable" | "external";
+/**
+ * "external": a drive in /Volumes or /media not known to be removable (finding R10).
+ * "phone": a phone or player reached over MTP.
+ */
+export type VolumeKind = "home" | "internal" | "removable" | "external" | "phone";
 export type Role = "ready" | "source" | "destination";
 export type OrderMethod = "numbered_prefix" | "sequential_timestamps" | "both";
 export type Conflict = "skip" | "keep_both" | "replace";
@@ -55,6 +59,29 @@ export interface Volume {
   total_bytes: number;
   free_bytes: number;
   role: Role;
+  /** Why the device cannot be used now (a locked or busy phone, an iPhone). */
+  problem: CmdError | null;
+}
+
+/** One level of QFO's phone browser. */
+export interface PhoneFolder {
+  volume_id: string;
+  phone_name: string;
+  /** This folder's token; null for the list of the phone's storages. */
+  folder: number | null;
+  crumbs: { token: number | null; name: string }[];
+  entries: PhoneEntry[];
+  can_create: boolean;
+  /** Entries left out (names QFO cannot use, hidden files). */
+  hidden: number;
+}
+
+export interface PhoneEntry {
+  token: number;
+  name: string;
+  folder: boolean;
+  size: number;
+  audio: boolean;
 }
 
 export interface Destination {
@@ -193,6 +220,11 @@ export const api = {
     invoke<Destination | null>("choose_destination", { volumeId }),
   destination: () => invoke<Destination | null>("destination"),
   listVolumes: () => invoke<Volume[]>("list_volumes"),
+  phoneBrowse: (volumeId: string, folder: number | null = null) =>
+    invoke<PhoneFolder>("phone_browse", { volumeId, folder }),
+  phoneCreateFolder: (folder: number, name: string) => invoke<PhoneFolder>("phone_create_folder", { folder, name }),
+  phoneAdd: (items: number[]) => invoke<AddResult>("phone_add", { items }),
+  phoneSetDestination: (folder: number) => invoke<Destination>("phone_set_destination", { folder }),
   planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
   startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
   retryTransfer: () => invoke<StartInfo>("retry_transfer"),

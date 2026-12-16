@@ -581,3 +581,258 @@ fn the_session_is_kept_and_an_unfinished_transfer_resumes() {
     let fresh = App::new(journal, emit(&tx)).with_session_dir(session);
     assert!(fresh.restore_session().is_none());
 }
+
+// ---------------------------------------------------------------- phones
+
+use qfo_devices::phone::mock::MockPhone;
+use qfo_devices::phone::{PhoneBackend, PhoneState};
+
+const STORAGE: &str = "00010001";
+
+fn phone_app(
+    dir: &Path,
+) -> (
+    Arc<App>,
+    MockPhone,
+    String,
+    mpsc::Receiver<serde_json::Value>,
+) {
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = dir.join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let phone = MockPhone::new();
+    let key = phone.add_galaxy();
+    let backend: Arc<dyn PhoneBackend> = Arc::new(phone.clone());
+    let app = Arc::new(App::new(journal, emit).with_phones(Arc::clone(&backend)));
+    app.set_phones(backend.devices());
+    (app, phone, key, rx)
+}
+
+#[test]
+fn phones_are_listed_with_their_state() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, phone, key, _rx) = phone_app(t.path());
+    let v = app.volumes();
+    let p = v.iter().find(|v| v.kind == VolumeKind::Phone).unwrap();
+    assert_eq!(p.id, format!("phone:{key}"));
+    assert_eq!(p.name, "Galaxy S24");
+    assert!(p.free_bytes > 0 && p.problem.is_none());
+    // The serial number never reaches the interface.
+    assert!(!serde_json::to_string(&v).unwrap().contains("MOCKSERIAL"));
+
+    phone.set_state(&key, PhoneState::Locked);
+    app.set_phones(phone.devices());
+    let v = app.volumes();
+    let problem = v[0].problem.clone().unwrap();
+    assert_eq!(problem.code, "QFO-E121");
+    assert!(problem.fix.contains("File transfer"), "{problem:?}");
+    let err = app.phone_browse(&v[0].id, None).unwrap_err();
+    assert_eq!(err.code, "QFO-E121");
+}
+
+#[test]
+fn the_phone_browser_works_with_tokens_only() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, phone, key, _rx) = phone_app(t.path());
+    phone.put(&key, STORAGE, "Music/Album", "a.mp3", MP3);
+    phone.put(&key, STORAGE, "Music", ".hidden.mp3", MP3);
+    let vid = format!("phone:{key}");
+    let top = app.phone_browse(&vid, None).unwrap();
+    // One storage: its top folder straight away.
+    assert!(top.can_create);
+    let music = top.entries.iter().find(|e| e.name == "Music").unwrap();
+    assert!(music.folder);
+    let level = app.phone_browse(&vid, Some(music.token)).unwrap();
+    assert_eq!(level.entries.len(), 1, "{:?}", level.entries);
+    assert_eq!(level.hidden, 1);
+    assert_eq!(
+        level
+            .crumbs
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Galaxy S24", "Music"]
+    );
+    // Unknown tokens, and tokens used with another phone, are refused.
+    assert_eq!(
+        app.phone_browse(&vid, Some(999_999)).unwrap_err().code,
+        "QFO-E107"
+    );
+    let other = phone.add(qfo_devices::phone::mock::MockSpec {
+        key: qfo_core::phonepath::device_key("samsung", "SM-S921B", "OTHER"),
+        ..qfo_devices::phone::mock::MockSpec::galaxy()
+    });
+    app.set_phones(phone.devices());
+    assert_eq!(
+        app.phone_browse(&format!("phone:{other}"), Some(music.token))
+            .unwrap_err()
+            .code,
+        "QFO-E107"
+    );
+    // Folder names typed by the user are checked.
+    for bad in ["", "..", "a/b", "a\\b", "CON", " "] {
+        assert!(
+            app.phone_create_folder(top.folder.unwrap(), bad).is_err(),
+            "{bad:?}"
+        );
+    }
+    let made = app
+        .phone_create_folder(top.folder.unwrap(), "Road Trip")
+        .unwrap();
+    assert_eq!(made.crumbs.last().unwrap().name, "Road Trip");
+    assert!(made.entries.is_empty());
+}
+
+#[test]
+fn music_goes_from_the_computer_to_a_phone_and_back() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, phone, key, rx) = phone_app(t.path());
+    let vid = format!("phone:{key}");
+    let src = music(t.path(), "src", &["one", "two", "three"]);
+    app.grant(std::slice::from_ref(&src));
+    app.add_paths(&[src]).unwrap();
+    app.sort(SortKey::FileName, false);
+
+    // Destination: a new folder on the phone.
+    let top = app.phone_browse(&vid, None).unwrap();
+    let made = app.phone_create_folder(top.folder.unwrap(), "QFO").unwrap();
+    let d = app.phone_set_destination(made.folder.unwrap()).unwrap();
+    assert_eq!(d.volume_kind, Some(VolumeKind::Phone));
+    assert_eq!(d.volume_name, "Galaxy S24");
+    assert_eq!(d.folder, "QFO");
+    let roles = app.volumes();
+    assert_eq!(
+        roles.iter().find(|v| v.id == vid).unwrap().role,
+        Role::Destination
+    );
+
+    let plan = app.plan(&request()).unwrap();
+    assert!(!plan.blocked, "{:?}", plan.issues);
+    assert_eq!(plan.recommended, OrderMethod::Both);
+    assert_eq!(plan.playlist_name.as_deref(), Some("QFO.m3u8"));
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 3);
+    assert_eq!(end["verify"]["ok"], true, "{end}");
+    let on_phone: Vec<String> = phone
+        .files(&key, STORAGE, "QFO")
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(on_phone.len(), 4, "{on_phone:?}");
+    assert!(
+        on_phone[0].starts_with("01") || on_phone[0].starts_with("001"),
+        "{on_phone:?}"
+    );
+    assert!(app.verify().unwrap().ok);
+
+    // Back: from the phone to a folder on the computer.
+    let back = app.phone_browse(&vid, made.folder).unwrap();
+    let audio: Vec<u64> = back
+        .entries
+        .iter()
+        .filter(|e| e.audio)
+        .map(|e| e.token)
+        .collect();
+    assert_eq!(audio.len(), 3);
+    app.remove(&app.queue_state().order);
+    let added = app.phone_add(&audio).unwrap();
+    assert_eq!(added.added, 3);
+    let rows = app.rows(&added.state.order);
+    assert!(rows
+        .iter()
+        .all(|r| r.source_kind == Some(VolumeKind::Phone)));
+    assert!(rows
+        .iter()
+        .all(|r| r.source.as_deref() == Some("Galaxy S24")));
+    let dest = t.path().join("back");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(std::slice::from_ref(&dest));
+    app.set_destination(&dest).unwrap();
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 3);
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 4);
+}
+
+#[test]
+fn a_phone_destination_survives_a_restart_and_its_transfer_resumes() {
+    let t = tempfile::tempdir().unwrap();
+    let session = t.path().join("session");
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let phone = MockPhone::new();
+    let key = phone.add_galaxy();
+    let backend: Arc<dyn PhoneBackend> = Arc::new(phone.clone());
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let src = music(t.path(), "src", &["one", "two", "three", "four"]);
+    {
+        let app = Arc::new(
+            App::new(journal.clone(), Arc::clone(&emit))
+                .with_session_dir(session.clone())
+                .with_phones(Arc::clone(&backend)),
+        );
+        app.set_phones(backend.devices());
+        app.grant(std::slice::from_ref(&src));
+        app.add_paths(std::slice::from_ref(&src)).unwrap();
+        let top = app.phone_browse(&format!("phone:{key}"), None).unwrap();
+        let made = app
+            .phone_create_folder(top.folder.unwrap(), "Music")
+            .unwrap();
+        app.phone_set_destination(made.folder.unwrap()).unwrap();
+        // The phone is unplugged during the second file.
+        phone.set_faults(
+            &key,
+            qfo_devices::phone::mock::MockFaults {
+                disconnect_after_bytes: Some(MP3.len() as u64 + 10),
+                ..Default::default()
+            },
+        );
+        app.start(request()).unwrap();
+        let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(end["outcome"], "failed", "{end}");
+        app.save_session().unwrap();
+    }
+    phone.reconnect(&key);
+    phone.set_faults(&key, Default::default());
+    let app = Arc::new(
+        App::new(journal, emit)
+            .with_session_dir(session)
+            .with_phones(Arc::clone(&backend)),
+    );
+    app.set_phones(backend.devices());
+    let s = app.restore_session().unwrap();
+    let d = s.destination.unwrap();
+    assert_eq!(d.volume_kind, Some(VolumeKind::Phone));
+    let unfinished = s.unfinished.unwrap();
+    assert_eq!(
+        (unfinished.done, unfinished.total),
+        (1, 4),
+        "{unfinished:?}"
+    );
+    app.resume_session().unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["verify"]["ok"], true, "{end}");
+    let names: Vec<String> = phone
+        .files(&key, STORAGE, "Music")
+        .into_iter()
+        .filter(|f| f.complete)
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+}

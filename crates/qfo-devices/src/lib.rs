@@ -11,7 +11,7 @@ pub mod volumes;
 pub mod watch;
 
 pub use volumes::{comparable_path, list_volumes, music_folder, volume_for, Volume, VolumeKind};
-pub use watch::{watch_volumes, VolumeWatch};
+pub use watch::{watch_phones, watch_volumes, VolumeWatch};
 
 /// The kind of storage a source or destination lives on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
