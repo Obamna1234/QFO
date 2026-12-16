@@ -8,6 +8,8 @@ fn usage() -> String {
 }
 
 fn main() {
+    // Only used to pick a subcommand, never for a security decision.
+    // nosemgrep: rust.lang.security.args.args
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V") => println!("qfo {}", env!("CARGO_PKG_VERSION")),
         None | Some("--help" | "-h") => println!("{}", usage()),
