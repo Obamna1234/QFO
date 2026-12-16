@@ -85,7 +85,7 @@ fn free_text_table() {
         ),
         (
             "cannot open 'C:\\Program Files\\QFO\\x y.dll'",
-            "cannot open 'C:\\Program Files\\QFO\\<file-1>.dll'",
+            "cannot open 'C:\\Program Files\\QFO\\<folder-1>'",
         ),
         (
             "cannot open C:\\Users\\Bob\\Road Trip\\Neon Harbour.mp3: access denied",
@@ -356,6 +356,47 @@ fn names_match_in_any_unicode_form() {
     log.record(Entry::info().tag(nfd("Café Ñandú")));
     log.record(Entry::info().text("tag Café Ñandú unreadable"));
     assert_eq!(log.view(0, true).lines[1].text, "tag <tag-1> unreadable");
+}
+
+/// P-M2: only known extensions are shown after a placeholder; anything
+/// else after a dot is part of the name.
+#[test]
+fn only_known_extensions_are_kept() {
+    let log = Log::new(ScrubContext::new(&["/home/zq7user"], &["zq7user"]));
+    log.record(Entry::info().folder_path("/home/zq7user/Music/St.Vincent/Masseduction"));
+    log.record(
+        Entry::error()
+            .text("cannot open /home/zq7user/Music/St.Vincent: Permission denied (os error 13)"),
+    );
+    log.record(Entry::info().t("copied ").file("Notes for Dr.Sarah"));
+    log.record(
+        Entry::info()
+            .t("copied ")
+            .file_path("/home/zq7user/Music/Mixtape.zq7user"),
+    );
+    log.record(Entry::info().t("copied ").file("Ripped by JaneDoe.JaneDoe"));
+    log.record(Entry::info().t("copied ").file("Neon Harbour.FLAC"));
+    let got: Vec<String> = log
+        .view(0, false)
+        .lines
+        .into_iter()
+        .map(|l| l.text)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "<HOME>/Music/<folder-1>/<folder-2>",
+            "cannot open <HOME>/Music/<folder-1>: Permission denied (os error 13)",
+            "copied <file-1>",
+            "copied <HOME>/Music/<file-2>",
+            "copied <file-3>",
+            "copied <file-4>.FLAC",
+        ]
+    );
+    let text = log.export(ExportOptions::default()).text;
+    for secret in ["Vincent", "Sarah", "zq7user", "JaneDoe"] {
+        assert!(!text.contains(secret), "{secret}");
+    }
 }
 
 /// The junk-text list from the brief (Sevbify), in every kind of field.

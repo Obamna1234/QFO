@@ -108,10 +108,14 @@ const NOT_HOMES: &[&str] = &[
 ];
 
 /// File extensions that mark the end of a file name in free text.
+/// Only these are ever shown after a placeholder (`<file-1>.mp3`): any
+/// other "extension" may be part of a name (`St.Vincent`, `Mixtape.Sarah`).
 const NAME_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "m4a", "aac", "alac", "mp4", "ogg", "oga", "opus", "wav", "aif", "aiff", "aifc",
-    "wma", "m3u", "m3u8", "pls", "cue", "json", "txt", "log", "jpg", "jpeg", "png", "part",
-    "qfo-part", "tmp", "lnk", "wv", "ape", "dsf", "mka", "webm",
+    "mp3", "flac", "m4a", "m4b", "m4p", "aac", "alac", "mp4", "mp2", "mpc", "ogg", "oga", "opus",
+    "spx", "wav", "aif", "aiff", "aifc", "caf", "wma", "wv", "ape", "tta", "dsf", "dff", "mka",
+    "webm", "amr", "3gp", "mid", "midi", "m3u", "m3u8", "pls", "xspf", "wpl", "zpl", "cue", "json",
+    "txt", "log", "nfo", "jpg", "jpeg", "png", "gif", "bmp", "webp", "part", "qfo-part", "tmp",
+    "lnk",
 ];
 
 /// The user's home folders and user names, from the environment.
@@ -242,8 +246,9 @@ fn root_of(parts: &Parts) -> (Root, usize) {
     }
 }
 
-/// Splits `name` into stem and extension (1 to 8 ASCII letters/digits,
-/// with at least one letter, or `qfo-part`).
+/// Splits `name` into stem and extension, if the extension is one of
+/// [`NAME_EXTENSIONS`] (finding P-M2: anything else stays part of the
+/// hidden name).
 pub(crate) fn split_ext(name: &str) -> (&str, Option<&str>) {
     if let Some(stem) = name.strip_suffix(".qfo-part") {
         if !stem.is_empty() {
@@ -253,10 +258,7 @@ pub(crate) fn split_ext(name: &str) -> (&str, Option<&str>) {
     match name.rfind('.') {
         Some(i) if i > 0 => {
             let ext = &name[i + 1..];
-            let ok = (1..=8).contains(&ext.len())
-                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-                && ext.bytes().any(|b| b.is_ascii_alphabetic());
-            if ok {
+            if NAME_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
                 (&name[..i], Some(ext))
             } else {
                 (name, None)
@@ -269,10 +271,7 @@ pub(crate) fn split_ext(name: &str) -> (&str, Option<&str>) {
 /// Whether `word` (trailing punctuation removed) ends in a known extension.
 pub(crate) fn has_known_ext(word: &str) -> bool {
     let w = word.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']', '}']);
-    match split_ext(w) {
-        (_, Some(ext)) => NAME_EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(ext)),
-        _ => false,
-    }
+    split_ext(w).1.is_some()
 }
 
 /// The kinds of remembered secrets.
