@@ -1,7 +1,9 @@
 //! The privacy scrubber: turns log entries into text with personal data
 //! replaced by placeholders.
 //!
-//! - user names and home folders: `<USER>`, `<HOME>`
+//! - user names and home folders: `<USER>`, `<HOME>` (also `~alice`,
+//!   `$HOME`, `%USERPROFILE%`, relative `Users\Leo`); this computer's
+//!   name: `<host>`
 //! - file and folder names: `<file-1>.mp3` (the extension is kept),
 //!   `<folder-1>`; the same name always gets the same number
 //! - music metadata: `<tag-1>`
@@ -123,6 +125,8 @@ const NAME_EXTENSIONS: &[&str] = &[
 pub struct ScrubContext {
     homes: Vec<(Root, Vec<String>)>,
     users: Vec<String>,
+    /// This computer's names, shown as `<host>` (finding R7).
+    hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +161,21 @@ impl ScrubContext {
         ctx
     }
 
+    /// The same context, also hiding these computer names (and their
+    /// first part, `bobs-mac` of `bobs-mac.local`) as `<host>`.
+    pub fn with_hosts<H: AsRef<str>>(mut self, hosts: &[H]) -> Self {
+        for h in hosts {
+            let h = lower(normalize(h.as_ref()).trim());
+            let short = h.split('.').next().unwrap_or_default().to_string();
+            for name in [h, short] {
+                if !name.is_empty() && name != "localhost" && !self.hosts.contains(&name) {
+                    self.hosts.push(name);
+                }
+            }
+        }
+        self
+    }
+
     fn add_user(&mut self, u: &str) {
         let u = lower(normalize(u).trim());
         if !u.is_empty() && !self.users.contains(&u) {
@@ -178,7 +197,12 @@ impl ScrubContext {
             .iter()
             .filter_map(|k| var(k))
             .collect();
-        Self::new(&homes, &users)
+        let mut hosts: Vec<String> = ["COMPUTERNAME", "HOSTNAME"]
+            .iter()
+            .filter_map(|k| var(k))
+            .collect();
+        hosts.extend(qfo_core::fsinfo::host_name());
+        Self::new(&homes, &users).with_hosts(&hosts)
     }
 }
 
@@ -246,6 +270,39 @@ fn root_of(parts: &Parts) -> (Root, usize) {
     }
 }
 
+/// The name of a variable written as `$NAME`, `${NAME}` or `%NAME%`.
+fn variable(s: &str) -> Option<&str> {
+    let v = s
+        .strip_prefix("${")
+        .and_then(|v| v.strip_suffix('}'))
+        .or_else(|| s.strip_prefix('%').and_then(|v| v.strip_suffix('%')))
+        .or_else(|| s.strip_prefix('$'))?;
+    let ok = v.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    ok.then_some(v)
+}
+
+/// Common names of removable drives mounted as `/media/<name>`.
+fn is_label_name(l: &str) -> bool {
+    let base = l.trim_end_matches(|c: char| c.is_ascii_digit());
+    matches!(
+        base,
+        "usb"
+            | "cdrom"
+            | "cdrw"
+            | "cd"
+            | "dvd"
+            | "floppy"
+            | "sd"
+            | "sdcard"
+            | "disk"
+            | "card"
+            | "usbdisk"
+            | "usbstick"
+            | "external"
+    )
+}
+
 /// Splits `name` into stem and extension, if the extension is one of
 /// [`NAME_EXTENSIONS`] (finding P-M2: anything else stays part of the
 /// hidden name).
@@ -283,6 +340,7 @@ enum Kind {
     Device,
     Serial,
     User,
+    Host,
 }
 
 /// The longest remembered name matched in free text, in tokens (words and
@@ -553,6 +611,9 @@ impl ScrubState {
         for u in &ctx.users {
             st.bytes += st.sweep.add(u, Kind::User, "<USER>");
         }
+        for h in &ctx.hosts {
+            st.bytes += st.sweep.add(h, Kind::Host, "<host>");
+        }
         st
     }
 
@@ -668,7 +729,10 @@ impl Scrubber<'_> {
 
     fn device_placeholder(&mut self, name: &str) -> String {
         let p = numbered("device", self.st.number(Kind::Device, name));
-        self.st.remember(name, Kind::Device, &p);
+        // A generic drive name (`usb`, `cdrom`) is not hidden in other text.
+        if !is_label_name(&lower(name)) {
+            self.st.remember(name, Kind::Device, &p);
+        }
         p
     }
 
@@ -716,9 +780,8 @@ impl Scrubber<'_> {
             }
         }
         let c = |i: usize| low.get(i).map(String::as_str);
-        let rooted = *root != Root::Relative;
-        if rooted
-            && matches!(c(0), Some("users" | "documents and settings"))
+        // Relative too (`Users\Leo\x`, `..\..\Users\Mia`; finding R7).
+        if matches!(c(0), Some("users" | "documents and settings"))
             && c(1).is_some_and(|u| !NOT_HOMES.contains(&u))
         {
             self.learn_user(&parts[k + 1].1);
@@ -742,7 +805,18 @@ impl Scrubber<'_> {
 
     /// Scrubs a path (already neutralised).
     fn path(&mut self, s: &str, kind: PathKind) -> String {
-        let (parts, trailing) = split_full(s);
+        let (mut parts, trailing) = split_full(s);
+        // `C:Users\Kim`: a drive, then a path relative to its current folder.
+        if let Some((sep, first)) = parts.first() {
+            if sep.is_empty() && first.len() > 2 && first.is_char_boundary(2) {
+                let (d, rest) = first.split_at(2);
+                if is_drive(d) && !rest.starts_with(':') {
+                    let (d, rest) = (d.to_string(), rest.to_string());
+                    parts[0].1 = d;
+                    parts.insert(1, (String::new(), rest));
+                }
+            }
+        }
         let n = parts.len();
         let mut out: Vec<(String, String)> = Vec::new();
         let first_sep = parts.first().map(|p| p.0.len()).unwrap_or(0);
@@ -776,10 +850,30 @@ impl Scrubber<'_> {
         } else if k == 0 && n > 0 && parts[0].0.is_empty() && parts[0].1 == "qfo-phone:" {
             out.push((String::new(), "<phone>".into()));
             k = n.min(3);
-        } else if k == 0 && n > 0 && parts[0].0.is_empty() && parts[0].1 == "~" {
+        } else if k == 0 && n > 0 && parts[0].0.is_empty() && parts[0].1.starts_with('~') {
+            // `~`, and `~alice` (another user's home folder).
+            if let Some(u) = parts[0].1.strip_prefix('~').filter(|u| !u.is_empty()) {
+                self.learn_user(u);
+            }
             out.push((String::new(), "<HOME>".into()));
             k = 1;
             homed = true;
+        } else if let Some(v) = (k == 0 && n > 0 && parts[0].0.is_empty())
+            .then(|| variable(&parts[0].1))
+            .flatten()
+        {
+            // `$HOME/x`, `%USERPROFILE%\x`; other variables (`$XDG_DATA_HOME`)
+            // are kept when they look like one (upper case), else hidden.
+            let upper = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_';
+            if ["HOME", "USERPROFILE", "HOMEPATH"].contains(&v.to_ascii_uppercase().as_str()) {
+                out.push((String::new(), "<HOME>".into()));
+                k = 1;
+                homed = true;
+            } else if v.bytes().all(upper) {
+                out.push(parts[0].clone());
+                k = 1;
+                homed = true;
+            }
         } else if k == 0 && first_sep >= 1 {
             root = Root::Unix;
         }
@@ -790,7 +884,15 @@ impl Scrubber<'_> {
                 let low: Vec<String> = parts.iter().take(4).map(|(_, c)| lower(c)).collect();
                 let c = |i: usize| low.get(i).map(String::as_str);
                 let (user_at, label_at) = match (c(0), c(1)) {
-                    (Some("media"), Some(_)) if n > 2 => (Some(1), Some(2)),
+                    // `/media/usb/x.mp3`: a label, not a user (R7).
+                    (Some("media"), Some(l))
+                        if n > 2
+                            && !is_label_name(l)
+                            && !(n == 3 && split_ext(&parts[2].1).1.is_some()) =>
+                    {
+                        (Some(1), Some(2))
+                    }
+                    (Some("media"), Some(_)) => (None, Some(1)),
                     (Some("run"), Some("media")) if n > 3 => (Some(2), Some(3)),
                     (Some("volumes"), Some(_)) => (None, Some(1)),
                     (Some("mnt"), Some(l)) if l.chars().count() > 1 => (None, Some(1)),
@@ -812,6 +914,13 @@ impl Scrubber<'_> {
                     out.push(parts[0].clone());
                     out.push(parts[1].clone());
                     k = 2;
+                }
+            }
+            if root == Root::Relative {
+                // `..\..\Users\Mia`
+                while k < n && (parts[k].1 == "." || parts[k].1 == "..") {
+                    out.push(parts[k].clone());
+                    k += 1;
                 }
             }
             if k < n {

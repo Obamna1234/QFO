@@ -621,3 +621,92 @@ fn context_from_the_environment_is_used() {
     assert!(t.ends_with(&format!("Music{sep}<file-1>.mp3")), "{t}");
     assert!(!t.contains(&home), "{t}");
 }
+
+/// Finding R7: other ways to write a home folder, drive-relative paths,
+/// variables, removable drives named like `usb`, and this computer's name.
+#[test]
+fn more_home_folders_and_the_computer_name_are_hidden() {
+    let cases: &[(&str, &str, &str)] = &[
+        // (input, default, with names)
+        (
+            "~alice/Music/a.mp3 failed",
+            "<HOME>/Music/<file-1>.mp3 failed",
+            "<HOME>/Music/a.mp3 failed",
+        ),
+        ("see ~alice", "see <HOME>", "see <HOME>"),
+        (
+            "Users\\Leo\\Music\\a.mp3",
+            "<HOME>\\Music\\<file-1>.mp3",
+            "<HOME>\\Music\\a.mp3",
+        ),
+        (
+            "..\\..\\Users\\Mia\\x.mp3",
+            "..\\..\\<HOME>\\<file-1>.mp3",
+            "..\\..\\<HOME>\\x.mp3",
+        ),
+        (
+            "C:Users\\Kim\\Music\\a.mp3",
+            "C:<HOME>\\Music\\<file-1>.mp3",
+            "C:<HOME>\\Music\\a.mp3",
+        ),
+        (
+            "$HOME/Music/a.mp3",
+            "<HOME>/Music/<file-1>.mp3",
+            "<HOME>/Music/a.mp3",
+        ),
+        (
+            "${HOME}/Music/a.mp3",
+            "<HOME>/Music/<file-1>.mp3",
+            "<HOME>/Music/a.mp3",
+        ),
+        (
+            "%USERPROFILE%\\Music\\a.mp3",
+            "<HOME>\\Music\\<file-1>.mp3",
+            "<HOME>\\Music\\a.mp3",
+        ),
+        (
+            "%HOMEPATH%\\Music\\a.mp3",
+            "<HOME>\\Music\\<file-1>.mp3",
+            "<HOME>\\Music\\a.mp3",
+        ),
+        (
+            "$XDG_DATA_HOME/x.json",
+            "$XDG_DATA_HOME/<file-1>.json",
+            "$XDG_DATA_HOME/x.json",
+        ),
+        (
+            "/media/usb/Ein Buch.m4b",
+            "/media/<device-1>/<file-1>.m4b",
+            "/media/<device-1>/Ein Buch.m4b",
+        ),
+        (
+            "/media/usb1/x/Ein Buch.m4b",
+            "/media/<device-1>/<folder-1>/<file-1>.m4b",
+            "/media/<device-1>/x/Ein Buch.m4b",
+        ),
+    ];
+    for (input, plain, named) in cases {
+        assert_eq!(text(input), *plain, "{input}");
+        assert_eq!(text_with_names(input), *named, "{input}");
+    }
+    // The user names learnt there are hidden elsewhere too.
+    let log = Log::new(ctx());
+    log.record(Entry::info().text("~alice/a.mp3"));
+    log.record(Entry::info().text("C:Users\\Kim\\a.mp3"));
+    log.record(Entry::info().text("/media/usb/a.mp3"));
+    log.record(Entry::info().file_path("/home/bob/Alice and Kim.mp3"));
+    log.record(Entry::info().text("plug in a USB drive or card"));
+    let lines = log.view(0, true).lines;
+    assert_eq!(lines[3].text, "<HOME>/<USER> and <USER>.mp3");
+    // "usb" was a drive, not a user name.
+    assert_eq!(lines[4].text, "plug in a USB drive or card");
+
+    // This computer's name, and its first part.
+    let ctx = ScrubContext::new(&["/home/bob"], &["bob"]).with_hosts(&["Bobs-MacBook.local"]);
+    let log = Log::new(ctx);
+    log.record(Entry::info().file_path("/home/bob/Bobs-MacBook backup.mp3"));
+    log.record(Entry::info().file_path("/home/bob/bobs-macbook.local.json"));
+    let lines = log.view(0, true).lines;
+    assert_eq!(lines[0].text, "<HOME>/<host> backup.mp3");
+    assert_eq!(lines[1].text, "<HOME>/<host>.json");
+}
