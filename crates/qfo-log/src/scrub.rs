@@ -731,7 +731,10 @@ impl Scrubber<'_> {
             None => base.clone(),
         };
         self.st.remember(name, Kind::File, &full);
-        if ext.is_some() {
+        // A stem that is one everyday word (`error.log`, `Backup.zip`) is
+        // not hidden in other text: that would hide the word in every
+        // message (finding R9). Names are only ever matched as whole words.
+        if ext.is_some() && !vocab::is_listed_word(stem) {
             self.st.remember(stem, Kind::File, &base);
         }
         full
@@ -739,7 +742,9 @@ impl Scrubber<'_> {
 
     fn folder_placeholder(&mut self, name: &str) -> String {
         let p = numbered("folder", self.st.number(Kind::Folder, name));
-        self.st.remember(name, Kind::Folder, &p);
+        if !vocab::is_listed_word(name) {
+            self.st.remember(name, Kind::Folder, &p);
+        }
         p
     }
 

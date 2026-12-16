@@ -1068,6 +1068,12 @@ pub(crate) fn is_known(word: &str) -> bool {
     listed(&lower) || is_code(&lower) || sub_words(word).iter().all(|p| part_known(p))
 }
 
+/// Whether `s` is exactly one word of the list (`Backup`, `error`), not
+/// a word made of listed parts.
+pub(crate) fn is_listed_word(s: &str) -> bool {
+    words(s) == [(0, s.len())] && listed(&s.replace('’', "'").to_lowercase())
+}
+
 /// Whether every word in `s` may stay.
 pub(crate) fn all_known(s: &str) -> bool {
     words(s).iter().all(|&(a, b)| is_known(&s[a..b]))

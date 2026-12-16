@@ -727,3 +727,24 @@ fn remembered_names_match_any_apostrophe() {
     assert_eq!(lines[2].text, "<HOME>/<device-1>.mp3");
     assert_eq!(lines[4].text, "<HOME>/<device-2>.mp3");
 }
+
+/// Finding R9: a file or folder named with one everyday word does not hide
+/// that word in every message; other names are still hidden, as whole
+/// words only.
+#[test]
+fn everyday_words_are_not_hidden_everywhere() {
+    let log = Log::new(ctx());
+    log.record(Entry::info().file_path("/home/bob/error.log"));
+    log.record(Entry::info().folder_path("/home/bob/Backup"));
+    log.record(Entry::info().file_path("/home/bob/Leonie.mp3"));
+    log.record(Entry::info().text("an error in the backup of Leonie: copy error.log"));
+    log.record(Entry::info().text("Leonie's and Leonies"));
+    let lines = log.view(0, false).lines;
+    assert_eq!(lines[0].text, "<HOME>/<file-1>.log");
+    assert_eq!(lines[1].text, "<HOME>/<folder-1>");
+    assert_eq!(
+        lines[3].text,
+        "an error in the backup of <file-2>: copy <file-1>.log"
+    );
+    assert_eq!(lines[4].text, "<file-2>'s and <text>");
+}
