@@ -168,6 +168,8 @@ pub struct PlanSummary {
 pub struct ResumeDto {
     pub done: usize,
     pub total: usize,
+    /// Bytes of the files already done.
+    pub bytes: u64,
 }
 
 /// What the last session left (finding Q4), offered when QFO starts.
@@ -245,4 +247,7 @@ pub struct StartInfo {
     pub method: OrderMethod,
     pub verify: bool,
     pub playlist_name: Option<String>,
+    /// Set when this run continues an unfinished transfer: progress starts
+    /// from here, not from 0 (finding Q8).
+    pub resume: Option<ResumeDto>,
 }

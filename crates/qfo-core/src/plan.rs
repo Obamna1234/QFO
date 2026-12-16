@@ -103,6 +103,8 @@ pub struct ResumeInfo {
     /// Files already copied (or skipped) by the earlier run.
     pub done: usize,
     pub total: usize,
+    /// Bytes of those files.
+    pub bytes: u64,
 }
 
 /// One file of a plan.
@@ -457,13 +459,15 @@ pub fn plan(
                 ours.insert(fold_key(n));
             }
         }
-        ResumeInfo {
-            done: j
-                .entries
+        let finished = || {
+            j.entries
                 .iter()
                 .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
-                .count(),
+        };
+        ResumeInfo {
+            done: finished().count(),
             total: j.entries.len(),
+            bytes: finished().map(|e| e.size).sum(),
         }
     });
     let existing = existing

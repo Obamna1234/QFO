@@ -418,18 +418,28 @@ fn the_session_is_kept_and_an_unfinished_transfer_resumes() {
     let s = app.restore_session().unwrap();
     assert_eq!(s.state.order.len(), 3);
     assert_eq!(s.destination.unwrap().volume_name, "dest");
-    assert_eq!(s.unfinished, Some(ResumeDto { done: 2, total: 3 }));
+    let size = std::fs::metadata(dest.join(j.entries[0].final_name.as_deref().unwrap()))
+        .unwrap()
+        .len();
+    let two = Some(ResumeDto {
+        done: 2,
+        total: 3,
+        bytes: size * 2,
+    });
+    assert_eq!(s.unfinished, two);
     // Restoring twice does nothing.
     assert!(app.restore_session().is_none());
     // The plan resumes, and does not call QFO's own files "already there".
     let p = app.plan(&request()).unwrap();
-    assert_eq!(p.resume, Some(ResumeDto { done: 2, total: 3 }));
+    assert_eq!(p.resume, two);
     assert!(
         !p.issues.iter().any(|i| i.code == "QFO-E106"),
         "{:?}",
         p.issues
     );
-    app.resume_session().unwrap();
+    // Q8: the started transfer says how far it already is.
+    let started = app.resume_session().unwrap();
+    assert_eq!(started.resume, two);
     let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
     assert!(dest.join(&last).exists());

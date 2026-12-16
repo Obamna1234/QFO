@@ -287,6 +287,7 @@ impl TransferEngine {
             control,
             sink,
             log: RefCell::new(None),
+            bytes_before: std::cell::Cell::new(0),
         }
         .go();
         if let Err(e) = &result {
@@ -306,6 +307,10 @@ struct Run<'a> {
     control: &'a TransferControl,
     sink: &'a dyn EventSink,
     log: RefCell<Option<JournalLog>>,
+    /// Bytes of the plan's files that are already in place (copied by an
+    /// earlier run, or skipped), so progress continues where it stopped
+    /// instead of starting at 0 again (finding Q8).
+    bytes_before: std::cell::Cell<u64>,
 }
 
 impl Run<'_> {
@@ -551,10 +556,19 @@ impl Run<'_> {
             }
         }
         self.save(&mut journal)?;
+        self.bytes_before.set(
+            journal
+                .entries
+                .iter()
+                .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+                .map(|e| e.size)
+                .sum(),
+        );
         self.sink.emit(Event::TransferStarted {
             files: plan.files.len(),
             total_bytes: plan.total_bytes,
             resume_from: start,
+            bytes_done: self.bytes_before.get(),
         });
 
         // Earlier QFO files by folded name, looked up once per file.
@@ -606,7 +620,12 @@ impl Run<'_> {
                 &mut done_bytes,
                 started,
             ) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if journal.entries[i].status == EntryStatus::Skipped {
+                        let before = self.bytes_before.get();
+                        self.bytes_before.set(before + journal.entries[i].size);
+                    }
+                }
                 Err(e) => {
                     let e = e.at(i);
                     // Remove our partial file if the drive still lets us.
@@ -925,7 +944,7 @@ impl Run<'_> {
                 index: i,
                 file_bytes: copied,
                 file_size: meta0.len(),
-                bytes_done: *done_bytes,
+                bytes_done: self.bytes_before.get() + *done_bytes,
                 bytes_total: plan.total_bytes,
                 bytes_per_sec: (*done_bytes as f64 / elapsed) as u64,
             });

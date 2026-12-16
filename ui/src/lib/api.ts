@@ -102,6 +102,8 @@ export interface PlanSummary {
 export interface ResumeInfo {
   done: number;
   total: number;
+  /** Bytes of the files already done. */
+  bytes: number;
 }
 
 /** What the last session left, restored when QFO starts. */
@@ -125,6 +127,8 @@ export interface StartInfo {
   method: OrderMethod;
   verify: boolean;
   playlist_name: string | null;
+  /** Set when this run continues an unfinished transfer (finding Q8). */
+  resume: ResumeInfo | null;
 }
 
 export interface VerifyResult {
@@ -145,7 +149,7 @@ export interface TransferEnd {
 
 /** Core events (qfo-core `Event`, tagged by `event`). */
 export type TransferEvent =
-  | { event: "transfer_started"; files: number; total_bytes: number; resume_from: number }
+  | { event: "transfer_started"; files: number; total_bytes: number; resume_from: number; bytes_done: number }
   | { event: "file_started"; index: number; name: string; size: number }
   | {
       event: "progress";

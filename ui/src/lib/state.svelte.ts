@@ -292,12 +292,15 @@ export class AppState {
   }
 
   async retryTransfer(): Promise<void> {
-    const req = this.progress.request;
+    const before = this.progress;
+    const req = before.request;
     const info = await this.run(api.retryTransfer);
-    if (info && req) this.beginProgress(info, req);
+    // Until the backend says how much is in place, keep what was shown:
+    // a resumed transfer never jumps back to 0 (finding Q8).
+    if (info && req) this.beginProgress(info, req, before);
   }
 
-  private beginProgress(info: StartInfo, req: TransferRequest) {
+  private beginProgress(info: StartInfo, req: TransferRequest, before?: ProgressState) {
     this.transferInfo = info;
     this.lastRequest = req;
     this.progress = {
@@ -305,6 +308,9 @@ export class AppState {
       phase: "running",
       request: req,
       bytesTotal: info.total_bytes,
+      bytesDone: info.resume?.bytes ?? (before ? Math.min(before.bytesDone, info.total_bytes) : 0),
+      copied: info.resume?.done ?? before?.copied ?? 0,
+      verified: req.verify ? (info.resume?.done ?? before?.verified ?? 0) : 0,
       queueName: this.queue.name,
     };
     this.view = "transfers";
@@ -337,6 +343,7 @@ export class AppState {
     switch (e.event) {
       case "transfer_started":
         p.bytesTotal = e.total_bytes;
+        p.bytesDone = e.bytes_done;
         p.copied = e.resume_from;
         p.verified = p.request?.verify ? e.resume_from : 0;
         break;

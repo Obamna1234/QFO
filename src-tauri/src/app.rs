@@ -446,13 +446,17 @@ impl App {
             .and_then(|d| std::fs::canonicalize(d).ok())
             .and_then(|d| Journal::load_for(&self.journal_dir, &d).ok().flatten())
             .filter(|j| !j.completed && session.request.is_some())
-            .map(|j| ResumeDto {
-                done: j
-                    .entries
-                    .iter()
-                    .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
-                    .count(),
-                total: j.entries.len(),
+            .map(|j| {
+                let finished = || {
+                    j.entries
+                        .iter()
+                        .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+                };
+                ResumeDto {
+                    done: finished().count(),
+                    total: j.entries.len(),
+                    bytes: finished().map(|e| e.size).sum(),
+                }
             });
         if state.order.is_empty() && destination.is_none() {
             return None;
@@ -629,10 +633,7 @@ impl App {
                 .collect(),
             step_secs: p.time_step().as_secs(),
             blocked: p.is_blocked(),
-            resume: p.resume.map(|r| ResumeDto {
-                done: r.done,
-                total: r.total,
-            }),
+            resume: p.resume.map(resume_dto),
             issues: p
                 .issues
                 .iter()
@@ -718,6 +719,7 @@ impl App {
                 method: p.method,
                 verify: req.verify,
                 playlist_name: p.playlist_name.clone(),
+                resume: p.resume.map(resume_dto),
             }
         };
         // Kept now, so a crash or a forced close mid-transfer can resume.
@@ -901,6 +903,14 @@ impl App {
             hashes_matched: v.hashes_matched,
             problems: v.problems.len(),
         })
+    }
+}
+
+fn resume_dto(r: qfo_core::plan::ResumeInfo) -> ResumeDto {
+    ResumeDto {
+        done: r.done,
+        total: r.total,
+        bytes: r.bytes,
     }
 }
 

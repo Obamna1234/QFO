@@ -104,7 +104,7 @@ function plan(): PlanSummary {
     examples: order.slice(0, 2).map((id, i) => `${String(i + 1).padStart(w, "0")} - ${rows.get(id)!.file}`),
     step_secs: 2,
     blocked: false,
-    resume: scene === "resume" ? { done: 47, total: order.length } : null,
+    resume: scene === "resume" ? { done: 47, total: order.length, bytes: 47 * 7_400_000 } : null,
     issues: [],
   };
 }
@@ -123,6 +123,7 @@ function startInfo(): StartInfo {
     method: "both",
     verify: true,
     playlist_name: "Road Trip.m3u8",
+    resume: p.resume,
   };
 }
 
@@ -201,7 +202,7 @@ function handle(cmd: string, a: Args): unknown {
         ? {
             state: state(),
             destination,
-            unfinished: { done: 47, total: order.length },
+            unfinished: { done: 47, total: order.length, bytes: 47 * 7_400_000 },
             request: { method: "both", playlist: true, verify: true, conflict: "keep_both", replace_earlier: false },
           }
         : null;
@@ -308,7 +309,7 @@ async function playScene() {
     const info = startInfo();
     const total = info.total_bytes;
     const done = scene === "disconnect" ? 47 : 58;
-    await emit("qfo://transfer", { event: "transfer_started", files: info.files.length, total_bytes: total, resume_from: 0 });
+    await emit("qfo://transfer", { event: "transfer_started", files: info.files.length, total_bytes: total, resume_from: 0, bytes_done: 0 });
     let bytes = 0;
     for (let i = 0; i < done; i++) {
       bytes += info.files[i].size;

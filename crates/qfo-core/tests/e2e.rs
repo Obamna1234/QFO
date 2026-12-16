@@ -489,6 +489,23 @@ fn resume_after_unplug_and_replug() {
                 .iter()
                 .any(|e| matches!(e, Event::PartCleanedUp { .. })));
             assert!(verify_destination(&r.journal, &StdFs).ok());
+            // Q8: progress counts on from the two files already there.
+            let ev = sink.events();
+            let started = ev.iter().find_map(|e| match e {
+                Event::TransferStarted { bytes_done, .. } => Some(*bytes_done),
+                _ => None,
+            });
+            assert_eq!(started, Some(size * 2));
+            let done: Vec<u64> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Progress { bytes_done, .. } => Some(*bytes_done),
+                    _ => None,
+                })
+                .collect();
+            assert!(done.first().is_some_and(|&b| b > size * 2), "{done:?}");
+            assert!(done.windows(2).all(|w| w[0] <= w[1]));
+            assert_eq!(done.last(), Some(&p.total_bytes));
         }
     }
 }

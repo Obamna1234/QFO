@@ -35,6 +35,7 @@ function info(n: number): StartInfo {
     method: "both",
     verify: true,
     playlist_name: null,
+    resume: null,
   };
 }
 
@@ -94,5 +95,35 @@ describe("search and selection (R1)", () => {
     await app.queue.search("");
     app.queue.selection = { ids: new Set([1, 3]), anchor: 0 };
     expect(app.queue.selectedInOrder()).toEqual([1, 3]);
+  });
+});
+
+describe("transfer progress (Q8)", () => {
+  async function running() {
+    const app = new AppState();
+    replies.startTransfer = () => info(3);
+    expect(await app.startTransfer(REQ)).toBe(true);
+    return app;
+  }
+
+  it("continues the overall progress after a resume instead of starting at 0", async () => {
+    const app = await running();
+    app.onTransferEvent({
+      event: "progress",
+      index: 1,
+      file_bytes: 5,
+      file_size: 10,
+      bytes_done: 15,
+      bytes_total: 30,
+      bytes_per_sec: 1,
+    });
+    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 15, error: null, verify: null });
+    replies.retryTransfer = () => ({ ...info(3), resume: { done: 1, total: 3, bytes: 10 } });
+    await app.retryTransfer();
+    expect(app.progress.phase).toBe("running");
+    expect(app.progress.bytesDone).toBe(10);
+    expect(app.progress.copied).toBe(1);
+    app.onTransferEvent({ event: "transfer_started", files: 3, total_bytes: 30, resume_from: 1, bytes_done: 10 });
+    expect(app.progress.bytesDone).toBe(10);
   });
 });
