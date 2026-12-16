@@ -11,7 +11,7 @@ import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
 import { bytes, clock, discTrack, eta, playTime, playlistFile, previewDates, splitPrefix, trackTime, transferSeconds } from "../format";
-import { finishedTitle, isActive, mixWarnings, stoppedActions, timeLeftText, transferTitle } from "../transfer";
+import { countsText, finishedTitle, isActive, mixWarnings, stoppedActions, timeLeftText, transferTitle } from "../transfer";
 import { fsLabel, isPhone, isPlugged, kindLabel, phoneReady, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
@@ -368,5 +368,26 @@ describe("a stopped transfer's choices (C1-M2, C2-L2)", () => {
     expect(stoppedActions(e("QFO-E107"))).toEqual({ skipIndex: null, removeUnusable: false });
     expect(stoppedActions(e("QFO-E103", 4))).toEqual({ skipIndex: null, removeUnusable: false });
     expect(stoppedActions(null)).toEqual({ skipIndex: null, removeUnusable: false });
+  });
+});
+
+describe("a finished transfer's counts (C2-L4)", () => {
+  const v = { ok: true, checked: 190, hashes_matched: 190, problems: 0, other_audio: 0 };
+  const c = (copied: number, already_there = 0, done_before = 0, skipped = 0) => ({ copied, already_there, done_before, skipped });
+  it("sending identical files again: on the drive, none copied, none 'skipped'", () => {
+    const t = finishedTitle(190, v, c(0, 190));
+    expect(t).toBe("All 190 tracks are on the drive: 0 copied now, 190 already there");
+    expect(t).not.toMatch(/skipped|copied and verified/);
+  });
+  it("after a resume, files finished before the stop are not 'skipped'", () => {
+    expect(finishedTitle(190, v, c(29, 0, 161))).toBe("All 190 tracks are on the drive: 29 copied now, 161 copied before the resume");
+  });
+  it("only files really left out count as skipped, and the headline says so", () => {
+    expect(finishedTitle(190, v, c(150, 38, 0, 2))).toBe("188 of 190 tracks are on the drive: 150 copied now, 38 already there, 2 skipped");
+    expect(countsText(c(1, 0, 0, 0))).toBe("1 copied now");
+  });
+  it("a plain transfer keeps its headline", () => {
+    expect(finishedTitle(34, v, c(34))).toBe("All 34 tracks copied and verified in order");
+    expect(finishedTitle(1, null, c(0, 1))).toBe("All 1 track is on the drive: 0 copied now, 1 already there");
   });
 });

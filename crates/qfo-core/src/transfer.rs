@@ -181,11 +181,49 @@ pub struct FileOutcome {
     pub read_back: Option<ReadBack>,
 }
 
+/// What happened to each of a plan's files, each counted once (finding
+/// C2-L4: "skipped" used to mix identical files already there, files a
+/// stopped run had finished, and files really left alone).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TransferCounts {
+    /// Copied (and verified) by this run.
+    pub copied_now: usize,
+    /// Already on the destination, identical, from an earlier transfer:
+    /// nothing written.
+    pub already_there: usize,
+    /// Finished by the run that stopped before this one resumed it.
+    pub done_before: usize,
+    /// Left alone because a different file has the name (conflict "skip").
+    pub skipped: usize,
+}
+
+impl TransferCounts {
+    /// Files that are on the destination as planned.
+    pub fn on_destination(&self) -> usize {
+        self.copied_now + self.already_there + self.done_before
+    }
+}
+
+/// How one file ended up (see [`TransferCounts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    Copied,
+    CopiedBefore,
+    Identical,
+    Skipped,
+}
+
 /// The result of a finished transfer.
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferReport {
+    /// Files in the journal that are done (copied by this run or an earlier
+    /// one it resumed).
     pub copied: usize,
+    /// Files in the journal that were left alone (identical or a name
+    /// taken). [`TransferReport::counts`] tells them apart.
     pub skipped: usize,
+    /// What happened to each file, counted once.
+    pub counts: TransferCounts,
     pub bytes_copied: u64,
     /// Queue position the run started from (non-zero when resuming).
     pub resumed_from: usize,
@@ -720,6 +758,18 @@ impl Run<'_> {
         let mut done_bytes: u64 = 0;
         let started = Instant::now();
         let mut buf = vec![0u8; self.opts.chunk_size.clamp(4096, 64 * 1024 * 1024)];
+        // What a stopped run already did, when this one resumes it: its
+        // copies, and the files it found there (identical ones carry the
+        // earlier transfer's hash) or left alone.
+        let mut counts = TransferCounts::default();
+        for e in &journal.entries {
+            match e.status {
+                EntryStatus::Done => counts.done_before += 1,
+                EntryStatus::Skipped if e.hash.is_some() => counts.already_there += 1,
+                EntryStatus::Skipped => counts.skipped += 1,
+                EntryStatus::Pending | EntryStatus::InProgress => {}
+            }
+        }
 
         for i in start..journal.entries.len() {
             if matches!(
@@ -750,7 +800,13 @@ impl Run<'_> {
                 &mut done_bytes,
                 started,
             ) {
-                Ok(()) => {
+                Ok(placed) => {
+                    match placed {
+                        Placed::Copied => counts.copied_now += 1,
+                        Placed::CopiedBefore => counts.done_before += 1,
+                        Placed::Identical => counts.already_there += 1,
+                        Placed::Skipped => counts.skipped += 1,
+                    }
                     if journal.entries[i].status == EntryStatus::Skipped {
                         let before = self.bytes_before.get();
                         self.bytes_before.set(before + journal.entries[i].size);
@@ -852,13 +908,16 @@ impl Run<'_> {
             .filter(|f| f.status == EntryStatus::Skipped)
             .count();
         self.sink.emit(Event::TransferFinished {
-            copied,
-            skipped,
+            copied: counts.copied_now,
+            already_there: counts.already_there,
+            done_before: counts.done_before,
+            skipped: counts.skipped,
             bytes: done_bytes,
         });
         Ok(TransferReport {
             copied,
             skipped,
+            counts,
             bytes_copied: done_bytes,
             resumed_from: start,
             files,
@@ -880,7 +939,7 @@ impl Run<'_> {
         buf: &mut [u8],
         done_bytes: &mut u64,
         started: Instant,
-    ) -> Result<(), QfoError> {
+    ) -> Result<Placed, QfoError> {
         let plan = self.plan;
         let pf = &plan.files[i];
         let dest = &plan.dest_dir;
@@ -965,7 +1024,7 @@ impl Run<'_> {
                         verified: true,
                         read_back: Some(read_back),
                     });
-                    return Ok(());
+                    return Ok(Placed::CopiedBefore);
                 }
             }
         }
@@ -990,8 +1049,9 @@ impl Run<'_> {
                 index: i,
                 name,
                 reason,
+                identical: true,
             });
-            return Ok(());
+            return Ok(Placed::Identical);
         }
         // Set when an existing file is to be replaced by the new one.
         let mut replacing = false;
@@ -1032,8 +1092,9 @@ impl Run<'_> {
                         index: i,
                         name,
                         reason,
+                        identical: false,
                     });
-                    return Ok(());
+                    return Ok(Placed::Skipped);
                 }
                 ConflictPolicy::KeepBoth => {
                     let mut n = 2;
@@ -1248,7 +1309,7 @@ impl Run<'_> {
             verified: self.opts.verify,
             read_back,
         });
-        Ok(())
+        Ok(Placed::Copied)
     }
 
     /// Sets a file's times. A phone that turns out not to keep them is

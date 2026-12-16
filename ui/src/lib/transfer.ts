@@ -1,6 +1,6 @@
 // What the transfer screen says in each phase, kept out of the component
 // so it can be tested (findings Q7, Q9).
-import type { CmdError, Issue, PlanSummary, VerifyResult } from "./api";
+import type { CmdError, Issue, PlanSummary, TransferEnd, VerifyResult } from "./api";
 import { eta, plural } from "./format";
 
 export type Phase = "idle" | "running" | "paused" | "finished" | "failed" | "cancelled";
@@ -88,12 +88,34 @@ export function mixWarnings(
   return out;
 }
 
-/** The headline of a finished transfer. */
-export function finishedTitle(tracks: number, verify: VerifyResult | null | undefined): string {
-  const all = `All ${plural(tracks, "track")}`;
-  if (!verify) return `${all} copied in order`;
-  if (!verify.ok) return "Copied, but the read-back found a problem";
-  if (verify.other_audio > 0)
+/** How a finished transfer's files ended up, each counted once (C2-L4). */
+export type EndCounts = Pick<TransferEnd, "copied" | "already_there" | "done_before" | "skipped">;
+
+/** "0 copied now, 190 already there": copied now always, the others when there are any. */
+export function countsText(c: EndCounts): string {
+  const parts = [`${c.copied} copied now`];
+  if (c.already_there) parts.push(`${c.already_there} already there`);
+  if (c.done_before) parts.push(`${c.done_before} copied before the resume`);
+  if (c.skipped) parts.push(`${c.skipped} skipped`);
+  return parts.join(", ");
+}
+
+/**
+ * The headline of a finished transfer. With the end's counts: when not
+ * every file was copied by this run, it says where each one came from,
+ * e.g. "All 190 tracks are on the drive: 0 copied now, 190 already there".
+ */
+export function finishedTitle(tracks: number, verify: VerifyResult | null | undefined, counts?: EndCounts | null): string {
+  if (verify && !verify.ok) return "Copied, but the read-back found a problem";
+  if (verify && verify.other_audio > 0)
     return `${tracks === 1 ? "Your track is" : `Your ${plural(tracks, "track")} are`} in order, but ${plural(verify.other_audio, "other file")} in this folder ${verify.other_audio === 1 ? "is" : "are"} mixed in`;
-  return `${all} copied and verified in order`;
+  if (counts && (counts.already_there || counts.done_before || counts.skipped)) {
+    const on = counts.copied + counts.already_there + counts.done_before;
+    const head = counts.skipped
+      ? `${on} of ${plural(on + counts.skipped, "track")} are on the drive`
+      : `All ${plural(on, "track")} ${on === 1 ? "is" : "are"} on the drive`;
+    return `${head}: ${countsText(counts)}`;
+  }
+  const all = `All ${plural(tracks, "track")}`;
+  return verify ? `${all} copied and verified in order` : `${all} copied in order`;
 }

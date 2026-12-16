@@ -14,7 +14,9 @@ use qfo_core::plan::{plan, OrderMethod, PlanOptions, Severity};
 use qfo_core::queue::Queue;
 use qfo_core::scan::{scan, ScanOptions};
 use qfo_core::sort::SortOptions;
-use qfo_core::transfer::{ConflictPolicy, TransferControl, TransferEngine, TransferOptions};
+use qfo_core::transfer::{
+    ConflictPolicy, TransferControl, TransferCounts, TransferEngine, TransferOptions,
+};
 use qfo_core::verify::{verify_destination, VerifyProblem};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -363,6 +365,17 @@ fn resume_after_disconnect() {
         .unwrap();
     assert_eq!(r.resumed_from, 3);
     assert_eq!(r.copied, 6);
+    // C2-L4: the 3 files finished before the stop are not "skipped".
+    assert_eq!(
+        r.counts,
+        TransferCounts {
+            copied_now: 3,
+            already_there: 0,
+            done_before: 3,
+            skipped: 0
+        }
+    );
+    assert_eq!(r.counts.on_destination(), 6);
     assert!(part_files(&dest).is_empty());
     let ev = sink.events();
     assert!(ev.iter().any(|e| matches!(e, Event::PartCleanedUp { .. })));
@@ -902,6 +915,15 @@ fn conflict_skip() {
         .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
         .unwrap();
     assert_eq!((r.copied, r.skipped), (1, 1));
+    // C2-L4: a different file with the name was left alone: really skipped.
+    assert_eq!(
+        (
+            r.counts.copied_now,
+            r.counts.already_there,
+            r.counts.skipped
+        ),
+        (1, 0, 1)
+    );
     assert_eq!(
         fs::read(dest.join(&p.files[0].dest_name)).unwrap(),
         b"old file"
@@ -2366,4 +2388,65 @@ fn a_refused_file_name_is_called_that() {
     );
     assert_eq!(e.fix, qfo_core::transfer::NAME_REFUSED_FIX);
     assert_eq!(dir_names(&dest), vec!["01 plain.wav"]);
+}
+
+/// C2-L4: sending the same files again writes nothing, and says so: they
+/// are "already there", not "skipped", and each file is counted once.
+#[test]
+fn sending_the_same_files_again_counts_them_as_already_there() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 5);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let o = opts(&t.path().join("journal"));
+    let run = || {
+        let p = plan(
+            q.tracks(),
+            &dest,
+            &PlanOptions::new(OrderMethod::Both),
+            &StdFs,
+        )
+        .unwrap();
+        let sink = VecSink::new();
+        let r = TransferEngine::new()
+            .run(&p, &StdFs, &o, &TransferControl::default(), &sink)
+            .unwrap();
+        (r, sink.events())
+    };
+    let (first, _) = run();
+    assert_eq!(first.counts.copied_now, 5);
+    let (again, ev) = run();
+    assert_eq!(
+        again.counts,
+        TransferCounts {
+            copied_now: 0,
+            already_there: 5,
+            done_before: 0,
+            skipped: 0
+        }
+    );
+    assert_eq!(again.bytes_copied, 0);
+    let identical = ev
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::FileSkipped {
+                    identical: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(identical, 5);
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        Event::TransferFinished {
+            copied: 0,
+            already_there: 5,
+            done_before: 0,
+            skipped: 0,
+            ..
+        }
+    )));
 }

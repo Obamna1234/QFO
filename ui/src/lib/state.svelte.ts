@@ -142,7 +142,10 @@ export interface ProgressState {
   speed: number;
   copied: number;
   verified: number;
+  /** Left alone: a different file has the name (a problem). */
   skipped: number;
+  /** Already there, identical: nothing to do (not a problem, C2-L4). */
+  alreadyThere: number;
   playlistDone: boolean;
   readBack: "wait" | "run" | "done" | "fail";
   end: TransferEnd | null;
@@ -162,6 +165,7 @@ function idleProgress(): ProgressState {
     copied: 0,
     verified: 0,
     skipped: 0,
+    alreadyThere: 0,
     playlistDone: false,
     readBack: "wait",
     end: null,
@@ -501,6 +505,7 @@ export class AppState {
       copied: s.copied,
       verified: s.verified,
       skipped: s.skipped,
+      alreadyThere: s.already_there,
       playlistDone: s.playlist_done,
       readBack: s.read_back_started ? "run" : "wait",
       queueName: this.queue.name,
@@ -558,7 +563,7 @@ export class AppState {
       this.fail(e);
       return;
     }
-    p.end = { outcome: "failed", copied: 0, skipped: 0, bytes: 0, verify: null, ...p.end, error: e };
+    p.end = { outcome: "failed", copied: 0, already_there: 0, done_before: 0, skipped: 0, bytes: 0, verify: null, ...p.end, error: e };
     p.phase = "failed";
     this.announce(`Transfer stopped: ${e.message}`);
   }
@@ -663,7 +668,8 @@ export class AppState {
         if (e.verified) p.verified = Math.max(p.verified, e.index + 1);
         break;
       case "file_skipped":
-        p.skipped++;
+        if (e.identical) p.alreadyThere++;
+        else p.skipped++;
         p.copied = Math.max(p.copied, e.index + 1);
         break;
       case "paused":
@@ -706,7 +712,7 @@ export class AppState {
       p.copied = this.transferInfo?.files.length ?? p.copied;
       p.bytesDone = p.bytesTotal;
       p.readBack = e.verify ? (e.verify.ok ? "done" : "fail") : "wait";
-      this.announce(e.verify?.ok ? `Done. ${finishedTitle(p.copied, e.verify)}.` : `Done. ${plural(p.copied, "track")} copied.`);
+      this.announce(`Done. ${finishedTitle(p.copied, e.verify, e)}.`);
     } else if (e.outcome === "failed") {
       this.announce(`Transfer stopped: ${e.error?.message ?? "an error"}`);
     } else {

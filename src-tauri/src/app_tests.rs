@@ -477,10 +477,13 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     // Resume after a finished run simply finds nothing left to copy.
     app.resume_after_stop().unwrap();
     let again = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    // R11: exactly that: it finishes, copies nothing, skips all three.
+    // R11: exactly that: it finishes, copies nothing, finds all three
+    // already there. C2-L4: they are not "skipped" (nothing is missing).
     assert_eq!(again["outcome"], "finished", "{again}");
     assert_eq!(again["copied"], 0, "{again}");
-    assert_eq!(again["skipped"], 3, "{again}");
+    assert_eq!(again["already_there"], 3, "{again}");
+    assert_eq!(again["done_before"], 0, "{again}");
+    assert_eq!(again["skipped"], 0, "{again}");
     assert_eq!(again["running_at_end"], false, "{again}");
     let after: Vec<String> = std::fs::read_dir(&dest)
         .unwrap()
@@ -493,9 +496,9 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     let snap = app.transfer_snapshot().expect("the last run");
     assert!(!snap.running && snap.end.is_some());
     assert_eq!(
-        (snap.copied, snap.skipped),
-        (3, 3),
-        "the resumed run skipped all"
+        (snap.copied, snap.skipped, snap.already_there),
+        (3, 0, 3),
+        "the resumed run found all three already there"
     );
     app.dismiss_transfer();
     assert!(app.transfer_snapshot().is_none());
@@ -583,6 +586,7 @@ fn the_transfer_snapshot_follows_the_run() {
         index: 2,
         name: "c".into(),
         reason: "x".into(),
+        identical: false,
     });
     assert_eq!(
         (
@@ -777,9 +781,17 @@ fn a_file_replaced_by_a_link_can_be_skipped_or_removed() {
         ["b.mp3", "d.mp3", "e.mp3"],
         "the replaced file was skipped"
     );
-    app.start(request()).unwrap();
+    // Going on (Resume / Retry, as the interface does after a skip).
+    app.resume_after_stop().unwrap();
     let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
+    // C2-L4: the user's skip is counted as skipped (the other three get
+    // new numbers in the new order, so they are copied now).
+    assert_eq!(
+        [&end["copied"], &end["already_there"], &end["skipped"]],
+        [3, 0, 1],
+        "{end}"
+    );
 
     // "Remove missing files": a replaced one and a missing one, one step.
     swap("d.mp3");

@@ -245,7 +245,14 @@ pub struct TransferEnd {
     /// "finished", "failed" or "cancelled".
     pub outcome: &'static str,
     pub error: Option<CmdError>,
+    /// Copied (and verified) by this run (C2-L4: each file is counted once).
     pub copied: usize,
+    /// Already there, identical, from an earlier transfer.
+    pub already_there: usize,
+    /// Finished before a stop, by the run this one resumed.
+    pub done_before: usize,
+    /// Not on the destination as planned: left alone because a different
+    /// file has the name, or skipped by the user after a problem.
     pub skipped: usize,
     pub bytes: u64,
     pub verify: Option<VerifyDto>,
@@ -306,7 +313,10 @@ pub struct TransferSnapshot {
     /// Files done or skipped, counted like the interface does.
     pub copied: usize,
     pub verified: usize,
+    /// Left alone because a different file has the name.
     pub skipped: usize,
+    /// Already there, identical (not a problem, C2-L4).
+    pub already_there: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
     pub playlist_done: bool,
@@ -329,6 +339,7 @@ impl TransferSnapshot {
             paused: false,
             index: None,
             skipped: 0,
+            already_there: 0,
             playlist_done: false,
             read_back_started: false,
             end: None,
@@ -369,8 +380,14 @@ impl TransferSnapshot {
                     self.verified = self.verified.max(index + 1);
                 }
             }
-            E::FileSkipped { index, .. } => {
-                self.skipped += 1;
+            E::FileSkipped {
+                index, identical, ..
+            } => {
+                if *identical {
+                    self.already_there += 1;
+                } else {
+                    self.skipped += 1;
+                }
                 self.copied = self.copied.max(index + 1);
             }
             E::Paused => self.paused = true,

@@ -26,7 +26,7 @@ use qfo_devices::{volume_for, Volume, VolumeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -243,6 +243,9 @@ pub struct App {
     log: Arc<qfo_log::Log>,
     /// Restoring the last session (C2-M1).
     restore: RestoreGate,
+    /// Files the user skipped ("Skip this file") since the transfer was
+    /// started from the Transfer dialog, for its summary (C2-L4).
+    user_skipped: AtomicUsize,
 }
 
 /// Where a transfer reads from and writes to.
@@ -382,6 +385,7 @@ impl App {
             phone_dest_confirmed: AtomicBool::new(false),
             log: Arc::new(qfo_log::Log::new(qfo_log::ScrubContext::from_env())),
             restore: RestoreGate::default(),
+            user_skipped: AtomicUsize::new(0),
         }
     }
 
@@ -1717,6 +1721,8 @@ impl App {
     /// one [`EV_TRANSFER_END`] event.
     pub fn start(self: &Arc<Self>, req: TransferRequest) -> Result<StartInfo, CmdError> {
         self.ensure_restored();
+        // A new transfer: nothing skipped by the user yet.
+        self.user_skipped.store(0, Ordering::SeqCst);
         self.start_checked(req, false)
     }
 
@@ -1843,6 +1849,7 @@ impl App {
         inner.queue.remove(&[id]);
         let state = Self::state_of(&inner);
         drop(inner);
+        self.user_skipped.fetch_add(1, Ordering::SeqCst);
         self.log.record(
             qfo_log::Entry::info()
                 .t("Skipped file ")
@@ -1920,8 +1927,10 @@ impl App {
     /// Starts again with the last request (after a disconnect, a full disk
     /// or a cancel). The journal makes it continue where it stopped.
     pub fn resume_after_stop(self: &Arc<Self>) -> Result<StartInfo, CmdError> {
+        self.ensure_restored();
         let req = self.lock().last_request.ok_or_else(nothing_to_resume)?;
-        self.start(req)
+        // Goes on with the same transfer: what the user skipped still counts.
+        self.start_checked(req, false)
     }
 
     /// Runs a transfer. `busy` is released before the end event goes out,
@@ -1999,8 +2008,10 @@ impl App {
                     run,
                     outcome: "finished",
                     error: None,
-                    copied: report.copied,
-                    skipped: report.skipped,
+                    copied: report.counts.copied_now,
+                    already_there: report.counts.already_there,
+                    done_before: report.counts.done_before,
+                    skipped: report.counts.skipped + self.user_skipped.swap(0, Ordering::SeqCst),
                     bytes: report.bytes_copied,
                     verify,
                 }
@@ -2014,6 +2025,8 @@ impl App {
                 },
                 error: Some(e.into()),
                 copied: 0,
+                already_there: 0,
+                done_before: 0,
                 skipped: 0,
                 bytes: 0,
                 verify: None,

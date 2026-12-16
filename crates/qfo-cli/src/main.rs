@@ -312,10 +312,15 @@ fn cmd_transfer(a: &Args) -> Result<Output, Failure> {
     let report = TransferEngine::new()
         .run(&p, &StdFs, &o, &TransferControl::default(), sink)
         .map_err(Failure::Qfo)?;
+    // Each file counted once (C2-L4).
+    let c = report.counts;
     let mut text = format!(
-        "{} copied, {} skipped, {} earlier file(s) removed, {} bytes{}\n",
-        report.copied,
-        report.skipped,
+        "{} copied now, {} already there, {} copied before the resume, {} skipped, \
+         {} earlier file(s) removed, {} bytes{}\n",
+        c.copied_now,
+        c.already_there,
+        c.done_before,
+        c.skipped,
         report.removed_earlier.len(),
         report.bytes_copied,
         if report.resumed_from > 0 {

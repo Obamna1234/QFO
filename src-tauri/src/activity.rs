@@ -361,6 +361,8 @@ mod tests {
             outcome: "finished",
             error: None,
             copied: 3,
+            already_there: 0,
+            done_before: 0,
             skipped: 0,
             bytes: 1,
             verify: Some(VerifyDto {

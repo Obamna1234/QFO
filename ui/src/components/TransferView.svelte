@@ -240,10 +240,10 @@
             <span class="ai"><Icon name="check" size={20} /></span>
             <div>
               <b>
-                {finishedTitle(n, p.end?.verify)}
+                {finishedTitle(n, p.end?.verify, p.end)}
               </b>
               <p>
-                {bytes(p.end?.bytes ?? 0)} written{p.end?.skipped ? `, ${p.end.skipped} skipped` : ""}. You can unplug
+                {p.end?.verify?.ok ? "Read back and verified in order. " : ""}{bytes(p.end?.bytes ?? 0)} written. You can unplug
                 {safeText(destName)} once your system says it is safe to remove.
               </p>
               <div class="acts">

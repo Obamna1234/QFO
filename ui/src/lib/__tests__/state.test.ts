@@ -161,10 +161,18 @@ describe("transfer phase (R8, Q9, Q8)", () => {
     expect(app.progress.phase).toBe("paused");
 
     // The transfer ends while paused; a late "resumed" does not revive it.
-    app.onTransferEnd({ outcome: "cancelled", copied: 1, skipped: 0, bytes: 10, error: null, verify: null });
+    app.onTransferEnd({ outcome: "cancelled", copied: 1, already_there: 0, done_before: 0, skipped: 0, bytes: 10, error: null, verify: null });
     await app.resume();
     app.onTransferEvent({ event: "resumed" });
     expect(app.progress.phase).toBe("cancelled");
+  });
+
+  it("C2-L4: identical files already there are not counted as problems", async () => {
+    const app = await running();
+    app.onTransferEvent({ event: "file_skipped", index: 0, name: "a", reason: "already copied", identical: true });
+    app.onTransferEvent({ event: "file_skipped", index: 1, name: "b", reason: "name taken", identical: false });
+    expect(app.progress.alreadyThere).toBe(1);
+    expect(app.progress.skipped).toBe(1);
   });
 
   it("keeps Transfer disabled while a transfer is running or paused", async () => {
@@ -172,7 +180,7 @@ describe("transfer phase (R8, Q9, Q8)", () => {
     expect(app.transferActive).toBe(true);
     app.onTransferEvent({ event: "paused" });
     expect(app.transferActive).toBe(true);
-    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 10, error: null, verify: null });
+    app.onTransferEnd({ outcome: "failed", copied: 1, already_there: 0, done_before: 0, skipped: 0, bytes: 10, error: null, verify: null });
     expect(app.transferActive).toBe(false);
   });
 
@@ -187,7 +195,7 @@ describe("transfer phase (R8, Q9, Q8)", () => {
       bytes_total: 30,
       bytes_per_sec: 1,
     });
-    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 15, error: null, verify: null });
+    app.onTransferEnd({ outcome: "failed", copied: 1, already_there: 0, done_before: 0, skipped: 0, bytes: 15, error: null, verify: null });
     replies.retryTransfer = () => ({ ...info(3), resume: { done: 1, total: 3, bytes: 10 } });
     await app.retryTransfer();
     expect(app.progress.phase).toBe("running");
@@ -205,7 +213,7 @@ describe("a stopped transfer's source problems (C1-M2)", () => {
     const app = started();
     replies.startTransfer = () => info(3);
     await app.startTransfer(REQ);
-    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 10, error: E102, verify: null });
+    app.onTransferEnd({ outcome: "failed", copied: 1, already_there: 0, done_before: 0, skipped: 0, bytes: 10, error: E102, verify: null });
     return app;
   }
 
@@ -219,7 +227,7 @@ describe("a stopped transfer's source problems (C1-M2)", () => {
     expect(app.progress.end?.error).toEqual(E115);
     expect(app.error).toBeNull(); // on the transfer screen, not a second toast
     // A cancelled transfer whose resume fails shows the failure too.
-    app.onTransferEnd({ outcome: "cancelled", copied: 1, skipped: 0, bytes: 10, error: null, verify: null });
+    app.onTransferEnd({ outcome: "cancelled", copied: 1, already_there: 0, done_before: 0, skipped: 0, bytes: 10, error: null, verify: null });
     await app.retryTransfer();
     expect(app.progress.phase).toBe("failed");
     expect(app.progress.end?.error?.code).toBe("QFO-E115");
@@ -234,7 +242,7 @@ describe("a stopped transfer's source problems (C1-M2)", () => {
     expect(app.queue.order).toEqual([1, 3]);
     expect(app.progress.phase).toBe("running");
 
-    app.onTransferEnd({ outcome: "failed", copied: 1, skipped: 0, bytes: 10, error: E115, verify: null });
+    app.onTransferEnd({ outcome: "failed", copied: 1, already_there: 0, done_before: 0, skipped: 0, bytes: 10, error: E115, verify: null });
     replies.removeUnavailable = () => ({ state: qs([1]), removed: 1 });
     replies.retryTransfer = () => info(1);
     await app.removeUnavailable();
@@ -249,7 +257,7 @@ describe("a run that ends before its start answers (C1-M1)", () => {
     const E110 = { code: "QFO-E110", message: "another transfer to this destination is already running", fix: "" };
     replies.startTransfer = () => {
       // The backend's run fails at once; its end event overtakes the reply.
-      app.onTransferEnd({ run: 7, outcome: "failed", copied: 0, skipped: 0, bytes: 0, error: E110, verify: null });
+      app.onTransferEnd({ run: 7, outcome: "failed", copied: 0, already_there: 0, done_before: 0, skipped: 0, bytes: 0, error: E110, verify: null });
       return { ...info(3), run: 7 };
     };
     expect(await app.startTransfer(REQ)).toBe(true);
@@ -262,9 +270,9 @@ describe("a run that ends before its start answers (C1-M1)", () => {
     const app = started();
     replies.startTransfer = () => ({ ...info(3), run: 8 });
     await app.startTransfer(REQ);
-    app.onTransferEnd({ run: 3, outcome: "failed", copied: 0, skipped: 0, bytes: 0, error: null, verify: null });
+    app.onTransferEnd({ run: 3, outcome: "failed", copied: 0, already_there: 0, done_before: 0, skipped: 0, bytes: 0, error: null, verify: null });
     expect(app.progress.phase).toBe("running");
-    app.onTransferEnd({ run: 8, outcome: "cancelled", copied: 0, skipped: 0, bytes: 0, error: null, verify: null });
+    app.onTransferEnd({ run: 8, outcome: "cancelled", copied: 0, already_there: 0, done_before: 0, skipped: 0, bytes: 0, error: null, verify: null });
     expect(app.progress.phase).toBe("cancelled");
   });
 });
@@ -299,7 +307,7 @@ describe("a reloaded window (C1-M3)", () => {
     await app.cancel();
     expect(calls.map((c) => c.cmd)).toContain("cancelTransfer");
     // Its end event is taken (same run).
-    app.onTransferEnd({ run: 5, outcome: "cancelled", copied: 2, skipped: 0, bytes: 25, error: null, verify: null });
+    app.onTransferEnd({ run: 5, outcome: "cancelled", copied: 2, already_there: 0, done_before: 0, skipped: 0, bytes: 25, error: null, verify: null });
     expect(app.progress.phase).toBe("cancelled");
   });
 

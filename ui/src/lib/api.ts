@@ -188,6 +188,8 @@ export interface TransferSnapshot {
   copied: number;
   verified: number;
   skipped: number;
+  /** Already there, identical (C2-L4). */
+  already_there: number;
   bytes_done: number;
   bytes_total: number;
   playlist_done: boolean;
@@ -199,7 +201,13 @@ export interface TransferEnd {
   run?: number;
   outcome: "finished" | "failed" | "cancelled";
   error: CmdError | null;
+  /** Copied by this run (C2-L4: each file is counted once). */
   copied: number;
+  /** Already there, identical, from an earlier transfer. */
+  already_there: number;
+  /** Finished before a stop, by the run this one resumed. */
+  done_before: number;
+  /** Not there as planned: a different file has the name, or the user skipped it. */
   skipped: number;
   bytes: number;
   verify: VerifyResult | null;
@@ -219,12 +227,12 @@ export type TransferEvent =
       bytes_per_sec: number;
     }
   | { event: "file_done"; index: number; name: string; verified: boolean }
-  | { event: "file_skipped"; index: number; name: string; reason: string }
+  | { event: "file_skipped"; index: number; name: string; reason: string; identical: boolean }
   | { event: "paused" }
   | { event: "resumed" }
   | { event: "playlist_written"; name: string }
   | { event: "transfer_failed"; code: string; message: string }
-  | { event: "transfer_finished"; copied: number; skipped: number; bytes: number }
+  | { event: "transfer_finished"; copied: number; already_there: number; done_before: number; skipped: number; bytes: number }
   | { event: "read_back_started" }
   | { event: "part_cleaned_up" | "journal_damaged" | "earlier_file_removed" };
 

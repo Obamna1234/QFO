@@ -175,7 +175,18 @@ pub fn entry_for(e: &Event) -> Option<Entry> {
         Event::FileSkipped {
             index,
             name,
+            identical: true,
+            ..
+        } => Entry::info()
+            .t("File ")
+            .n(index + 1)
+            .t(" already there (the same file, from an earlier transfer): ")
+            .file(name.clone()),
+        Event::FileSkipped {
+            index,
+            name,
             reason,
+            identical: false,
         } => Entry::warning()
             .t("File ")
             .n(index + 1)
@@ -204,15 +215,22 @@ pub fn entry_for(e: &Event) -> Option<Entry> {
             .fix(fix_for(*code)),
         Event::TransferFinished {
             copied,
+            already_there,
+            done_before,
             skipped,
             bytes,
         } => Entry::info()
             .t("Transfer finished: ")
             .n(*copied)
-            .t(" copied, ")
+            .t(" copied now, ")
+            .n(*already_there)
+            .t(" already there, ")
+            .n(*done_before)
+            .t(" copied before the resume, ")
             .n(*skipped)
             .t(" skipped, ")
-            .bytes(*bytes),
+            .bytes(*bytes)
+            .t(" written"),
     })
 }
 
