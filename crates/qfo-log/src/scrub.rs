@@ -772,6 +772,20 @@ impl Scrubber<'_> {
         };
         match f {
             Field::Count(n) => (n.to_string(), 0),
+            Field::Source(file, line) => {
+                // Only a plain source file name ("app.rs"); anything else
+                // is not QFO's code and is hidden.
+                let plain = file.len() <= 64
+                    && file.ends_with(".rs")
+                    && file
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+                if plain {
+                    (format!("{file}:{line}"), 0)
+                } else {
+                    (format!("<source>:{line}"), 1)
+                }
+            }
             Field::Bytes(n) => (format_bytes(*n), 0),
             Field::Text(t) => self.text(t),
             Field::FilePath(p) => {

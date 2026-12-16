@@ -119,13 +119,18 @@ pub fn phone_changes(old: &[PhoneInfo], new: &[PhoneInfo]) -> Vec<Entry> {
     out
 }
 
-/// The entry for an error the interface is shown.
+/// The entry for an error the interface is shown: its message's names and
+/// paths as fields, its fix as QFO's own text.
 pub fn error_entry(e: &CmdError) -> Entry {
-    let mut entry = Entry::error().text(e.message.clone());
+    let mut entry = Entry::error().msg(&e.message);
     if let Some(code) = known_code(&e.code) {
         entry = entry.code(code);
     }
-    entry.fix_text(e.fix.clone())
+    if e.fix.is_empty() {
+        entry
+    } else {
+        entry.fix(e.fix)
+    }
 }
 
 /// Logs the scan's issues (the first few one by one).
@@ -315,7 +320,9 @@ mod tests {
         let log = Log::new(ScrubContext::default());
         log.record(error_entry(&CmdError::new(
             "QFO-E104",
-            "no space on /media/bob/USB/a.mp3",
+            qfo_core::Msg::new()
+                .t("no space on ")
+                .file_path("/media/bob/USB/a.mp3"),
             "Free up space.",
         )));
         log.record(error_entry(&CmdError::new("QFO-E999\nforged", "x", "")));

@@ -15,7 +15,7 @@ type Shared<'a> = State<'a, Arc<App>>;
 fn internal(e: impl std::fmt::Display) -> CmdError {
     CmdError::new(
         "QFO-E199",
-        format!("internal error: {e}"),
+        qfo_core::Msg::new().t("internal error: ").sys(e),
         qfo_core::ErrorCode::E199.suggested_fix(),
     )
 }
@@ -436,7 +436,9 @@ pub fn copy_log(app: AppHandle, state: Shared<'_>, preview_id: u64) -> Result<Sa
     let written = app.clipboard().write_text(text).map_err(|e| {
         CmdError::new(
             "QFO-E199",
-            format!("cannot copy to the clipboard: {e}"),
+            qfo_core::Msg::new()
+                .t("cannot copy to the clipboard: ")
+                .sys(e),
             "Try again, or use Save log to file instead.",
         )
     });

@@ -684,9 +684,12 @@ impl DestFs for PhoneFs {
         }
         let aside = format!("{name}{OLD_SUFFIX}");
         if find(&list, &aside).is_some() {
-            return Err(io::Error::new(
+            return Err(qfo_core::error::io_error(
                 io::ErrorKind::AlreadyExists,
-                format!("a file '{aside}' is in the way"),
+                qfo_core::Msg::new()
+                    .t("a file '")
+                    .file(aside)
+                    .t("' is in the way"),
             ));
         }
         set_name(&old.id, &aside)?;

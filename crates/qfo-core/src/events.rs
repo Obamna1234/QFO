@@ -3,7 +3,7 @@
 //! subscribe later and decide what to show.
 
 use crate::destfs::ReadBack;
-use crate::error::ErrorCode;
+use crate::error::{ErrorCode, Msg};
 use serde::Serialize;
 use std::sync::Mutex;
 
@@ -64,7 +64,7 @@ pub enum Event {
     /// The resume journal could not be used; it was set aside as `backup`
     /// (a file name in the journal folder) and the transfer starts afresh.
     JournalDamaged {
-        message: String,
+        message: Msg,
         backup: Option<String>,
     },
     FileStarted {
@@ -92,7 +92,7 @@ pub enum Event {
     FileSkipped {
         index: usize,
         name: String,
-        reason: String,
+        reason: Msg,
     },
     Paused,
     Resumed,
@@ -105,13 +105,13 @@ pub enum Event {
     },
     TransferFailed {
         code: ErrorCode,
-        message: String,
+        message: Msg,
     },
     /// Something the user should know that does not stop the transfer
     /// (for example: the phone did not keep a file date).
     Notice {
         code: ErrorCode,
-        message: String,
+        message: Msg,
     },
     TransferFinished {
         copied: usize,

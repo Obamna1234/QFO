@@ -30,8 +30,9 @@ pub fn crash_entry(info: &PanicHookInfo<'_>) -> Entry {
         .t("Crash (internal error): ")
         .text(msg);
     if let Some(loc) = info.location() {
-        // The file is a path on the computer QFO was built on.
-        e = e.t(" at ").text(format!("{}:{}", loc.file(), loc.line()));
+        // The file is a path on the computer QFO was built on: only its
+        // name is kept.
+        e = e.t(" at ").source(loc.file(), loc.line());
     }
     if let Some(name) = thread.name() {
         e = e.t(" in thread ").text(name.to_string());

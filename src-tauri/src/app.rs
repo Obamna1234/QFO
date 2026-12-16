@@ -408,7 +408,7 @@ impl App {
         std::fs::write(path, e.text.as_bytes()).map_err(|err| {
             CmdError::new(
                 "QFO-E107",
-                format!("cannot save the log: {err}"),
+                qfo_core::Msg::new().t("cannot save the log: ").io(&err),
                 "Choose another folder, one you can write to.",
             )
         })?;
@@ -678,7 +678,7 @@ impl App {
         inner.queue.save(path).map_err(|e| {
             CmdError::new(
                 "QFO-E199",
-                format!("cannot save the queue: {e}"),
+                qfo_core::Msg::new().t("cannot save the queue: ").io(&e),
                 ErrorCode::E199.suggested_fix(),
             )
         })?;
@@ -724,7 +724,7 @@ impl App {
         let err = |e: std::io::Error| {
             CmdError::new(
                 "QFO-E199",
-                format!("cannot save the session: {e}"),
+                qfo_core::Msg::new().t("cannot save the session: ").io(&e),
                 ErrorCode::E199.suggested_fix(),
             )
         };
@@ -1520,7 +1520,7 @@ impl App {
                 .map(|i| IssueDto {
                     severity: i.severity,
                     code: i.code.to_string(),
-                    message: i.message.clone(),
+                    message: i.message.to_string(),
                     fix: i.fix().to_string(),
                 })
                 .collect(),
@@ -1578,7 +1578,9 @@ impl App {
                 .unwrap_or_default();
             return Err(CmdError::new(
                 "QFO-E115",
-                format!("the destination check found problems: {first}"),
+                qfo_core::Msg::new()
+                    .t("the destination check found problems: ")
+                    .then(first),
                 ErrorCode::E115.suggested_fix(),
             ));
         }
@@ -1623,7 +1625,7 @@ impl App {
             .map_err(|e| {
                 CmdError::new(
                     "QFO-E199",
-                    format!("cannot start the transfer: {e}"),
+                    qfo_core::Msg::new().t("cannot start the transfer: ").sys(e),
                     ErrorCode::E199.suggested_fix(),
                 )
             })?;
@@ -1867,7 +1869,10 @@ fn phone_error(e: &std::io::Error) -> CmdError {
         ),
         _ => CmdError::new(
             "QFO-E108",
-            format!("the phone did not answer as expected ({e})"),
+            qfo_core::Msg::new()
+                .t("the phone did not answer as expected (")
+                .io(e)
+                .t(")"),
             "Unplug the phone and plug it in again, then try again.",
         ),
     }

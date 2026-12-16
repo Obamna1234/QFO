@@ -135,7 +135,7 @@ struct VersionOnly {
     version: u32,
 }
 
-fn queue_error(msg: impl Into<String>) -> QfoError {
+fn queue_error(msg: impl Into<crate::error::Msg>) -> QfoError {
     QfoError::new(ErrorCode::E114, msg)
 }
 
@@ -410,17 +410,36 @@ impl Queue {
         if bytes.len() as u64 > MAX_QUEUE_FILE_BYTES {
             return Err(queue_error("the queue file is too large"));
         }
-        let v: VersionOnly = serde_json::from_slice(bytes)
-            .map_err(|e| queue_error(format!("the queue file is not valid: {e}")))?;
+        let v: VersionOnly = serde_json::from_slice(bytes).map_err(|e| {
+            queue_error(
+                crate::error::Msg::new()
+                    .t("the queue file is not valid: ")
+                    .sys(e),
+            )
+        })?;
         let file = match v.version {
-            1 => serde_json::from_slice::<QueueFileV1>(bytes)
-                .map_err(|e| queue_error(format!("the queue file is not valid: {e}")))?,
+            1 => serde_json::from_slice::<QueueFileV1>(bytes).map_err(|e| {
+                queue_error(
+                    crate::error::Msg::new()
+                        .t("the queue file is not valid: ")
+                        .sys(e),
+                )
+            })?,
             n if n > QUEUE_FILE_VERSION => {
-                return Err(queue_error(format!(
-                    "the queue file is from a newer version of QFO (format {n})"
-                )))
+                return Err(queue_error(
+                    crate::error::Msg::new()
+                        .t("the queue file is from a newer version of QFO (format ")
+                        .n(n)
+                        .t(")"),
+                ))
             }
-            n => return Err(queue_error(format!("unknown queue file format {n}"))),
+            n => {
+                return Err(queue_error(
+                    crate::error::Msg::new()
+                        .t("unknown queue file format ")
+                        .n(n),
+                ))
+            }
         };
         let mut ids = HashSet::with_capacity(file.tracks.len());
         if file.next_id > MAX_TRACK_ID {
@@ -475,12 +494,23 @@ impl Queue {
     /// reads nothing from another computer (finding R5).
     pub fn load_in(path: &Path, places: &crate::fsinfo::Places) -> Result<Queue, QfoError> {
         places.check(path, "The queue file")?;
-        let f = std::fs::File::open(path)
-            .map_err(|e| queue_error(format!("cannot open the queue file: {e}")))?;
+        let f = std::fs::File::open(path).map_err(|e| {
+            queue_error(
+                crate::error::Msg::new()
+                    .t("cannot open the queue file: ")
+                    .io(&e),
+            )
+        })?;
         let mut bytes = Vec::new();
         f.take(MAX_QUEUE_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| queue_error(format!("cannot read the queue file: {e}")))?;
+            .map_err(|e| {
+                queue_error(
+                    crate::error::Msg::new()
+                        .t("cannot read the queue file: ")
+                        .io(&e),
+                )
+            })?;
         let q = Self::from_json(&bytes)?;
         for t in &q.tracks {
             if crate::phonepath::is_phone_path(&t.path) {
@@ -513,21 +543,21 @@ impl Queue {
 
 /// A listed source that exists must be a regular audio file.
 fn check_source_file(path: &Path) -> Result<(), QfoError> {
-    let shown = path.display();
+    let lists = || {
+        crate::error::Msg::new()
+            .t("the queue file lists '")
+            .file_path(path)
+    };
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => {}
     }
     let (mut f, _) = crate::srcfile::open_source(path, None)
-        .map_err(|e| queue_error(format!("the queue file lists '{shown}': {e}")))?;
+        .map_err(|e| queue_error(lists().t("': ").then(e.message())))?;
     match crate::audio::sniff_reader(&mut f) {
         Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(queue_error(format!(
-            "the queue file lists '{shown}', which is not an audio file"
-        ))),
-        Err(e) => Err(queue_error(format!(
-            "the queue file lists '{shown}', which cannot be read: {e}"
-        ))),
+        Ok(None) => Err(queue_error(lists().t("', which is not an audio file"))),
+        Err(e) => Err(queue_error(lists().t("', which cannot be read: ").io(&e))),
     }
 }
 

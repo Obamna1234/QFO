@@ -76,6 +76,9 @@ pub enum Field {
     Serial(String),
     /// A user name.
     User(String),
+    /// A place in QFO's source code (a crash's location): shown as the
+    /// source file's name and the line, never the folders it was built in.
+    Source(String, u32),
 }
 
 /// One piece of an entry's message.
@@ -232,6 +235,29 @@ impl Entry {
     pub fn user(self, s: impl Into<String>) -> Self {
         self.field(Field::User(cap(s.into(), MAX_NAME_BYTES)))
     }
+    /// A place in the source code (`file!()`, `line!()`).
+    pub fn source(self, file: &str, line: u32) -> Self {
+        let name = file.rsplit(['/', '\\']).next().unwrap_or("");
+        self.field(Field::Source(cap(name.to_string(), MAX_NAME_BYTES), line))
+    }
+
+    /// A typed message from QFO's core or app: its words stay, its names,
+    /// paths and system text become fields of their kind.
+    pub fn msg(mut self, m: &qfo_core::Msg) -> Self {
+        use qfo_core::Detail as D;
+        for p in m.parts() {
+            self = match p {
+                D::Lit(s) => self.t(s),
+                D::Count(n) => self.n(*n),
+                D::File(s) => self.file(s.clone()),
+                D::Folder(s) => self.folder(s.clone()),
+                D::FilePath(s) => self.file_path(s),
+                D::FolderPath(s) => self.folder_path(s),
+                D::System(s) => self.text(s.clone()),
+            };
+        }
+        self
+    }
 
     /// QFO's own suggested fix.
     pub fn fix(mut self, s: &'static str) -> Self {
@@ -256,6 +282,7 @@ impl Entry {
                     Part::Lit(_) => 0,
                     Part::Field(f) => match f {
                         Field::Count(_) | Field::Bytes(_) => 0,
+                        Field::Source(s, _) => s.len(),
                         Field::Text(s)
                         | Field::FilePath(s)
                         | Field::FolderPath(s)

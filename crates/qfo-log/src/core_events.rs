@@ -141,7 +141,7 @@ pub fn entry_for(e: &Event) -> Option<Entry> {
             let e = Entry::warning()
                 .code(ErrorCode::E113.as_str())
                 .t("Resume record damaged, starting afresh: ")
-                .text(message.clone());
+                .msg(message);
             let e = match backup {
                 Some(b) => e.t(" (kept as ").file(b.clone()).t(")"),
                 None => e,
@@ -182,7 +182,7 @@ pub fn entry_for(e: &Event) -> Option<Entry> {
             .t(" skipped: ")
             .file(name.clone())
             .t(": ")
-            .text(reason.clone()),
+            .msg(reason),
         Event::Paused => Entry::info().t("Transfer paused"),
         Event::Resumed => Entry::info().t("Transfer resumed"),
         Event::PlaylistWritten { name } => Entry::info().t("Playlist written: ").file(name.clone()),
@@ -196,11 +196,11 @@ pub fn entry_for(e: &Event) -> Option<Entry> {
         Event::TransferFailed { code, message } => Entry::error()
             .code(code.as_str())
             .t("Transfer stopped: ")
-            .text(message.clone())
+            .msg(message)
             .fix(fix_for(*code)),
         Event::Notice { code, message } => Entry::warning()
             .code(code.as_str())
-            .text(message.clone())
+            .msg(message)
             .fix(fix_for(*code)),
         Event::TransferFinished {
             copied,
@@ -273,7 +273,9 @@ mod tests {
             },
             Event::TransferFailed {
                 code: ErrorCode::E104,
-                message: "no space left on /media/bob/SANDISK/Music/Neon Harbour.mp3".into(),
+                message: qfo_core::Msg::new()
+                    .t("no space left on ")
+                    .file_path("/media/bob/SANDISK/Music/Neon Harbour.mp3"),
             },
         ];
         for e in &events {
@@ -297,6 +299,37 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("Free up space"));
+    }
+
+    #[test]
+    fn typed_messages_never_leak_names() {
+        // P-M1: names with apostrophes in a plan problem.
+        let log = Log::new(ScrubContext::new(&["/home/bob"], &["bob"]));
+        for n in [
+            "Guns 'n' Roses - Paradise City.mp3",
+            "Don't Stop.mp3",
+            "'Til Tuesday.flac",
+        ] {
+            let m = qfo_core::Msg::new()
+                .t("the destination check found problems: '")
+                .file(n)
+                .t("' is larger than 4 GB, which FAT32 cannot store");
+            log.record(Entry::error().code("QFO-E115").msg(&m));
+        }
+        let texts: Vec<String> = log
+            .view(0, false)
+            .lines
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "the destination check found problems: '<file-1>.mp3' is larger than 4 GB, which FAT32 cannot store",
+                "the destination check found problems: '<file-2>.mp3' is larger than 4 GB, which FAT32 cannot store",
+                "the destination check found problems: '<file-3>.flac' is larger than 4 GB, which FAT32 cannot store",
+            ]
+        );
     }
 
     #[test]

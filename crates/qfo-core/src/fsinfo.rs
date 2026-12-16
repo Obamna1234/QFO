@@ -296,13 +296,16 @@ impl Places {
 
     /// Refuses a path on a network drive or share with [`ErrorCode::E118`],
     /// naming `what` ("the destination", "this file", ...).
-    pub fn check(&self, path: &Path, what: &str) -> Result<(), crate::error::QfoError> {
+    pub fn check(&self, path: &Path, what: &'static str) -> Result<(), crate::error::QfoError> {
         if self.is_network(path) {
             return Err(crate::error::QfoError::new(
                 crate::error::ErrorCode::E118,
-                format!(
-                    "{what} '{}' is on a network drive or share; QFO works only with drives on this computer",
-                    path.display()
+                crate::error::Msg::new()
+                    .t(what)
+                    .t(" '")
+                    .folder_path(path)
+                    .t(
+                    "' is on a network drive or share; QFO works only with drives on this computer",
                 ),
             ));
         }

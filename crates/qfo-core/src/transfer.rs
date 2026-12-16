@@ -28,7 +28,7 @@
 
 use crate::audio::has_audio_extension;
 use crate::destfs::{DestCaps, DestFs, ReadBack, Times};
-use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
+use crate::error::{classify_io, ErrorCode, IoClass, Msg, QfoError};
 use crate::events::{Event, EventSink};
 use crate::fsinfo::FsKind;
 use crate::journal::{EntryStatus, Journal, JournalLock, JournalLog};
@@ -190,7 +190,7 @@ pub struct TransferReport {
     /// Earlier QFO files removed (with `replace_earlier`).
     pub removed_earlier: Vec<String>,
     /// Set when the resume journal was damaged and set aside (R-L8).
-    pub journal_problem: Option<String>,
+    pub journal_problem: Option<Msg>,
     pub journal: Journal,
 }
 
@@ -217,7 +217,7 @@ fn secs(t: SystemTime) -> u64 {
 /// Maps a destination I/O error to a QFO error, checking whether the drive
 /// is still there. `removed` says the destination folder is gone while its
 /// drive is still there (finding Q11).
-fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &str) -> QfoError {
+fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &'static str) -> QfoError {
     let code = match classify_io(e) {
         _ if removed => ErrorCode::E119,
         _ if gone => ErrorCode::E103,
@@ -228,11 +228,14 @@ fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &str) -> QfoError 
         IoClass::Permission => ErrorCode::E107,
         IoClass::NotFound | IoClass::Other => ErrorCode::E199,
     };
+    let m = Msg::new();
     let msg = match code {
-        ErrorCode::E119 => format!("the destination folder was deleted or moved while {what}"),
-        ErrorCode::E103 => format!("the destination was disconnected while {what}"),
-        ErrorCode::E104 => format!("the destination is full ({what})"),
-        _ => format!("{what}: {e}"),
+        ErrorCode::E119 => m
+            .t("the destination folder was deleted or moved while ")
+            .t(what),
+        ErrorCode::E103 => m.t("the destination was disconnected while ").t(what),
+        ErrorCode::E104 => m.t("the destination is full (").t(what).t(")"),
+        _ => m.t(what).t(": ").io(e),
     };
     QfoError::new(code, msg)
 }
@@ -240,15 +243,15 @@ fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &str) -> QfoError 
 fn journal_save_error(e: io::Error) -> QfoError {
     QfoError::new(
         ErrorCode::E113,
-        format!("cannot save the resume journal: {e}"),
+        Msg::new().t("cannot save the resume journal: ").io(&e),
     )
 }
 
-fn source_open_error(e: SourceError, what: &str) -> QfoError {
+fn source_open_error(e: SourceError, what: &'static str) -> QfoError {
     match e {
         SourceError::Io(e) => source_error(&e, what),
         other => {
-            let mut err = QfoError::new(ErrorCode::E101, other.to_string());
+            let mut err = QfoError::new(ErrorCode::E101, other.message());
             if let Some(fix) = other.fix() {
                 err.fix = fix;
             }
@@ -257,12 +260,12 @@ fn source_open_error(e: SourceError, what: &str) -> QfoError {
     }
 }
 
-fn source_error(e: &io::Error, what: &str) -> QfoError {
+fn source_error(e: &io::Error, what: &'static str) -> QfoError {
     let code = match classify_io(e) {
         IoClass::Permission => ErrorCode::E107,
         _ => ErrorCode::E101,
     };
-    QfoError::new(code, format!("{what}: {e}"))
+    QfoError::new(code, Msg::new().t(what).t(": ").io(e))
 }
 
 impl TransferEngine {
@@ -360,7 +363,7 @@ struct Run<'a> {
 impl Run<'_> {
     /// A destination I/O error, telling an unplugged drive from a removed
     /// folder.
-    fn dest_err(&self, e: &io::Error, what: &str) -> QfoError {
+    fn dest_err(&self, e: &io::Error, what: &'static str) -> QfoError {
         let gone = !self.fs.is_dir(&self.plan.dest_dir);
         dest_error(e, gone, gone && self.folder_removed(), what)
     }
@@ -413,7 +416,7 @@ impl Run<'_> {
 
     /// Loads a matching unfinished journal, or starts a new one. Leftover
     /// partial files recorded in any old journal for this folder are removed.
-    fn open_journal(&self, manifest: &mut Manifest) -> Result<(Journal, Option<String>), QfoError> {
+    fn open_journal(&self, manifest: &mut Manifest) -> Result<(Journal, Option<Msg>), QfoError> {
         let plan = self.plan;
         let id = plan.id();
         // A damaged journal is not silently dropped (finding R-L8): it is
@@ -441,7 +444,7 @@ impl Run<'_> {
                     backup: backup.clone(),
                 });
                 problem = Some(match backup {
-                    Some(b) => format!("{} (kept as {b})", e.message),
+                    Some(b) => e.message.t(" (kept as ").file(b).t(")"),
                     None => e.message,
                 });
                 None
@@ -591,7 +594,9 @@ impl Run<'_> {
         if let Some(e) = plan.errors().find(|i| i.code != ErrorCode::E104) {
             return Err(QfoError::new(
                 ErrorCode::E115,
-                format!("the plan has problems: {}", e.message),
+                Msg::new()
+                    .t("the plan has problems: ")
+                    .then(e.message.clone()),
             ));
         }
         if !self.fs.is_dir(&plan.dest_dir) {
@@ -611,7 +616,7 @@ impl Run<'_> {
             .map_err(|e| {
                 QfoError::new(
                     ErrorCode::E113,
-                    format!("cannot lock the resume journal: {e}"),
+                    Msg::new().t("cannot lock the resume journal: ").io(&e),
                 )
             })?
             .ok_or_else(|| {
@@ -635,7 +640,12 @@ impl Run<'_> {
             if remaining > 0 && remaining.saturating_add(margin) > free {
                 return Err(QfoError::new(
                     ErrorCode::E104,
-                    format!("not enough free space: {remaining} bytes to copy, {free} free"),
+                    Msg::new()
+                        .t("not enough free space: ")
+                        .n(remaining)
+                        .t(" bytes to copy, ")
+                        .n(free)
+                        .t(" free"),
                 ));
             }
         }
@@ -923,12 +933,11 @@ impl Run<'_> {
             // QFO copied exactly this file here before, and it is unchanged:
             // it is skipped whatever the conflict choice, never copied
             // again as "name (2)" (finding R11).
-            let mut reason = "already copied by an earlier transfer".to_string();
+            let mut reason = Msg::from("already copied by an earlier transfer");
             if let Some(t) = &times {
                 if self.set_times(&dest.join(&name), t).is_err() {
-                    reason.push_str(
-                        "; its time could not be changed, so players may show it out of order",
-                    );
+                    reason = reason
+                        .t("; its time could not be changed, so players may show it out of order");
                 }
             }
             let hash = manifest.get(&fold_key(&name)).map(|m| m.hash.clone());
@@ -967,10 +976,10 @@ impl Run<'_> {
                     // under the timestamp methods it gets this position's
                     // time (only its times change, never its contents);
                     // otherwise its old time would break the order (R-M3).
-                    let mut reason = "a file with this name already exists".to_string();
+                    let mut reason = Msg::from("a file with this name already exists");
                     if let Some(t) = &times {
                         if self.set_times(&dest.join(&name), t).is_err() {
-                            reason.push_str(
+                            reason = reason.t(
                                 "; its time could not be changed, so players may show it out of order",
                             );
                         }
@@ -1051,7 +1060,10 @@ impl Run<'_> {
                 journal.entries[i].in_place = false;
                 return Err(QfoError::new(
                     ErrorCode::E112,
-                    format!("a file '{part_name}' is in the way"),
+                    Msg::new()
+                        .t("a file '")
+                        .file(part_name)
+                        .t("' is in the way"),
                 ));
             }
             Err(e) => {
@@ -1202,7 +1214,7 @@ impl Run<'_> {
                     code: ErrorCode::E122,
                     message: "the phone did not keep the file date QFO set; the next files \
                               are written a few seconds apart instead"
-                        .to_string(),
+                        .into(),
                 });
                 Ok(())
             }
@@ -1456,7 +1468,10 @@ impl Run<'_> {
         if self.fs.exists(&part).unwrap_or(false) {
             return Err(QfoError::new(
                 ErrorCode::E112,
-                format!("a temporary file '{name}{PART_SUFFIX}' is in the way"),
+                Msg::new()
+                    .t("a temporary file '")
+                    .file(format!("{name}{PART_SUFFIX}"))
+                    .t("' is in the way"),
             ));
         }
         let mut f = self

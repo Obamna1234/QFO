@@ -1301,14 +1301,13 @@ fn earlier_transfer_files_can_be_replaced() {
         p2.earlier_files,
         vec!["001 - a.wav", "002 - b.wav", "003 - c.wav"]
     );
-    assert!(p2
-        .issues
-        .iter()
-        .any(|i| i.code == ErrorCode::E117 && i.message.starts_with("3 file(s) from an earlier")));
-    assert!(p2
-        .issues
-        .iter()
-        .any(|i| i.code == ErrorCode::E117 && i.message.starts_with("1 other numbered")));
+    assert!(p2.issues.iter().any(|i| i.code == ErrorCode::E117
+        && i.message
+            .to_string()
+            .starts_with("3 file(s) from an earlier")));
+    assert!(p2.issues.iter().any(
+        |i| i.code == ErrorCode::E117 && i.message.to_string().starts_with("1 other numbered")
+    ));
 
     let (_, r) = run(&q2, true);
     assert_eq!(r.copied, 2);
@@ -1762,9 +1761,29 @@ fn missing_source_stops_cleanly() {
         &StdFs,
     )
     .unwrap();
-    assert!(p
+    let missing = p
         .errors()
-        .any(|i| i.code == ErrorCode::E101 && i.index == Some(1)));
+        .find(|i| i.code == ErrorCode::E101 && i.index == Some(1))
+        .unwrap();
+    let name = q.tracks()[1].file_name();
+    assert_name_is_typed(&missing.message, &name);
+}
+
+/// `name` appears in `m` only as a typed file name (finding S0).
+fn assert_name_is_typed(m: &qfo_core::Msg, name: &str) {
+    use qfo_core::Detail;
+    assert!(m
+        .parts()
+        .iter()
+        .any(|p| matches!(p, Detail::File(f) if f == name)));
+    for p in m.parts() {
+        let t: &str = match p {
+            Detail::Lit(t) => t,
+            Detail::System(t) => t,
+            _ => continue,
+        };
+        assert!(!t.contains(name), "{name} in {t:?}");
+    }
 }
 
 #[test]
@@ -1921,7 +1940,13 @@ fn fat32_rejects_files_of_4_gib() {
         free_bytes: Some(u64::MAX),
     });
     let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
-    assert!(p.errors().any(|i| i.code == ErrorCode::E105));
+    let e105 = p.errors().find(|i| i.code == ErrorCode::E105).unwrap();
+    // The name is a typed field, never part of QFO's words (finding S0).
+    assert_eq!(
+        e105.message.to_string(),
+        "'huge.wav' is larger than 4 GB, which FAT32 cannot store"
+    );
+    assert_name_is_typed(&e105.message, "huge.wav");
     po.fs_override.as_mut().unwrap().kind = FsKind::ExFat;
     let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
     assert!(!p.errors().any(|i| i.code == ErrorCode::E105));

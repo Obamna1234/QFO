@@ -35,6 +35,6 @@ pub mod tags;
 pub mod transfer;
 pub mod verify;
 
-pub use error::{ErrorCode, QfoError};
+pub use error::{Detail, ErrorCode, Msg, QfoError};
 pub use naming::{numbered_prefix, sanitize_name};
 pub use plan::OrderMethod;
