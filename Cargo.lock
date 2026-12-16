@@ -2281,6 +2281,11 @@ dependencies = [
 [[package]]
 name = "qfo-devices"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "qfo-log"
