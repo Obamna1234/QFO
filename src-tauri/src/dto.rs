@@ -1,0 +1,209 @@
+//! What crosses the bridge to the interface. Rows carry display text only;
+//! the interface refers to tracks and volumes by id and never sends paths.
+
+use qfo_core::plan::{OrderMethod, Severity};
+use qfo_core::sort::SortBy;
+use qfo_core::transfer::ConflictPolicy;
+use qfo_core::QfoError;
+use qfo_devices::VolumeKind;
+use serde::{Deserialize, Serialize};
+
+/// An error shown to the user: a short code, a message and a fix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CmdError {
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+impl CmdError {
+    pub fn new(code: &str, message: impl Into<String>, fix: impl Into<String>) -> Self {
+        CmdError {
+            code: code.to_string(),
+            message: message.into(),
+            fix: fix.into(),
+        }
+    }
+
+    /// A path the user did not choose.
+    pub fn not_granted() -> Self {
+        CmdError::new(
+            "QFO-E107",
+            "QFO only uses files and folders you chose, and this one was not chosen",
+            "Add it with Add files or Add folder, or drop it onto the window.",
+        )
+    }
+
+    pub fn no_destination() -> Self {
+        CmdError::new(
+            "QFO-E116",
+            "no destination folder is chosen",
+            "Choose where to send the music first.",
+        )
+    }
+}
+
+impl From<QfoError> for CmdError {
+    fn from(e: QfoError) -> Self {
+        CmdError {
+            code: e.code.to_string(),
+            message: e.message,
+            fix: e.fix.to_string(),
+        }
+    }
+}
+
+/// One queue row, for display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Row {
+    pub id: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub disc: Option<u32>,
+    pub track: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub size: u64,
+    pub file: String,
+    /// The name of the drive the file is on.
+    pub source: Option<String>,
+    pub source_kind: Option<VolumeKind>,
+}
+
+/// The queue's order and totals (rows are fetched by id, once).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct QueueState {
+    pub name: String,
+    pub order: Vec<u64>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub total_bytes: u64,
+    pub total_ms: u64,
+}
+
+/// The result of adding files or folders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AddResult {
+    pub state: QueueState,
+    pub added: usize,
+    /// Paths that were not added (links outside, unreadable, not audio...).
+    pub skipped: usize,
+}
+
+/// How a volume is used right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Ready,
+    Source,
+    Destination,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VolumeDto {
+    pub id: String,
+    pub name: String,
+    pub kind: VolumeKind,
+    pub fs: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DestinationDto {
+    pub volume_id: Option<String>,
+    /// The drive's name, or the folder's own name if no drive matched.
+    pub volume_name: String,
+    pub volume_kind: Option<VolumeKind>,
+    /// The folder inside the drive, '/'-separated ("Music/Road Trip").
+    pub folder: String,
+}
+
+/// What the user chose in the transfer dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferRequest {
+    pub method: OrderMethod,
+    pub playlist: bool,
+    pub verify: bool,
+    pub conflict: ConflictPolicy,
+    pub replace_earlier: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IssueDto {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub fix: String,
+}
+
+/// The preflight check, for the transfer dialog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanSummary {
+    pub tracks: usize,
+    pub total_bytes: u64,
+    pub destination: DestinationDto,
+    pub fs_name: String,
+    pub fat32: bool,
+    pub free_bytes: Option<u64>,
+    pub fits: bool,
+    /// Files of 4 GB or more (FAT32 only).
+    pub too_large: usize,
+    pub earlier_files: usize,
+    pub recommended: OrderMethod,
+    pub playlist_name: Option<String>,
+    /// The first planned names, as examples.
+    pub examples: Vec<String>,
+    /// Seconds between file times on this destination.
+    pub step_secs: u64,
+    pub blocked: bool,
+    pub issues: Vec<IssueDto>,
+}
+
+/// Sort key choice from the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortKey {
+    Auto,
+    Title,
+    Artist,
+    FileName,
+}
+
+impl From<SortKey> for SortBy {
+    fn from(k: SortKey) -> Self {
+        match k {
+            SortKey::Auto => SortBy::Auto,
+            SortKey::Title => SortBy::Title,
+            SortKey::Artist => SortBy::Artist,
+            SortKey::FileName => SortBy::FileName,
+        }
+    }
+}
+
+/// The end of a transfer run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransferEnd {
+    /// "finished", "failed" or "cancelled".
+    pub outcome: &'static str,
+    pub error: Option<CmdError>,
+    pub copied: usize,
+    pub skipped: usize,
+    pub bytes: u64,
+    pub verify: Option<VerifyDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifyDto {
+    pub ok: bool,
+    pub checked: usize,
+    pub hashes_matched: usize,
+    pub problems: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransferStatus {
+    pub running: bool,
+    pub paused: bool,
+}

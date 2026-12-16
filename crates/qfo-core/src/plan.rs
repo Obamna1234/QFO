@@ -6,7 +6,7 @@
 use crate::audio::{has_audio_extension, sniff_reader};
 use crate::destfs::DestFs;
 use crate::error::{ErrorCode, QfoError};
-use crate::fsinfo::{self, FsInfo};
+use crate::fsinfo::{self, FsInfo, FsKind};
 use crate::manifest::Manifest;
 use crate::naming::{
     clean_line, fold_key, names_clash, numbered_prefix, sanitize_name_with_limit, with_counter,
@@ -52,6 +52,14 @@ impl OrderMethod {
             _ => None,
         }
     }
+}
+
+/// The order method QFO suggests for a destination. Numbered names plus
+/// ordered dates works whichever way a player sorts (by name or by date),
+/// and costs nothing extra on any file system, so it is the suggestion for
+/// every plain drive. Phones (milestone 4) may differ.
+pub fn recommended_method(_kind: FsKind) -> OrderMethod {
+    OrderMethod::Both
 }
 
 /// How bad a preflight issue is.

@@ -1,0 +1,711 @@
+//! The app's state and operations, without any Tauri types so it can be
+//! tested directly. Everything here is a thin layer over `qfo-core` and
+//! `qfo-devices`: it holds the queue, the user-granted paths, the volumes
+//! and the destination, checks every path against the grants, and turns
+//! core results into the data the interface shows.
+
+use crate::dto::*;
+use crate::grants::Grants;
+use qfo_core::destfs::StdFs;
+use qfo_core::events::{Event, EventSink};
+use qfo_core::fsinfo::FsKind;
+use qfo_core::journal::Journal;
+use qfo_core::plan::{plan, recommended_method, Plan, PlanOptions};
+use qfo_core::queue::{NewTrack, Queue, TrackId};
+use qfo_core::scan::{scan, ScanOptions};
+use qfo_core::sort::SortOptions;
+use qfo_core::transfer::{TransferControl, TransferEngine, TransferOptions};
+use qfo_core::verify::verify_destination;
+use qfo_core::ErrorCode;
+use qfo_devices::{volume_for, Volume};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Sends a named event with a JSON payload to the interface.
+pub type Emit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+pub const EV_QUEUE: &str = "qfo://queue";
+pub const EV_VOLUMES: &str = "qfo://volumes";
+pub const EV_TRANSFER: &str = "qfo://transfer";
+pub const EV_TRANSFER_END: &str = "qfo://transfer-end";
+pub const EV_DROP: &str = "qfo://drop";
+
+/// The most rows sent in one call.
+pub const MAX_ROWS_PER_CALL: usize = 250_000;
+/// The least time between two progress events sent to the interface.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+struct Inner {
+    queue: Queue,
+    name: String,
+    grants: Grants,
+    volumes: Vec<Volume>,
+    dest: Option<PathBuf>,
+    last_request: Option<TransferRequest>,
+}
+
+/// The app. Shared between commands and background threads.
+pub struct App {
+    inner: Mutex<Inner>,
+    emit: Emit,
+    journal_dir: PathBuf,
+    engine: TransferEngine,
+    busy: AtomicBool,
+    control: Mutex<Option<Arc<TransferControl>>>,
+}
+
+fn to_value<T: Serialize>(v: &T) -> serde_json::Value {
+    serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
+}
+
+fn row(t: &qfo_core::queue::Track, volumes: &[Volume]) -> Row {
+    let file = t.file_name();
+    let tg = &t.tags;
+    let vol = volume_for(&t.path, volumes);
+    Row {
+        id: t.id.0,
+        title: tg.title.clone().unwrap_or_else(|| {
+            Path::new(&file)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file.clone())
+        }),
+        artist: tg
+            .artist
+            .clone()
+            .or_else(|| tg.album_artist.clone())
+            .unwrap_or_default(),
+        album: tg.album.clone().unwrap_or_default(),
+        disc: tg.disc,
+        track: tg.track,
+        duration_ms: tg.duration_ms,
+        size: t.size,
+        file,
+        source: vol.map(|v| v.name.clone()),
+        source_kind: vol.map(|v| v.kind),
+    }
+}
+
+/// The folder inside its volume, '/'-separated, for display.
+fn destination_dto(dest: &Path, volumes: &[Volume]) -> DestinationDto {
+    let vol = volume_for(dest, volumes);
+    let rel = vol.and_then(|v| dest.strip_prefix(&v.mount).ok()).map(|r| {
+        r.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    });
+    match (vol, rel) {
+        (Some(v), Some(rel)) => DestinationDto {
+            volume_id: Some(v.id.clone()),
+            volume_name: v.name.clone(),
+            volume_kind: Some(v.kind),
+            folder: rel,
+        },
+        _ => DestinationDto {
+            volume_id: None,
+            volume_name: dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dest.to_string_lossy().into_owned()),
+            volume_kind: None,
+            folder: String::new(),
+        },
+    }
+}
+
+impl App {
+    pub fn new(journal_dir: PathBuf, emit: Emit) -> Self {
+        App {
+            inner: Mutex::new(Inner {
+                queue: Queue::new(),
+                name: "New queue".to_string(),
+                grants: Grants::new(),
+                volumes: Vec::new(),
+                dest: None,
+                last_request: None,
+            }),
+            emit,
+            journal_dir,
+            engine: TransferEngine::new(),
+            busy: AtomicBool::new(false),
+            control: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic while holding the lock must not stop the app for good.
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn state_of(inner: &Inner) -> QueueState {
+        let tracks = inner.queue.tracks();
+        QueueState {
+            name: inner.name.clone(),
+            order: tracks.iter().map(|t| t.id.0).collect(),
+            can_undo: inner.queue.can_undo(),
+            can_redo: inner.queue.can_redo(),
+            total_bytes: tracks.iter().map(|t| t.size).sum(),
+            total_ms: tracks.iter().filter_map(|t| t.tags.duration_ms).sum(),
+        }
+    }
+
+    // ------------------------------------------------------------ queue
+
+    pub fn queue_state(&self) -> QueueState {
+        Self::state_of(&self.lock())
+    }
+
+    /// Display rows for these ids (unknown ids are left out).
+    pub fn rows(&self, ids: &[u64]) -> Vec<Row> {
+        let inner = self.lock();
+        let wanted: HashSet<u64> = ids.iter().take(MAX_ROWS_PER_CALL).copied().collect();
+        inner
+            .queue
+            .tracks()
+            .iter()
+            .filter(|t| wanted.contains(&t.id.0))
+            .map(|t| row(t, &inner.volumes))
+            .collect()
+    }
+
+    fn ids(ids: &[u64]) -> Vec<TrackId> {
+        ids.iter().map(|&i| TrackId(i)).collect()
+    }
+
+    pub fn move_items(&self, ids: &[u64], to: usize) -> QueueState {
+        let mut inner = self.lock();
+        inner.queue.move_items(&Self::ids(ids), to);
+        Self::state_of(&inner)
+    }
+
+    pub fn remove(&self, ids: &[u64]) -> QueueState {
+        let mut inner = self.lock();
+        inner.queue.remove(&Self::ids(ids));
+        Self::state_of(&inner)
+    }
+
+    pub fn undo(&self) -> QueueState {
+        let mut inner = self.lock();
+        inner.queue.undo();
+        Self::state_of(&inner)
+    }
+
+    pub fn redo(&self) -> QueueState {
+        let mut inner = self.lock();
+        inner.queue.redo();
+        Self::state_of(&inner)
+    }
+
+    pub fn sort(&self, key: SortKey, ignore_the: bool) -> QueueState {
+        let mut inner = self.lock();
+        inner.queue.sort(SortOptions {
+            by: key.into(),
+            ignore_the,
+        });
+        Self::state_of(&inner)
+    }
+
+    pub fn search(&self, query: &str) -> Vec<u64> {
+        self.lock()
+            .queue
+            .search(query)
+            .iter()
+            .map(|i| i.0)
+            .collect()
+    }
+
+    // ------------------------------------------------- user-chosen paths
+
+    /// Records paths the user chose in a dialog or dropped on the window.
+    pub fn grant(&self, paths: &[PathBuf]) {
+        let mut inner = self.lock();
+        for p in paths {
+            inner.grants.grant(p);
+        }
+    }
+
+    /// Adds files and folders to the end of the queue. Every path must have
+    /// been granted (chosen by the user); otherwise nothing is added.
+    pub fn add_paths(&self, paths: &[PathBuf]) -> Result<AddResult, CmdError> {
+        {
+            let inner = self.lock();
+            if paths.is_empty() || paths.iter().any(|p| !inner.grants.allows(p)) {
+                return Err(CmdError::not_granted());
+            }
+        }
+        // Scan without holding the lock: big folders take a while.
+        let report = scan(paths, &ScanOptions::default(), &qfo_core::events::NullSink);
+        let mut inner = self.lock();
+        let added = report.files.len();
+        inner
+            .queue
+            .push(report.files.into_iter().map(NewTrack::from).collect());
+        let state = Self::state_of(&inner);
+        Ok(AddResult {
+            state,
+            added,
+            skipped: report.issues.len(),
+        })
+    }
+
+    /// Grants and adds paths from a drag and drop onto the window, then
+    /// tells the interface.
+    pub fn add_dropped(&self, paths: &[PathBuf]) {
+        self.grant(paths);
+        (self.emit)(EV_DROP, serde_json::json!({ "state": "busy" }));
+        match self.add_paths(paths) {
+            Ok(r) => {
+                (self.emit)(EV_QUEUE, to_value(&r.state));
+                (self.emit)(
+                    EV_DROP,
+                    serde_json::json!({ "state": "done", "added": r.added, "skipped": r.skipped }),
+                );
+                self.emit_volumes();
+            }
+            Err(e) => (self.emit)(EV_DROP, serde_json::json!({ "state": "error", "error": e })),
+        }
+    }
+
+    /// Saves the queue to a file the user chose in a save dialog.
+    pub fn save_queue(&self, path: &Path) -> Result<QueueState, CmdError> {
+        let mut inner = self.lock();
+        if !inner.grants.allows(path) {
+            return Err(CmdError::not_granted());
+        }
+        inner.queue.save(path).map_err(|e| {
+            CmdError::new(
+                "QFO-E199",
+                format!("cannot save the queue: {e}"),
+                ErrorCode::E199.suggested_fix(),
+            )
+        })?;
+        if let Some(stem) = path.file_stem() {
+            inner.name = stem.to_string_lossy().into_owned();
+        }
+        Ok(Self::state_of(&inner))
+    }
+
+    /// Opens a queue file the user chose. Exactly the files it lists become
+    /// granted (the user chose this list of files earlier).
+    pub fn load_queue(&self, path: &Path) -> Result<QueueState, CmdError> {
+        if !self.lock().grants.allows(path) {
+            return Err(CmdError::not_granted());
+        }
+        let q = Queue::load(path)?;
+        let mut inner = self.lock();
+        inner.grants.clear_files();
+        inner.grants.grant_file(path);
+        for t in q.tracks() {
+            inner.grants.grant_file(&t.path);
+        }
+        inner.queue = q;
+        inner.name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Queue".to_string());
+        let state = Self::state_of(&inner);
+        drop(inner);
+        self.emit_volumes();
+        Ok(state)
+    }
+
+    // ------------------------------------------------------- volumes
+
+    pub fn set_volumes(&self, volumes: Vec<Volume>) {
+        self.lock().volumes = volumes;
+        self.emit_volumes();
+    }
+
+    fn emit_volumes(&self) {
+        (self.emit)(EV_VOLUMES, to_value(&self.volumes()));
+    }
+
+    /// The volumes with their current role.
+    pub fn volumes(&self) -> Vec<VolumeDto> {
+        let inner = self.lock();
+        let dest_id = inner
+            .dest
+            .as_ref()
+            .and_then(|d| volume_for(d, &inner.volumes))
+            .map(|v| v.id.clone());
+        let mut sources: HashSet<&str> = HashSet::new();
+        for t in inner.queue.tracks() {
+            if let Some(v) = volume_for(&t.path, &inner.volumes) {
+                sources.insert(v.id.as_str());
+            }
+        }
+        inner
+            .volumes
+            .iter()
+            .map(|v| VolumeDto {
+                id: v.id.clone(),
+                name: v.name.clone(),
+                kind: v.kind,
+                fs: v.fs.clone(),
+                total_bytes: v.total_bytes,
+                free_bytes: v.free_bytes,
+                role: if dest_id.as_deref() == Some(v.id.as_str()) {
+                    Role::Destination
+                } else if sources.contains(v.id.as_str()) {
+                    Role::Source
+                } else {
+                    Role::Ready
+                },
+            })
+            .collect()
+    }
+
+    /// Where a dialog should start for this volume (not a grant).
+    pub fn volume_start_dir(&self, id: &str) -> Option<PathBuf> {
+        let inner = self.lock();
+        let v = inner.volumes.iter().find(|v| v.id == id)?;
+        if v.id == "home" {
+            let music = v.mount.join("Music");
+            if music.is_dir() {
+                return Some(music);
+            }
+        }
+        Some(v.mount.clone())
+    }
+
+    // ---------------------------------------------------- destination
+
+    /// Sets the destination to a folder the user chose.
+    pub fn set_destination(&self, dir: &Path) -> Result<DestinationDto, CmdError> {
+        let mut inner = self.lock();
+        if !inner.grants.allows(dir) || !dir.is_dir() {
+            return Err(CmdError::not_granted());
+        }
+        inner.dest = Some(dir.to_path_buf());
+        let d = destination_dto(dir, &inner.volumes);
+        drop(inner);
+        self.emit_volumes();
+        Ok(d)
+    }
+
+    pub fn destination(&self) -> Option<DestinationDto> {
+        let inner = self.lock();
+        inner
+            .dest
+            .as_ref()
+            .map(|d| destination_dto(d, &inner.volumes))
+    }
+
+    // ---------------------------------------------------------- plan
+
+    /// Plans with the current queue and destination, after checking every
+    /// path is one the user chose.
+    fn make_plan(&self, req: &TransferRequest) -> Result<(Plan, DestinationDto), CmdError> {
+        let (tracks, dest, dest_dto) = {
+            let inner = self.lock();
+            let dest = inner.dest.clone().ok_or_else(CmdError::no_destination)?;
+            if !inner.grants.allows(&dest) {
+                return Err(CmdError::not_granted());
+            }
+            if inner.queue.is_empty() {
+                return Err(CmdError::new(
+                    "QFO-E115",
+                    "the queue is empty",
+                    "Add some music first.",
+                ));
+            }
+            if inner
+                .queue
+                .tracks()
+                .iter()
+                .any(|t| !inner.grants.allows(&t.path))
+            {
+                return Err(CmdError::not_granted());
+            }
+            let dto = destination_dto(&dest, &inner.volumes);
+            (inner.queue.tracks().to_vec(), dest, dto)
+        };
+        let mut po = PlanOptions::new(req.method);
+        po.journal_dir = Some(self.journal_dir.clone());
+        if req.playlist {
+            po.playlist = Some(playlist_name(&dest));
+        }
+        Ok((plan(&tracks, &dest, &po, &StdFs)?, dest_dto))
+    }
+
+    pub fn plan(&self, req: &TransferRequest) -> Result<PlanSummary, CmdError> {
+        let (p, destination) = self.make_plan(req)?;
+        let fat32 = p.fs.kind == FsKind::Fat32;
+        let limit = p.fs.kind.max_file_size();
+        let too_large = limit
+            .map(|l| p.files.iter().filter(|f| f.size > l).count())
+            .unwrap_or(0);
+        let fits =
+            p.fs.free_bytes
+                .map(|f| f >= p.total_bytes.saturating_add(p.margin_bytes))
+                .unwrap_or(true);
+        Ok(PlanSummary {
+            tracks: p.files.len(),
+            total_bytes: p.total_bytes,
+            destination,
+            fs_name: p.fs.name.clone(),
+            fat32,
+            free_bytes: p.fs.free_bytes,
+            fits,
+            too_large,
+            earlier_files: p.earlier_files.len(),
+            recommended: recommended_method(p.fs.kind),
+            playlist_name: p.playlist_name.clone(),
+            examples: p
+                .files
+                .iter()
+                .take(2)
+                .map(|f| f.dest_name.clone())
+                .collect(),
+            step_secs: p.time_step().as_secs(),
+            blocked: p.is_blocked(),
+            issues: p
+                .issues
+                .iter()
+                .map(|i| IssueDto {
+                    severity: i.severity,
+                    code: i.code.to_string(),
+                    message: i.message.clone(),
+                    fix: i.code.suggested_fix().to_string(),
+                })
+                .collect(),
+        })
+    }
+
+    // ------------------------------------------------------ transfer
+
+    pub fn status(&self) -> TransferStatus {
+        let control = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        TransferStatus {
+            running: self.busy.load(Ordering::SeqCst) || self.engine.is_running(),
+            paused: control.as_ref().is_some_and(|c| c.is_paused()),
+        }
+    }
+
+    /// Starts (or resumes, if a journal matches) a transfer in a background
+    /// thread. Progress goes out as [`EV_TRANSFER`] events and the end as
+    /// one [`EV_TRANSFER_END`] event.
+    pub fn start(self: &Arc<Self>, req: TransferRequest) -> Result<(), CmdError> {
+        // Two quick clicks must not start two runs (the engine would refuse
+        // the second, but the interface would see it fail).
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(already_running());
+        }
+        let guard = Busy(&self.busy);
+        let (p, _) = self.make_plan(&req)?;
+        if p.is_blocked() {
+            let first = p
+                .errors()
+                .next()
+                .map(|i| i.message.clone())
+                .unwrap_or_default();
+            return Err(CmdError::new(
+                "QFO-E115",
+                format!("the destination check found problems: {first}"),
+                ErrorCode::E115.suggested_fix(),
+            ));
+        }
+        self.lock().last_request = Some(req);
+        let control = TransferControl::new();
+        *self.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&control));
+        let me = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("qfo-transfer".into())
+            .spawn(move || {
+                let _busy = Busy(&me.busy);
+                me.run(p, req, control)
+            })
+            .map_err(|e| {
+                CmdError::new(
+                    "QFO-E199",
+                    format!("cannot start the transfer: {e}"),
+                    ErrorCode::E199.suggested_fix(),
+                )
+            })?;
+        // The thread owns the flag now.
+        std::mem::forget(guard);
+        Ok(())
+    }
+
+    /// Starts again with the last request (after a disconnect, a full disk
+    /// or a cancel). The journal makes it continue where it stopped.
+    pub fn resume_after_stop(self: &Arc<Self>) -> Result<(), CmdError> {
+        let req = self.lock().last_request.ok_or_else(|| {
+            CmdError::new(
+                "QFO-E111",
+                "there is no transfer to resume",
+                "Start a transfer first.",
+            )
+        })?;
+        self.start(req)
+    }
+
+    fn run(&self, p: Plan, req: TransferRequest, control: Arc<TransferControl>) {
+        let mut o = TransferOptions::new(self.journal_dir.clone());
+        o.conflict = req.conflict;
+        o.verify = req.verify;
+        o.replace_earlier = req.replace_earlier && req.verify;
+        let emit = Arc::clone(&self.emit);
+        let last = Mutex::new(None::<Instant>);
+        let sink = move |e: Event| {
+            if let Event::Progress {
+                file_bytes,
+                file_size,
+                ..
+            } = &e
+            {
+                let mut l = last.lock().unwrap_or_else(|p| p.into_inner());
+                let now = Instant::now();
+                let due = l.is_none_or(|t| now.duration_since(t) >= PROGRESS_EVERY);
+                if !due && file_bytes < file_size {
+                    return;
+                }
+                *l = Some(now);
+            }
+            emit(EV_TRANSFER, to_value(&e));
+        };
+        let sink: &dyn EventSink = &sink;
+        let result = self.engine.run(&p, &StdFs, &o, &control, sink);
+        let end = match result {
+            Ok(report) => {
+                let verify = req.verify.then(|| {
+                    (self.emit)(
+                        EV_TRANSFER,
+                        serde_json::json!({ "event": "read_back_started" }),
+                    );
+                    let v = verify_destination(&report.journal, &StdFs);
+                    VerifyDto {
+                        ok: v.ok(),
+                        checked: v.checked,
+                        hashes_matched: v.hashes_matched,
+                        problems: v.problems.len(),
+                    }
+                });
+                TransferEnd {
+                    outcome: "finished",
+                    error: None,
+                    copied: report.copied,
+                    skipped: report.skipped,
+                    bytes: report.bytes_copied,
+                    verify,
+                }
+            }
+            Err(e) => TransferEnd {
+                outcome: if e.code == ErrorCode::E111 {
+                    "cancelled"
+                } else {
+                    "failed"
+                },
+                error: Some(e.into()),
+                copied: 0,
+                skipped: 0,
+                bytes: 0,
+                verify: None,
+            },
+        };
+        (self.emit)(EV_TRANSFER_END, to_value(&end));
+        // Free space changed.
+        self.set_volumes(qfo_devices::list_volumes());
+    }
+
+    pub fn pause(&self) {
+        if let Some(c) = self
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            c.pause();
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Some(c) = self
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            c.resume();
+        }
+    }
+
+    pub fn cancel(&self) {
+        if let Some(c) = self
+            .control
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            c.cancel();
+        }
+    }
+
+    /// Reads the destination back and checks contents and order against
+    /// the last transfer's journal.
+    pub fn verify(&self) -> Result<VerifyDto, CmdError> {
+        let dest = {
+            let inner = self.lock();
+            let d = inner.dest.clone().ok_or_else(CmdError::no_destination)?;
+            if !inner.grants.allows(&d) {
+                return Err(CmdError::not_granted());
+            }
+            d
+        };
+        let canonical = std::fs::canonicalize(&dest).map_err(|_| {
+            CmdError::new(
+                "QFO-E116",
+                "the destination is not connected",
+                ErrorCode::E116.suggested_fix(),
+            )
+        })?;
+        let journal = Journal::load_for(&self.journal_dir, &canonical)?.ok_or_else(|| {
+            CmdError::new(
+                "QFO-E113",
+                "no transfer to this folder was found",
+                "Transfer to this folder first.",
+            )
+        })?;
+        let v = verify_destination(&journal, &StdFs);
+        Ok(VerifyDto {
+            ok: v.ok(),
+            checked: v.checked,
+            hashes_matched: v.hashes_matched,
+            problems: v.problems.len(),
+        })
+    }
+}
+
+/// The playlist name: the destination folder's name.
+fn playlist_name(dest: &Path) -> String {
+    dest.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "QFO playlist".to_string())
+}
+
+fn already_running() -> CmdError {
+    CmdError::new(
+        "QFO-E110",
+        "a transfer is already running",
+        ErrorCode::E110.suggested_fix(),
+    )
+}
+
+/// Clears the busy flag when a start fails or a run ends.
+struct Busy<'a>(&'a AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}

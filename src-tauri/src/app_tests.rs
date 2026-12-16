@@ -1,0 +1,294 @@
+//! Tests for the command layer: user-granted paths are enforced, the
+//! interface only uses ids, and a whole transfer runs through the app.
+
+use crate::app::*;
+use crate::dto::*;
+use qfo_core::plan::OrderMethod;
+use qfo_core::transfer::ConflictPolicy;
+use qfo_devices::{Volume, VolumeKind};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MP3: &[u8] = include_bytes!("../../crates/qfo-core/tests/fixtures/tiny.mp3");
+
+type Events = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+fn app(dir: &Path) -> (Arc<App>, Events) {
+    let events: Events = Arc::default();
+    let e = Arc::clone(&events);
+    let emit: Emit = Arc::new(move |name, v| e.lock().unwrap().push((name.to_string(), v)));
+    let journal = dir.join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    (Arc::new(App::new(journal, emit)), events)
+}
+
+fn music(dir: &Path, sub: &str, names: &[&str]) -> PathBuf {
+    let d = dir.join(sub);
+    std::fs::create_dir_all(&d).unwrap();
+    for n in names {
+        std::fs::write(d.join(format!("{n}.mp3")), MP3).unwrap();
+    }
+    d
+}
+
+fn request() -> TransferRequest {
+    TransferRequest {
+        method: OrderMethod::Both,
+        playlist: true,
+        verify: true,
+        conflict: ConflictPolicy::KeepBoth,
+        replace_earlier: false,
+    }
+}
+
+#[test]
+fn paths_the_user_did_not_choose_are_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let chosen = music(t.path(), "chosen", &["a", "b"]);
+    let other = music(t.path(), "other", &["c"]);
+
+    // Nothing granted: the interface cannot add a path by itself.
+    let e = app.add_paths(std::slice::from_ref(&chosen)).unwrap_err();
+    assert_eq!(e.code, "QFO-E107");
+    assert!(app.queue_state().order.is_empty());
+
+    // A folder chosen in a dialog (or dropped) can be added...
+    app.grant(std::slice::from_ref(&chosen));
+    let r = app.add_paths(std::slice::from_ref(&chosen)).unwrap();
+    assert_eq!(r.added, 2);
+    // ...but not its sibling, its parent, or a way out of it with "..".
+    for p in [
+        other.clone(),
+        t.path().to_path_buf(),
+        chosen.join("../other"),
+        PathBuf::from("relative/a.mp3"),
+    ] {
+        assert_eq!(
+            app.add_paths(std::slice::from_ref(&p)).unwrap_err().code,
+            "QFO-E107",
+            "{}",
+            p.display()
+        );
+    }
+    // A mix of granted and not granted adds nothing.
+    assert!(app.add_paths(&[chosen.clone(), other.clone()]).is_err());
+    assert_eq!(app.queue_state().order.len(), 2);
+
+    // The destination must be chosen too.
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    assert_eq!(app.set_destination(&dest).unwrap_err().code, "QFO-E107");
+    assert_eq!(app.plan(&request()).unwrap_err().code, "QFO-E116");
+    app.grant(std::slice::from_ref(&dest));
+    app.set_destination(&dest).unwrap();
+    assert!(app.plan(&request()).is_ok());
+
+    // Saving and opening queue files also needs a chosen path.
+    let qf = t.path().join("q.qfo.json");
+    assert_eq!(app.save_queue(&qf).unwrap_err().code, "QFO-E107");
+    assert_eq!(app.load_queue(&qf).unwrap_err().code, "QFO-E107");
+}
+
+#[test]
+fn an_opened_queue_grants_exactly_the_files_it_lists() {
+    let t = tempfile::tempdir().unwrap();
+    let src = music(t.path(), "src", &["a", "b"]);
+    let qf = t.path().join("saved.qfo.json");
+    {
+        let (app, _) = app(t.path());
+        app.grant(&[src.join("a.mp3"), qf.clone()]);
+        app.add_paths(&[src.join("a.mp3")]).unwrap();
+        let s = app.save_queue(&qf).unwrap();
+        assert_eq!(s.name, "saved.qfo");
+    }
+    let (app, _) = app(t.path());
+    app.grant(std::slice::from_ref(&qf));
+    let s = app.load_queue(&qf).unwrap();
+    assert_eq!(s.order.len(), 1);
+    // The listed file is usable; its neighbour is not.
+    assert_eq!(
+        app.add_paths(&[src.join("b.mp3")]).unwrap_err().code,
+        "QFO-E107"
+    );
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(std::slice::from_ref(&dest));
+    app.set_destination(&dest).unwrap();
+    let p = app.plan(&request()).unwrap();
+    assert_eq!(p.tracks, 1);
+}
+
+#[test]
+fn the_interface_works_with_ids_only() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let src = music(t.path(), "src", &["a", "b", "c", "d"]);
+    app.grant(std::slice::from_ref(&src));
+    let s = app.add_paths(std::slice::from_ref(&src)).unwrap().state;
+    let ids = s.order.clone();
+    assert_eq!(ids.len(), 4);
+    let rows = app.rows(&ids);
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| !r.title.is_empty() && r.size > 0));
+
+    // Unknown ids change nothing and return nothing.
+    assert_eq!(app.move_items(&[999_999], 0).order, ids);
+    assert_eq!(app.remove(&[999_999]).order, ids);
+    assert!(app.rows(&[999_999]).is_empty());
+
+    // Multi-move: the last two to the front, as a block; then undo/redo.
+    let moved = app.move_items(&[ids[2], ids[3]], 0);
+    assert_eq!(moved.order, vec![ids[2], ids[3], ids[0], ids[1]]);
+    assert!(moved.can_undo && !moved.can_redo);
+    assert_eq!(app.undo().order, ids);
+    assert_eq!(app.redo().order, moved.order);
+    let removed = app.remove(&[ids[0]]);
+    assert_eq!(removed.order.len(), 3);
+    assert_eq!(app.undo().order.len(), 4);
+
+    // Sorting by file name puts a, b, c, d back in order.
+    assert_eq!(app.sort(SortKey::FileName, false).order, ids);
+    // Search returns ids.
+    let file_b = app.rows(&[ids[1]])[0].file.clone();
+    assert_eq!(app.search(&file_b), vec![ids[1]]);
+    assert_eq!(app.search("").len(), 4);
+}
+
+#[test]
+fn volumes_get_roles_from_the_queue_and_the_destination() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, events) = app(t.path());
+    let usb = t.path().join("usb");
+    let src = music(&usb, "Music", &["a"]);
+    let phone = t.path().join("drive");
+    let dest = phone.join("Music/Road Trip");
+    std::fs::create_dir_all(&dest).unwrap();
+    let vol = |id: &str, mount: &Path, kind| Volume {
+        id: id.into(),
+        name: id.to_uppercase(),
+        mount: mount.to_path_buf(),
+        fs: "exfat".into(),
+        total_bytes: 100,
+        free_bytes: 50,
+        kind,
+    };
+    app.set_volumes(vec![
+        vol("usb", &usb, VolumeKind::Removable),
+        vol("drive", &phone, VolumeKind::Removable),
+        vol("spare", &t.path().join("spare"), VolumeKind::Internal),
+    ]);
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(&[src]).unwrap();
+    let d = app.set_destination(&dest).unwrap();
+    assert_eq!(d.volume_name, "DRIVE");
+    assert_eq!(d.folder, "Music/Road Trip");
+    let roles: Vec<(String, Role)> = app.volumes().into_iter().map(|v| (v.id, v.role)).collect();
+    assert_eq!(
+        roles,
+        vec![
+            ("usb".into(), Role::Source),
+            ("drive".into(), Role::Destination),
+            ("spare".into(), Role::Ready)
+        ]
+    );
+    let row = &app.rows(&app.queue_state().order)[0];
+    assert_eq!(row.source.as_deref(), Some("USB"));
+    // A dialog can start on a drive by id; unknown ids give nothing.
+    assert_eq!(app.volume_start_dir("usb"), Some(usb));
+    assert_eq!(app.volume_start_dir("nope"), None);
+    assert!(events.lock().unwrap().iter().any(|(n, _)| n == EV_VOLUMES));
+}
+
+#[test]
+fn a_dropped_folder_is_granted_and_added() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, events) = app(t.path());
+    let src = music(t.path(), "dropped", &["a", "b", "c"]);
+    app.add_dropped(&[src]);
+    assert_eq!(app.queue_state().order.len(), 3);
+    let ev = events.lock().unwrap();
+    assert!(ev
+        .iter()
+        .any(|(n, v)| n == EV_QUEUE && v["order"].as_array().unwrap().len() == 3));
+    assert!(ev
+        .iter()
+        .any(|(n, v)| n == EV_DROP && v["state"] == "done" && v["added"] == 3));
+}
+
+#[test]
+fn a_transfer_runs_end_to_end_and_verifies() {
+    let t = tempfile::tempdir().unwrap();
+    let events: Events = Arc::default();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let e = Arc::clone(&events);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v.clone());
+        }
+        e.lock().unwrap().push((name.to_string(), v));
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["one", "two", "three"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(&[src]).unwrap();
+    app.sort(SortKey::FileName, false);
+    app.set_destination(&dest).unwrap();
+
+    let plan = app.plan(&request()).unwrap();
+    assert!(!plan.blocked && plan.fits);
+    assert_eq!(plan.recommended, OrderMethod::Both);
+    assert_eq!(plan.examples.len(), 2);
+    assert!(plan.examples[0].ends_with("one.mp3"), "{:?}", plan.examples);
+
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 3);
+    assert_eq!(end["verify"]["ok"], true);
+    let mut names: Vec<String> = std::fs::read_dir(&dest)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 4, "{names:?}"); // three tracks and the playlist
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(n, v)| n == EV_TRANSFER && v["event"] == "file_done"));
+    // Wait for the run to finish its bookkeeping, then verify again.
+    for _ in 0..200 {
+        if !app.status().running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.status().running);
+    assert!(app.verify().unwrap().ok);
+    // Resume after a finished run simply finds nothing left to copy.
+    app.resume_after_stop().unwrap();
+    let again = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_ne!(again["outcome"], "failed", "{again}");
+}
+
+#[test]
+fn a_blocked_or_empty_plan_does_not_start() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(std::slice::from_ref(&dest));
+    app.set_destination(&dest).unwrap();
+    assert_eq!(app.start(request()).unwrap_err().code, "QFO-E115");
+    assert!(!app.status().running, "a failed start clears the busy flag");
+    // Nothing to resume yet.
+    assert_eq!(app.resume_after_stop().unwrap_err().code, "QFO-E111");
+}
