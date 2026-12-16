@@ -340,6 +340,12 @@ fn resume_after_disconnect() {
     let j = Journal::load(&jdir).unwrap().unwrap();
     assert_eq!(j.first_unfinished(), Some(3));
     assert_eq!(j.entries[3].status, EntryStatus::InProgress);
+    // N4: verifying the unfinished transfer checks the 3 files copied but
+    // is not ok, and says how many are still to come.
+    let v = verify_destination(&j, &StdFs);
+    assert_eq!(v.checked, 3);
+    assert!(!v.ok());
+    assert_eq!(v.problems, vec![VerifyProblem::Unfinished { pending: 3 }]);
 
     // "Plug it back in" and run the same plan again: it resumes at file 4,
     // removes only its own partial file, and finishes.

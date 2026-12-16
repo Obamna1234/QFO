@@ -40,6 +40,11 @@ pub enum VerifyProblem {
     TimeOrder {
         index: usize,
     },
+    /// The transfer has not finished: `pending` files are not copied yet
+    /// (finding N4). Only the files already copied were checked.
+    Unfinished {
+        pending: usize,
+    },
     /// The destination folder could not be listed.
     CannotList {
         message: String,
@@ -72,8 +77,20 @@ fn first_out_of_order<K: Ord>(keys: &[K]) -> Option<usize> {
 /// (b) for numbered prefixes, name order (byte order, case-insensitive order
 ///     and natural order) equals queue order; for timestamps, modification
 ///     times rise strictly in queue order.
+///
+/// A journal of a transfer that has not finished is never "ok": the report
+/// then has an [`VerifyProblem::Unfinished`] problem with the number of
+/// files not copied yet.
 pub fn verify_destination(journal: &Journal, fs: &dyn DestFs) -> VerifyReport {
     let mut report = VerifyReport::default();
+    let pending = journal
+        .entries
+        .iter()
+        .filter(|e| !matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+        .count();
+    if !journal.completed || pending > 0 {
+        report.problems.push(VerifyProblem::Unfinished { pending });
+    }
     let listing = match fs.list(&journal.dest_dir) {
         Ok(l) => l,
         Err(e) => {

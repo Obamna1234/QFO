@@ -9,7 +9,7 @@ use qfo_core::queue::{NewTrack, Queue};
 use qfo_core::scan::{scan, ScanOptions};
 use qfo_core::sort::{SortBy, SortOptions};
 use qfo_core::transfer::{ConflictPolicy, TransferControl, TransferEngine, TransferOptions};
-use qfo_core::verify::verify_destination;
+use qfo_core::verify::{verify_destination, VerifyProblem};
 use qfo_core::QfoError;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -285,7 +285,14 @@ fn cmd_verify(a: &Args) -> Result<Output, Failure> {
         report.checked, report.hashes_matched
     );
     for p in &report.problems {
-        text.push_str(&format!("  ! {}\n", shown(&format!("{p:?}"))));
+        let line = match p {
+            VerifyProblem::Unfinished { pending } => format!(
+                "the transfer has not finished: {pending} file(s) not copied yet \
+                 (resume the transfer, then verify again)"
+            ),
+            other => format!("{other:?}"),
+        };
+        text.push_str(&format!("  ! {}\n", shown(&line)));
     }
     if report.ok() {
         text.push_str("OK: contents and order match\n");

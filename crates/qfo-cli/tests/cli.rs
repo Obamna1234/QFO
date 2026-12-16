@@ -117,6 +117,26 @@ fn full_pipeline() {
     let o = qfo(&["verify", "--journal-dir", s(&journal), "--json"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(!json(&o)["problems"].as_array().unwrap().is_empty());
+
+    // N4: the journal of an unfinished transfer (nothing copied yet) is
+    // never "OK", even though no copied file has a problem.
+    let jfile = fs::read_dir(&journal)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json") && !s(p).contains("manifest"))
+        .unwrap();
+    let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&jfile).unwrap()).unwrap();
+    j["completed"] = false.into();
+    for e in j["entries"].as_array_mut().unwrap() {
+        e["status"] = "pending".into();
+    }
+    fs::write(&jfile, serde_json::to_vec(&j).unwrap()).unwrap();
+    let o = qfo(&["verify", "--journal-dir", s(&journal)]);
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(!text.contains("OK"), "{text}");
+    assert!(text.contains("3 file(s) not copied yet"), "{text}");
+    assert!(text.contains("0 file(s) checked"), "{text}");
 }
 
 #[test]
