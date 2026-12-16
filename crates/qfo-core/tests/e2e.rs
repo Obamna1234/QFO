@@ -1333,6 +1333,111 @@ fn names_that_clash_on_ntfs_get_distinct_names() {
     assert_eq!(p.files[1].dest_name, "λόγοσ (2).wav");
 }
 
+/// R-L12: a stop between renaming a file into place and saving the journal
+/// (the journal still says "in progress") does not copy that file again:
+/// the file in place is hashed against the source and accepted.
+#[test]
+fn stop_between_rename_and_journal_save() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    // Rewind the journal to the moment after the rename of file 2.
+    let mut j = Journal::load_for(&jdir, &p.dest_dir).unwrap().unwrap();
+    j.completed = false;
+    let e = &mut j.entries[1];
+    e.status = EntryStatus::InProgress;
+    e.part_name = Some(format!("{}.qfo-part", p.files[1].dest_name));
+    e.hash = None;
+    j.save(&jdir).unwrap();
+    let before = dir_names(&dest);
+
+    let sink = VecSink::new();
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &opts(&jdir), &TransferControl::default(), &sink)
+        .unwrap();
+    assert_eq!(r.resumed_from, 1);
+    assert_eq!(r.copied, 3);
+    assert_eq!(dir_names(&dest), before, "nothing copied twice");
+    let ev = sink.events();
+    assert!(!ev
+        .iter()
+        .any(|e| matches!(e, Event::FileStarted { index: 1, .. })));
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        Event::FileDone {
+            index: 1,
+            verified: true,
+            ..
+        }
+    )));
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+}
+
+/// R-L12: after a stopped transfer, the queue changes. The old journal no
+/// longer matches: its partial file is cleaned up, its finished files are
+/// recorded as earlier QFO files (R-M4), and the new plan runs from the
+/// start without mixing in the old numbering.
+#[test]
+fn resume_after_the_queue_changed() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let mut po = PlanOptions::new(OrderMethod::NumberedPrefix);
+    po.journal_dir = Some(jdir.clone());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    let size = p.files[0].size;
+    let faulty = FaultyFs::new(Faults {
+        disconnect_after_bytes: Some(size * 2 + size / 2),
+        ..Faults::default()
+    });
+    let mut o = opts(&jdir);
+    o.chunk_size = 4096;
+    let err = TransferEngine::new()
+        .run(&p, &faulty, &o, &TransferControl::default(), &NullSink)
+        .unwrap_err();
+    assert_eq!(err.file_index, Some(2));
+    assert_eq!(part_files(&dest).len(), 1);
+
+    // The user removes the first track and moves the last to the front.
+    let mut q2 = q.clone();
+    let ids = q2.ids();
+    q2.remove(&[ids[0]]);
+    q2.move_items(&[ids[3]], 0);
+    let p2 = plan(q2.tracks(), &dest, &po, &StdFs).unwrap();
+    assert_ne!(p.id(), p2.id());
+    o.replace_earlier = true;
+    let r = TransferEngine::new()
+        .run(&p2, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.resumed_from, 0);
+    assert_eq!(r.copied, 3);
+    assert!(part_files(&dest).is_empty());
+    // Only the new set, in the new numbering, is left.
+    let names: Vec<String> = r.files.iter().map(|f| f.name.clone()).collect();
+    assert_eq!(dir_names(&dest), names);
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();
