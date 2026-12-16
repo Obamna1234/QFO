@@ -1224,6 +1224,87 @@ fn resume_recopies_files_removed_since() {
     assert_eq!(fs::metadata(&f3).unwrap().len(), len / 2);
 }
 
+/// A destination like Windows FAT: times are stored in local time, converted
+/// with the UTC offset in force when they are set. Here the offset moves
+/// back one hour (daylight saving time ends) after the first file.
+struct DstFat {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl qfo_core::destfs::DestFs for DstFat {
+    fn create_new(&self, p: &Path) -> std::io::Result<Box<dyn qfo_core::destfs::DestFile>> {
+        StdFs.create_new(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        StdFs.open_read(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        StdFs.rename(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.remove_file(p)
+    }
+    fn exists(&self, p: &Path) -> std::io::Result<bool> {
+        StdFs.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        StdFs.is_dir(p)
+    }
+    fn sync_dir(&self, d: &Path) -> std::io::Result<()> {
+        StdFs.sync_dir(d)
+    }
+    fn set_times(&self, p: &Path, t: &qfo_core::destfs::Times) -> std::io::Result<()> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let shift = if n == 0 { 0 } else { 3600 };
+        let s = |x: SystemTime| x - Duration::from_secs(shift);
+        StdFs.set_times(
+            p,
+            &qfo_core::destfs::Times {
+                modified: s(t.modified),
+                accessed: s(t.accessed),
+                created: t.created.map(s),
+            },
+        )
+    }
+    fn list(&self, d: &Path) -> std::io::Result<Vec<qfo_core::destfs::ListedFile>> {
+        StdFs.list(d)
+    }
+    fn free_bytes(&self, d: &Path) -> std::io::Result<u64> {
+        StdFs.free_bytes(d)
+    }
+}
+
+/// R-L10: a daylight-saving change during a transfer to FAT cannot break
+/// the time order: a final pass sets every time again with one offset.
+#[test]
+fn dst_change_during_a_fat_transfer_keeps_the_order() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut po = PlanOptions::new(OrderMethod::SequentialTimestamps);
+    po.fs_override = Some(FsInfo {
+        kind: FsKind::Fat32,
+        name: "vfat".into(),
+        free_bytes: None,
+    });
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    let fat = DstFat {
+        calls: Default::default(),
+    };
+    let r = TransferEngine::new()
+        .run(
+            &p,
+            &fat,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.ok(), "{:?}", v.problems);
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();

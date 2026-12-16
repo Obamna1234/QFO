@@ -16,6 +16,7 @@
 use crate::destfs::{DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
+use crate::fsinfo::FsKind;
 use crate::journal::{EntryStatus, Journal, JournalLock};
 use crate::manifest::Manifest;
 use crate::naming::{fold_key, with_counter};
@@ -523,6 +524,35 @@ impl Run<'_> {
                     }
                     self.save(&journal)?;
                     return Err(e);
+                }
+            }
+        }
+
+        // FAT stores local time. Windows converts with the UTC offset in
+        // force when each time is set, so if daylight saving time starts or
+        // ends during a transfer, later files shift by an hour against
+        // earlier ones (and can sort before them). One final pass sets every
+        // time again with the same offset (finding R-L10).
+        if plan.method.sets_times() && matches!(plan.fs.kind, FsKind::Fat32 | FsKind::Other) {
+            for (i, e) in journal.entries.iter().enumerate() {
+                if !matches!(e.status, EntryStatus::Done | EntryStatus::Skipped) {
+                    continue;
+                }
+                let Some(name) = e.final_name.as_deref() else {
+                    continue;
+                };
+                let t = timestamp_for(base, i, step);
+                let times = Times {
+                    modified: t,
+                    accessed: t,
+                    created: Some(t),
+                };
+                let res = self.fs.set_times(&plan.dest_dir.join(name), &times);
+                // A skipped file that refuses new times was reported already.
+                if e.status == EntryStatus::Done {
+                    res.map_err(|e| {
+                        dest_error(&e, self.fs, &plan.dest_dir, "setting the file time").at(i)
+                    })?;
                 }
             }
         }
