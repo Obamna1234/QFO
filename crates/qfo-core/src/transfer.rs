@@ -836,6 +836,19 @@ impl Run<'_> {
         let dest = &plan.dest_dir;
         let limit = plan.name_limit();
         let in_place = !self.caps.rename;
+        if crate::plan::same_phone(
+            &pf.source,
+            crate::phonepath::PhonePath::parse(dest)
+                .map(|p| p.device)
+                .as_deref(),
+        ) {
+            // Never attempted: the file being sent would hold the phone's
+            // only connection while its source is read from it (R-H1).
+            return Err(QfoError::new(
+                ErrorCode::E109,
+                "the file is on the phone it would be copied to",
+            ));
+        }
 
         // The source is opened once, read-only, without following links or
         // blocking on FIFOs, and must be the file that was scanned (M2).

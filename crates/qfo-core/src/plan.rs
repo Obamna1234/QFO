@@ -271,6 +271,14 @@ fn path_too_long(dir: &Path, name: &str) -> Option<(Severity, usize)> {
     }
 }
 
+/// Whether `path` is a file on the phone whose device key is `device`.
+pub fn same_phone(path: &Path, device: Option<&str>) -> bool {
+    match (crate::phonepath::PhonePath::parse(path), device) {
+        (Some(p), Some(d)) => p.device == d,
+        _ => false,
+    }
+}
+
 /// Plans copying `tracks` (in this order, from this computer's drives)
 /// into `dest_dir`.
 pub fn plan(
@@ -356,6 +364,7 @@ pub fn plan_from(
     let mut total_bytes: u64 = 0;
     let mut renamed_for_safety = 0usize;
     let mut existing: Vec<String> = Vec::new();
+    let dest_phone = crate::phonepath::PhonePath::parse(&dest_dir).map(|p| p.device);
 
     for (i, t) in tracks.iter().enumerate() {
         let original = t.file_name();
@@ -470,6 +479,20 @@ pub fn plan_from(
                 Some(i),
                 format!("'{original}' would be copied onto itself"),
             ));
+        }
+        if dest_phone.is_some() && same_phone(&t.path, dest_phone.as_deref()) {
+            // MTP has one connection per phone: a file being sent holds
+            // it, so the phone cannot be read at the same time (R-H1).
+            let mut it = issue(
+                Severity::Error,
+                ErrorCode::E109,
+                Some(i),
+                format!("'{original}' is on the phone it would be copied to"),
+            );
+            it.fix = Some(
+                "A phone cannot send and receive a file at the same time. Copy the music to this computer first, then from there to the phone.".into(),
+            );
+            issues.push(it);
         }
         if fs.exists(&target).unwrap_or(false) {
             existing.push(name.clone());

@@ -890,3 +890,85 @@ fn unplugged_or_busy_phones() {
     assert!(devices[0].storages.is_empty());
     assert!(PhoneFs::for_destination(Arc::clone(&m) as Arc<dyn PhoneBackend>, &key).is_err());
 }
+
+/// A file on a phone cannot be copied to the same phone: the file being
+/// sent holds the phone's only connection, so reading its source would
+/// wait for itself (R-H1: ten minutes on a real phone, then zeros). The
+/// plan refuses it, and the engine never tries.
+#[test]
+fn copying_from_a_phone_to_the_same_phone_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (m, key) = phone();
+    m.put(&key, STORAGE, "Download", "a.mp3", &mp3("a", 2000));
+    m.mkdirs(&key, STORAGE, "Music");
+    let other = m.add(qfo_devices::phone::mock::MockSpec {
+        key: qfo_core::phonepath::device_key("Google", "Pixel 8", "OTHER"),
+        ..qfo_devices::phone::mock::MockSpec::galaxy()
+    });
+    m.mkdirs(&other, STORAGE, "Music");
+    let pfs = PhoneFs::new(Arc::clone(&m) as Arc<dyn PhoneBackend>);
+    let report = scan_phone(
+        &pfs,
+        &[folder(&key, &["Download"])],
+        &ScanOptions::default(),
+        &NullSink,
+    );
+    let mut q = Queue::new();
+    q.push(report.files.into_iter().map(NewTrack::from).collect());
+    let src = MixedSource { phone: Some(pfs) };
+    let j = t.path().join("j");
+    let opts = plan_opts(OrderMethod::NumberedPrefix, &j);
+
+    let p = plan_from(
+        &tracks(&q),
+        &folder(&key, &["Music"]),
+        &opts,
+        &src,
+        &dest_fs(&m, &key),
+    )
+    .unwrap();
+    assert!(p.is_blocked());
+    let it = p.issues.iter().find(|i| i.code == ErrorCode::E109).unwrap();
+    assert!(it.fix().contains("computer first"), "{}", it.fix());
+
+    // The engine refuses a blocked plan; and even with the check taken
+    // away, it never starts such a file.
+    let mut forced = p.clone();
+    forced.issues.clear();
+    let started = Instant::now();
+    let e = TransferEngine::new()
+        .run_from(
+            &forced,
+            &src,
+            &dest_fs(&m, &key),
+            &TransferOptions::new(&j),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::E109, "{e:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(m.files(&key, STORAGE, "Music").is_empty());
+
+    // Another phone is fine.
+    let p = plan_from(
+        &tracks(&q),
+        &folder(&other, &["Music"]),
+        &opts,
+        &src,
+        &dest_fs(&m, &other),
+    )
+    .unwrap();
+    assert!(!p.is_blocked(), "{:?}", p.issues);
+    let rep = TransferEngine::new()
+        .run_from(
+            &p,
+            &src,
+            &dest_fs(&m, &other),
+            &TransferOptions::new(t.path().join("j2")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    assert_eq!(rep.copied, 1);
+}
