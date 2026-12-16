@@ -2211,3 +2211,13 @@ fn a_second_set_in_the_same_folder_is_not_reported_as_in_order() {
         .any(|i| i.code == ErrorCode::E117
             && i.message.to_string().starts_with("1 other audio file(s)")));
 }
+
+/// C1-L7: cancelling a paused transfer leaves it not paused.
+#[test]
+fn cancelling_clears_pause() {
+    let c = TransferControl::new();
+    c.pause();
+    assert!(c.is_paused());
+    c.cancel();
+    assert!(c.is_cancelled() && !c.is_paused());
+}

@@ -1582,9 +1582,12 @@ impl App {
 
     pub fn status(&self) -> TransferStatus {
         let control = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        let running = self.busy.load(Ordering::SeqCst) || self.engine.is_running();
         TransferStatus {
-            running: self.busy.load(Ordering::SeqCst) || self.engine.is_running(),
-            paused: control.as_ref().is_some_and(|c| c.is_paused()),
+            running,
+            // Only a running transfer is paused (C1-L7: not one cancelled
+            // or ended while paused).
+            paused: running && control.as_ref().is_some_and(|c| c.is_paused()),
         }
     }
 

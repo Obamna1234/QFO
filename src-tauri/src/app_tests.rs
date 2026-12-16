@@ -688,6 +688,44 @@ fn rows_carry_no_bidi_controls() {
     assert!(rows.iter().any(|r| r.file == "plainxy.mp3"), "{rows:?}");
 }
 
+/// C1-L7: a transfer cancelled (or ended) while paused is not reported as
+/// paused afterwards.
+#[test]
+fn a_transfer_cancelled_while_paused_is_not_paused() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal, emit));
+    let src = music(t.path(), "src", &["a", "b", "c"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.set_destination(&dest).unwrap();
+    app.start(request()).unwrap();
+    app.pause();
+    app.cancel();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(
+        end["outcome"] == "cancelled" || end["outcome"] == "finished",
+        "{end}"
+    );
+    assert_eq!(
+        app.status(),
+        TransferStatus {
+            running: false,
+            paused: false
+        }
+    );
+}
+
 /// C1-M2: a queued file that is gone blocks the transfer with an error
 /// naming its position; "Remove missing files from the queue" and "Skip
 /// this file" take tracks out (undoably) so the transfer can go on.

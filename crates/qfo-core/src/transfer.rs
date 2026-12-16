@@ -119,8 +119,12 @@ impl TransferControl {
         Arc::new(Self::default())
     }
 
+    /// Cancels; a cancelled transfer is no longer paused (finding C1-L7).
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut p) = self.paused.lock() {
+            *p = false;
+        }
         self.wake.notify_all();
     }
 
