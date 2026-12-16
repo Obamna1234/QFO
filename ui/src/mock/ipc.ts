@@ -31,7 +31,7 @@ const BASE: [string, string, string, number, number, number, string][] = [
 const KIND: Record<string, Row["source_kind"]> = {
   "SANDISK USB": "removable",
   "This computer": "home",
-  "Backup HDD": "removable",
+  "Backup HDD": "external",
 };
 
 const rows = new Map<number, Row>();
@@ -63,7 +63,7 @@ const volumes: Volume[] = [
   { id: "home", name: "This computer", kind: "home", fs: "ext4", total_bytes: 982 * GB, free_bytes: 412 * GB, role: "source" },
   { id: "usb", name: "SANDISK USB", kind: "removable", fs: "exfat", total_bytes: 32 * GB, free_bytes: 11.4 * GB, role: "source" },
   { id: "sd", name: "SD CARD", kind: "removable", fs: "vfat", total_bytes: 64 * GB, free_bytes: 51.2 * GB, role: "destination" },
-  { id: "hdd", name: "Backup HDD", kind: "removable", fs: "ntfs", total_bytes: 2000 * GB, free_bytes: 1200 * GB, role: "source" },
+  { id: "hdd", name: "Backup HDD", kind: "external", fs: "ntfs", total_bytes: 2000 * GB, free_bytes: 1200 * GB, role: "source" },
 ];
 let destination: Destination | null =
   scene === "empty" ? null : { volume_id: "sd", volume_name: "SD CARD", volume_kind: "removable", folder: "Music/Road Trip" };

@@ -10,8 +10,27 @@ const HDD_BYTES = 500e9;
 export function volumeIcon(kind: VolumeKind | null, total = 0): IconName {
   if (kind === "home") return "laptop";
   if (kind === "internal" || total >= HDD_BYTES) return "hdd";
-  if (kind === "removable") return "usb";
+  if (kind === "removable" || kind === "external") return "usb";
   return "folder";
+}
+
+/** Plugged in over USB or a card reader (for time estimates), as far as QFO knows. */
+export function isPlugged(kind: VolumeKind | null): boolean {
+  return kind === "removable" || kind === "external";
+}
+
+/** What the drive is, in words: never "removable" without the system saying so. */
+export function kindLabel(kind: VolumeKind): string {
+  switch (kind) {
+    case "home":
+      return "This computer";
+    case "internal":
+      return "Internal drive";
+    case "removable":
+      return "Removable drive";
+    case "external":
+      return "External drive";
+  }
 }
 
 /** "Local disk · 412 GB free", "32 GB exFAT · 11.4 GB free". */

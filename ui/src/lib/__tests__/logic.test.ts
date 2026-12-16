@@ -12,7 +12,7 @@ import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
 import { bytes, discTrack, eta, playTime, playlistFile, splitPrefix, trackTime, transferSeconds } from "../format";
 import { isActive, timeLeftText, transferTitle } from "../transfer";
-import { fsLabel, usedPercent, volumeIcon, volumeMeta } from "../devices";
+import { fsLabel, isPlugged, kindLabel, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
 const ROW = 40;
@@ -278,5 +278,17 @@ describe("transfer wording (Q7)", () => {
     expect(timeLeftText("running", 30)).toBe("About 30 s");
     expect(timeLeftText("paused", 30)).toBe("Paused");
     expect(isActive("paused")).toBe(true);
+  });
+});
+
+describe("drive kinds (R10)", () => {
+  it("calls a drive removable only when the system says so", () => {
+    expect(kindLabel("external")).toBe("External drive");
+    expect(kindLabel("external")).not.toMatch(/removable/i);
+    expect(kindLabel("removable")).toBe("Removable drive");
+    expect(volumeIcon("external", 32e9)).toBe("usb");
+    expect(volumeIcon("external", 2e12)).toBe("hdd");
+    expect(isPlugged("external") && isPlugged("removable")).toBe(true);
+    expect(isPlugged("home") || isPlugged("internal") || isPlugged(null)).toBe(false);
   });
 });

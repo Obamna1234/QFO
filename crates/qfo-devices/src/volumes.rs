@@ -21,8 +21,14 @@ pub enum VolumeKind {
     Home,
     /// Another fixed disk inside the computer.
     Internal,
-    /// A USB stick, SD card or external drive.
+    /// A USB stick, SD card or external drive the system reports as
+    /// removable.
     Removable,
+    /// A drive mounted where the system puts plugged-in drives (`/Volumes`
+    /// on macOS, `/media` and `/run/media` on Linux) that the system does
+    /// not report as removable, or that QFO cannot ask about: shown as an
+    /// external drive, without claiming it can be unplugged (finding R10).
+    External,
 }
 
 /// One mounted volume.
@@ -90,6 +96,18 @@ pub fn xdg_music_dir(user_dirs: &str, home: &Path) -> Option<PathBuf> {
     (p != home && p.is_absolute()).then_some(p)
 }
 
+/// The kind of a Linux mount: removable only if the block device says so;
+/// other drives under the desktop's mount folders are external.
+pub fn linux_kind(removable: bool, mount_point: &Path) -> VolumeKind {
+    if removable {
+        VolumeKind::Removable
+    } else if mount_point.starts_with("/media") || mount_point.starts_with("/run/media") {
+        VolumeKind::External
+    } else {
+        VolumeKind::Internal
+    }
+}
+
 /// Lists the mounted plain drives, home volume first.
 pub fn list_volumes() -> Vec<Volume> {
     let mut v = platform::list();
@@ -105,7 +123,8 @@ fn rank(k: VolumeKind) -> u8 {
     match k {
         VolumeKind::Home => 0,
         VolumeKind::Removable => 1,
-        VolumeKind::Internal => 2,
+        VolumeKind::External => 2,
+        VolumeKind::Internal => 3,
     }
 }
 
@@ -368,14 +387,7 @@ mod platform {
                 fs: m.fs_type.clone(),
                 total_bytes: total,
                 free_bytes: free,
-                kind: if removable(&m.dev)
-                    || m.mount_point.starts_with("/media")
-                    || m.mount_point.starts_with("/run/media")
-                {
-                    VolumeKind::Removable
-                } else {
-                    VolumeKind::Internal
-                },
+                kind: linux_kind(removable(&m.dev), &m.mount_point),
                 mount: m.mount_point,
             });
         }
@@ -461,7 +473,8 @@ mod platform {
                 fs: s.fs,
                 total_bytes: total,
                 free_bytes: free,
-                kind: VolumeKind::Removable,
+                // Nothing here tells a USB stick from a disk in a dock.
+                kind: VolumeKind::External,
                 mount: p,
             });
         }
@@ -648,6 +661,32 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+
+    /// R10: only a device that says it is removable is called removable.
+    #[test]
+    fn kinds_claim_removable_only_with_proof() {
+        assert_eq!(linux_kind(true, Path::new("/mnt/x")), VolumeKind::Removable);
+        assert_eq!(
+            linux_kind(true, Path::new("/media/a/SD")),
+            VolumeKind::Removable
+        );
+        assert_eq!(
+            linux_kind(false, Path::new("/media/a/Disk")),
+            VolumeKind::External
+        );
+        assert_eq!(
+            linux_kind(false, Path::new("/run/media/a/Disk")),
+            VolumeKind::External
+        );
+        assert_eq!(
+            linux_kind(false, Path::new("/mnt/data")),
+            VolumeKind::Internal
+        );
+        assert_eq!(
+            linux_kind(false, Path::new("/mediafiles")),
+            VolumeKind::Internal
+        );
+    }
 
     /// R4: "Browse music" starts in the user's own Music folder, also when
     /// it is renamed (another language) or moved.

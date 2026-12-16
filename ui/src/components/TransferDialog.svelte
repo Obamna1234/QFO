@@ -4,7 +4,7 @@
   import { app } from "../lib/state.svelte";
   import { api, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
   import { bytes, clock, eta, plural, playlistFile, splitPrefix, transferSeconds } from "../lib/format";
-  import { volumeIcon } from "../lib/devices";
+  import { isPlugged, volumeIcon } from "../lib/devices";
 
   let { onClose }: { onClose: () => void } = $props();
 
@@ -151,7 +151,7 @@
   const canStart = $derived(!!plan && !plan.blocked && plan.fits && !planning && !starting);
   const estimate = $derived.by(() => {
     if (!plan) return "";
-    const removable = plan.destination.volume_kind === "removable";
+    const removable = isPlugged(plan.destination.volume_kind);
     const left = plan.resume ? 1 - plan.resume.done / Math.max(1, plan.resume.total) : 1;
     const secs = transferSeconds(plan.total_bytes, plan.tracks, removable, verify) * left;
     return `${eta(secs)} ${removable ? "over USB" : "on this computer"}`;

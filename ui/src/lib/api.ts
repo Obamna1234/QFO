@@ -5,7 +5,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type VolumeKind = "home" | "internal" | "removable";
+/** "external": a drive in /Volumes or /media not known to be removable (finding R10). */
+export type VolumeKind = "home" | "internal" | "removable" | "external";
 export type Role = "ready" | "source" | "destination";
 export type OrderMethod = "numbered_prefix" | "sequential_timestamps" | "both";
 export type Conflict = "skip" | "keep_both" | "replace";

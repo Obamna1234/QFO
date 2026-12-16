@@ -2,7 +2,7 @@
   import Icon from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import { app, type SettingsSection } from "../lib/state.svelte";
-  import { roleLabel, usedPercent, volumeIcon, volumeMeta } from "../lib/devices";
+  import { kindLabel, roleLabel, usedPercent, volumeIcon, volumeMeta } from "../lib/devices";
   import type { IconName } from "../lib/icons";
 
   const VERSION = "0.1.0";
@@ -77,7 +77,7 @@
     <ul class="devices" aria-labelledby="devices-label">
       {#each app.volumes as v (v.id)}
         <li class="device" class:dest={v.role === "destination"}>
-          <div class="dicon"><Icon name={volumeIcon(v.kind, v.total_bytes)} /></div>
+          <div class="dicon" role="img" title={kindLabel(v.kind)} aria-label={kindLabel(v.kind)}><Icon name={volumeIcon(v.kind, v.total_bytes)} /></div>
           <div class="dtext">
             <div class="dname">
               <span class="nm">{v.name}</span>
