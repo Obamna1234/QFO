@@ -121,3 +121,34 @@ pub fn watch_close_requests<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
             }
         });
 }
+
+/// Hands the WebDriver's WebView2 settings to the WebView2 API (Windows).
+///
+/// msedgedriver opens the webview's debugging port through the
+/// `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` environment variable, but
+/// WebView2 Runtime 150 and later ignore that variable in an elevated
+/// process, and GitHub's Windows runners run everything as administrator:
+/// the port never opened and no WebDriver session could start
+/// ("DevToolsActivePort file doesn't exist"; tauri-apps/wry#1782). Arguments
+/// given through the API are still honoured, so a test build passes them on
+/// itself. Release builds never have this (see the top of this file).
+#[cfg(windows)]
+pub fn pass_webdriver_args(config: &mut tauri::Config) {
+    if dir().is_none() {
+        return;
+    }
+    let extra = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    let folder = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").map(PathBuf::from);
+    eprintln!("QFO: WebDriver settings for WebView2: arguments {extra:?}, data folder {folder:?}");
+    if extra.trim().is_empty() {
+        return;
+    }
+    // wry's own defaults, which giving any arguments replaces.
+    const WRY_DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+    for w in &mut config.app.windows {
+        w.additional_browser_args = Some(format!("{WRY_DEFAULT} {extra}"));
+        if let Some(f) = &folder {
+            w.data_directory = Some(f.clone());
+        }
+    }
+}

@@ -83,6 +83,10 @@ fn main() {
             .with_local_offset(qfo_devices::phone::local_offset_secs),
     );
     qfo_log::install_panic_hook(Arc::clone(&log));
+    #[allow(unused_mut)]
+    let mut context = tauri::generate_context!();
+    #[cfg(all(feature = "e2e-hooks", windows))]
+    e2e_hooks::pass_webdriver_args(context.config_mut());
     let builder = tauri::Builder::default();
     // macOS: WKWebView's content process stopped (finding C1-M3; Linux and
     // Windows are watched in `setup`, see webcrash.rs).
@@ -226,7 +230,7 @@ fn main() {
             commands::log_clear,
             commands::log_set_debug,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building QFO")
         .run(|handle, event| {
             // Quitting from the menu or the dock (Cmd+Q) does not close the
