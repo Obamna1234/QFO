@@ -229,30 +229,41 @@ fn to_value<T: Serialize>(v: &T) -> serde_json::Value {
     serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
 }
 
+/// The longest text shown in one cell of a row.
+const ROW_TEXT_MAX: usize = 500;
+
+/// Display text: one line, without bidirectional controls or zero-width
+/// characters, which could make a tag or a name read differently from what
+/// it is (`\u{202E}gnp.exe` showing as "exe.png", finding C1-L6).
+fn shown(s: &str) -> String {
+    clean_line(s, ROW_TEXT_MAX)
+}
+
 fn row(t: &qfo_core::queue::Track, volumes: &[Volume]) -> Row {
     let file = t.file_name();
     let tg = &t.tags;
     let vol = volume_for(&t.path, volumes);
     Row {
         id: t.id.0,
-        title: tg.title.clone().unwrap_or_else(|| {
+        title: shown(&tg.title.clone().unwrap_or_else(|| {
             Path::new(&file)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| file.clone())
-        }),
-        artist: tg
-            .artist
-            .clone()
-            .or_else(|| tg.album_artist.clone())
-            .unwrap_or_default(),
-        album: tg.album.clone().unwrap_or_default(),
+        })),
+        artist: shown(
+            tg.artist
+                .as_deref()
+                .or(tg.album_artist.as_deref())
+                .unwrap_or_default(),
+        ),
+        album: shown(tg.album.as_deref().unwrap_or_default()),
         disc: tg.disc,
         track: tg.track,
         duration_ms: tg.duration_ms,
         size: t.size,
-        file,
-        source: vol.map(|v| v.name.clone()),
+        file: shown(&file),
+        source: vol.map(|v| shown(&v.name)),
         source_kind: vol.map(|v| v.kind),
     }
 }

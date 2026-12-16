@@ -659,6 +659,35 @@ fn a_queued_file_swapped_for_a_link_is_named() {
     assert!(app.plan(&request()).is_ok());
 }
 
+/// C1-L6: names and tags reach the interface without bidirectional
+/// controls ("\u{202E}gnp.exe" must not show as "exe.png").
+#[test]
+fn rows_carry_no_bidi_controls() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let src = music(
+        t.path(),
+        "src",
+        &["\u{202E}gnp.exe", "plain\u{2066}x\u{200B}y"],
+    );
+    app.grant(std::slice::from_ref(&src));
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    let rows = app.rows(&app.queue_state().order);
+    assert_eq!(rows.len(), 2);
+    for r in &rows {
+        for text in [&r.title, &r.artist, &r.album, &r.file] {
+            assert!(
+                !text.chars().any(
+                    |c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}')
+                ),
+                "{text:?}"
+            );
+        }
+    }
+    assert!(rows.iter().any(|r| r.file == "gnp.exe.mp3"), "{rows:?}");
+    assert!(rows.iter().any(|r| r.file == "plainxy.mp3"), "{rows:?}");
+}
+
 /// C1-M2: a queued file that is gone blocks the transfer with an error
 /// naming its position; "Remove missing files from the queue" and "Skip
 /// this file" take tracks out (undoably) so the transfer can go on.
