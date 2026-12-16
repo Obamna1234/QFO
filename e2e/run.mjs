@@ -675,12 +675,12 @@ if (cfg.only.includes("journey")) {
       const shown = await d.exec(`
         const t = document.querySelector("#page-title")?.textContent ?? "";
         const b = [...document.querySelectorAll("button")].find((x) => /Add folder/.test(x.textContent + (x.getAttribute("aria-label") ?? "")) && x.getBoundingClientRect().width > 0);
-        if (b && !b.disabled) b.click();
-        return { title: t, clicked: !!(b && !b.disabled) };`);
+        return { title: t, ready: !!(b && !b.disabled) };`);
       if (/Restoring/.test(shown.title)) sawRestoring = true;
-      if (/Welcome/.test(shown.title) && !shown.clicked) throw new Error("an empty Welcome page was shown while the queue was being restored");
-      return shown.clicked;
+      if (/Welcome/.test(shown.title) && !shown.ready) throw new Error("an empty Welcome page was shown while the queue was being restored");
+      return shown.ready;
     }, { ms: 60_000, what: "Add folder to be clickable" });
+    await click("Add folder");
     const q = await until(async () => {
       const s = await queue();
       return s.order.length === saved.order.length + 3 && s;
