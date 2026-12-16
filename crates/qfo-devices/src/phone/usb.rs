@@ -15,15 +15,18 @@
 //! id must match, and every dataset size is capped.
 //!
 //! A file being sent holds the session (other requests wait). If sending
-//! is abandoned part way, the rest of the announced size is sent as zeros
-//! (so the phone and QFO stay in step), then the file is deleted.
+//! is abandoned part way, or a request times out, the transaction is
+//! cancelled the way the still-image class defines it (Cancel Request,
+//! GetDeviceStatus until the phone is ready, both bulk pipes reset); an
+//! abandoned file is then deleted. A phone that cannot cancel is let go
+//! and opened afresh on the next device scan.
 
 use super::ptp::{self, Response};
 use super::{
     is_apple_mobile, is_mtp_interface, local_offset_secs, not_connected, ObjectId, ObjectInfo,
     PhoneBackend, PhoneCaps, PhoneInfo, PhoneState, StorageInfo, Upload,
 };
-use nusb::transfer::{Bulk, Direction, In, Out};
+use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, Direction, In, Out, Recipient};
 use nusb::MaybeFuture;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -40,6 +43,10 @@ const MAX_OBJECTS: usize = 500_000;
 /// The largest piece read at once.
 const MAX_READ: usize = 1024 * 1024;
 const TRANSFER_SIZE: usize = 256 * 1024;
+/// How long a class request on the control pipe may take.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long QFO waits for a phone to finish cancelling.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
 fn usb_err(e: io::Error) -> io::Error {
     match e.kind() {
@@ -108,6 +115,13 @@ pub(crate) trait Transport: Send {
     fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()>;
     /// How long one read or write may wait.
     fn set_timeout(&mut self, t: Duration);
+    /// A class request with data to the interface (Cancel: 0x64).
+    fn control_out(&mut self, request: u8, data: &[u8]) -> io::Result<()>;
+    /// A class request reading from the interface (GetDeviceStatus: 0x67).
+    fn control_in(&mut self, request: u8, len: u16) -> io::Result<Vec<u8>>;
+    /// Drops every pending transfer and what was read but not used, and
+    /// clears a halt on both bulk pipes.
+    fn reset_pipes(&mut self) -> io::Result<()>;
 }
 
 /// The real transport: a claimed interface, through `nusb`.
@@ -166,6 +180,16 @@ impl NusbTransport {
     fn writer(&mut self) -> io::Result<&mut nusb::io::EndpointWrite<Bulk>> {
         self.writer.as_mut().ok_or_else(not_connected)
     }
+
+    fn class_request(&self, request: u8) -> (ControlType, Recipient, u8, u16, u16) {
+        (
+            ControlType::Class,
+            Recipient::Interface,
+            request,
+            0,
+            u16::from(self.interface.interface_number()),
+        )
+    }
 }
 
 impl Transport for NusbTransport {
@@ -198,6 +222,64 @@ impl Transport for NusbTransport {
         if let Some(w) = self.writer.as_mut() {
             w.set_write_timeout(t);
         }
+    }
+
+    fn control_out(&mut self, request: u8, data: &[u8]) -> io::Result<()> {
+        let (control_type, recipient, request, value, index) = self.class_request(request);
+        self.interface
+            .control_out(
+                ControlOut {
+                    control_type,
+                    recipient,
+                    request,
+                    value,
+                    index,
+                    data,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .wait()
+            .map_err(|e| usb_err(io::Error::from(e)))
+    }
+
+    fn control_in(&mut self, request: u8, len: u16) -> io::Result<Vec<u8>> {
+        let (control_type, recipient, request, value, index) = self.class_request(request);
+        self.interface
+            .control_in(
+                ControlIn {
+                    control_type,
+                    recipient,
+                    request,
+                    value,
+                    index,
+                    length: len,
+                },
+                CONTROL_TIMEOUT,
+            )
+            .wait()
+            .map_err(|e| usb_err(io::Error::from(e)))
+    }
+
+    fn reset_pipes(&mut self) -> io::Result<()> {
+        let mut result = Ok(());
+        if let Some(r) = self.reader.take() {
+            let mut ep = r.into_inner();
+            ep.cancel_all();
+            while ep.pending() > 0 && ep.wait_next_complete(CONTROL_TIMEOUT).is_some() {}
+            if let Err(e) = ep.clear_halt().wait() {
+                result = Err(usb_err(io::Error::from(e)));
+            }
+        }
+        if let Some(w) = self.writer.take() {
+            let mut ep = w.into_inner();
+            ep.cancel_all();
+            while ep.pending() > 0 && ep.wait_next_complete(CONTROL_TIMEOUT).is_some() {}
+            if let Err(e) = ep.clear_halt().wait() {
+                result = Err(usb_err(io::Error::from(e)));
+            }
+        }
+        self.open_pipes()?;
+        result
     }
 }
 
@@ -233,6 +315,9 @@ impl Session {
     fn open(io: Box<dyn Transport>, limits: Limits) -> io::Result<Session> {
         let mut s = Session { io, transaction: 0 };
         s.io.set_timeout(limits.io_timeout);
+        // A clean start: whatever an earlier session left in the pipes
+        // (say, after a timeout) is dropped.
+        let _ = s.io.reset_pipes();
         let r = s.transact(ptp::OP_OPEN_SESSION, &[1], None, 0)?.0;
         match r.code {
             ptp::RC_OK => {}
@@ -245,6 +330,37 @@ impl Session {
             code => return Err(response_error(code)),
         }
         Ok(s)
+    }
+
+    /// Cancels transaction `tid` the way the still-image class defines it:
+    /// a Cancel Request on the control pipe, then GetDeviceStatus until the
+    /// phone says it is ready, then both bulk pipes are reset (R-M1).
+    fn cancel(&mut self, tid: u32) -> io::Result<()> {
+        self.io
+            .control_out(ptp::USB_CANCEL_REQUEST, &ptp::cancel_request(tid))?;
+        let until = Instant::now() + CANCEL_WAIT;
+        loop {
+            let st = self.io.control_in(ptp::USB_GET_DEVICE_STATUS, 64)?;
+            match ptp::device_status_code(&st)? {
+                ptp::RC_OK => break,
+                // Still busy cancelling (or says the transaction was
+                // cancelled): ask again.
+                _ if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the phone did not finish cancelling",
+                    ))
+                }
+            }
+        }
+        self.io.reset_pipes()
+    }
+
+    /// After a transaction timed out: cancels it so the session can go on.
+    fn recover(&mut self) -> io::Result<()> {
+        let tid = self.transaction;
+        self.cancel(tid)
     }
 
     fn next_transaction(&mut self) -> u32 {
@@ -436,6 +552,8 @@ impl Conn {
         let mut s = self.checkout()?;
         let r = f(&mut s);
         match &r {
+            // A phone that was only slow: cancelled, it goes on (R-M1).
+            Err(e) if e.kind() == io::ErrorKind::TimedOut && s.recover().is_ok() => self.checkin(s),
             Err(e) if fatal(e) => self.kill(),
             _ => self.checkin(s),
         }
@@ -1073,7 +1191,9 @@ struct UsbUpload {
 
 impl UsbUpload {
     fn fail(&mut self, e: io::Error) -> io::Error {
-        if fatal(&e) {
+        // A timeout keeps the session: dropping the upload cancels the
+        // transaction properly. Anything else ends the connection.
+        if fatal(&e) && e.kind() != io::ErrorKind::TimedOut {
             self.session = None;
             self.conn.kill();
         }
@@ -1122,7 +1242,12 @@ impl Upload for UsbUpload {
                 Err(response_error(r.code))
             }
             Err(e) => {
-                self.conn.kill();
+                if e.kind() == io::ErrorKind::TimedOut && s.cancel(tid).is_ok() {
+                    let _ = s.ok(ptp::OP_DELETE_OBJECT, &[self.handle, 0], None, 0);
+                    self.conn.checkin(s);
+                } else {
+                    self.conn.kill();
+                }
                 Err(e)
             }
         }
@@ -1138,23 +1263,19 @@ impl Drop for UsbUpload {
         let Some(mut s) = self.session.take() else {
             return;
         };
-        // Abandoned part way: finish the announced size with zeros so the
-        // phone and QFO stay in step, then delete the file.
-        let zeros = vec![0u8; 256 * 1024];
-        let mut left = self.left;
-        let mut res = Ok(());
-        while left > 0 && res.is_ok() {
-            let n = (left as usize).min(zeros.len());
-            res = s.io.write(&zeros[..n]);
-            left -= n as u64;
-        }
-        let res = res
-            .and_then(|_| s.io.end_message())
-            .and_then(|_| s.read_response(self.tid))
-            .and_then(|_| s.ok(ptp::OP_DELETE_OBJECT, &[self.handle, 0], None, 0));
-        match res {
-            Err(e) if fatal(&e) => self.conn.kill(),
-            _ => self.conn.checkin(s),
+        // Abandoned part way: the transaction is cancelled (no padding:
+        // the rest of a big file is never sent), then the partial file is
+        // deleted (R-M1). A phone that cannot cancel is let go; it is
+        // opened afresh on the next device scan.
+        match s.cancel(self.tid) {
+            Ok(()) => {
+                let r = s.ok(ptp::OP_DELETE_OBJECT, &[self.handle, 0], None, 0);
+                match r {
+                    Err(e) if fatal(&e) => self.conn.kill(),
+                    _ => self.conn.checkin(s),
+                }
+            }
+            Err(_) => self.conn.kill(),
         }
     }
 }

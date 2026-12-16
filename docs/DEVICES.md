@@ -166,6 +166,11 @@ The same engine and checks as for drives (`crates/qfo-core/src/transfer.rs`,
   request, so QFO doesn't write `*.qfo-part` files on a phone for new files.
   It checks space, names and conflicts before starting, then writes each file
   under its final name. A file that fails or is cancelled part way is deleted.
+  On macOS and Linux QFO cancels the MTP transaction properly (a Cancel
+  Request, then waiting for the phone to say it is ready, then resetting the
+  USB pipes); it no longer sends the rest of the file as zeros first. A
+  request that times out is cancelled the same way, so a phone that was only
+  slow can go on; one that can't cancel is let go and opened again.
   A partial file left by a pulled cable is found and replaced on resume,
   because the journal marks it as in progress.
 - **Replace never deletes first.** A file that replaces one already on the

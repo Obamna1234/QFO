@@ -87,6 +87,29 @@ pub const ROOT_PARENT: u32 = 0xFFFF_FFFF;
 
 /// The USB class request that asks for the device status.
 pub const USB_GET_DEVICE_STATUS: u8 = 0x67;
+/// The USB class request that cancels a transaction.
+pub const USB_CANCEL_REQUEST: u8 = 0x64;
+/// The cancellation code sent with [`USB_CANCEL_REQUEST`].
+pub const CANCEL_CODE: u16 = 0x4001;
+
+/// The data of a Cancel Request for transaction `tid`.
+pub fn cancel_request(tid: u32) -> [u8; 6] {
+    let mut d = [0u8; 6];
+    d[0..2].copy_from_slice(&CANCEL_CODE.to_le_bytes());
+    d[2..6].copy_from_slice(&tid.to_le_bytes());
+    d
+}
+
+/// The response code in a GetDeviceStatus answer (length u16, code u16,
+/// endpoint numbers).
+pub fn device_status_code(b: &[u8]) -> Result<u16, DecodeError> {
+    let mut r = Reader::new(b);
+    let len = r.u16()?;
+    if len < 4 {
+        return Err(DecodeError::Invalid);
+    }
+    r.u16()
+}
 
 /// The header of every container.
 pub const HEADER_LEN: usize = 12;
@@ -793,6 +816,18 @@ mod tests {
         assert_eq!(format_datetime(old, 0), "19000101T000000");
         assert!(parse_datetime("99991231T235959", utc).is_some());
         assert_eq!(format_datetime(UNIX_EPOCH, 0), "19700101T000000");
+    }
+
+    #[test]
+    fn cancel_and_status() {
+        assert_eq!(cancel_request(0x0102_0304), [0x01, 0x40, 4, 3, 2, 1]);
+        assert_eq!(device_status_code(&[4, 0, 0x01, 0x20]), Ok(RC_OK));
+        assert_eq!(
+            device_status_code(&[8, 0, 0x19, 0x20, 1, 0, 0, 0]),
+            Ok(RC_DEVICE_BUSY)
+        );
+        assert!(device_status_code(&[2, 0]).is_err());
+        assert!(device_status_code(&[]).is_err());
     }
 
     #[test]

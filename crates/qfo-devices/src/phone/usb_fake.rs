@@ -36,6 +36,10 @@ pub struct Framing {
     pub drip: Option<Duration>,
     /// The next answer carries this transaction id instead of the right one.
     pub wrong_tid_once: bool,
+    /// The control pipe fails too (the phone is gone or wedged).
+    pub control_dead: bool,
+    /// After a Cancel Request the phone says "busy" this many times.
+    pub busy_after_cancel: u32,
 }
 
 /// A file or folder on the fake phone.
@@ -75,6 +79,13 @@ pub struct Phone {
     /// Bytes of file data received (SendObject), zeros among them.
     pub file_bytes: u64,
     pub zero_bytes: u64,
+    /// Cancel Requests received: their transaction ids.
+    pub cancels: Vec<u32>,
+    /// GetDeviceStatus requests answered.
+    pub status_polls: u32,
+    /// Pipe resets (clear halt) by the host.
+    pub resets: u32,
+    busy: u32,
     out: Vec<u8>,
     pending: Option<(u16, u32, Vec<u32>)>,
     receiving: Option<Receiving>,
@@ -371,6 +382,41 @@ impl Phone {
         }
     }
 
+    /// A Cancel Request: the transaction stops, and what it would still
+    /// have sent or received is dropped (a partial file stays until the
+    /// host deletes it).
+    fn cancel(&mut self, data: &[u8]) -> io::Result<()> {
+        let code = data.get(0..2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let tid = data
+            .get(2..6)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let (Some(ptp::CANCEL_CODE), Some(tid)) = (code, tid) else {
+            return Err(io::Error::other("stall"));
+        };
+        self.cancels.push(tid);
+        self.receiving = None;
+        self.pending = None;
+        self.last_info = None;
+        self.out.clear();
+        self.inq.clear();
+        self.busy = self.framing.busy_after_cancel;
+        Ok(())
+    }
+
+    fn status(&mut self) -> Vec<u8> {
+        self.status_polls += 1;
+        let code = if self.busy > 0 {
+            self.busy -= 1;
+            ptp::RC_DEVICE_BUSY
+        } else {
+            ptp::RC_OK
+        };
+        let mut v = Vec::new();
+        u16le(&mut v, 4);
+        u16le(&mut v, code);
+        v
+    }
+
     /// Bytes from the host on the OUT pipe.
     fn receive(&mut self, bytes: &[u8]) {
         self.out.extend_from_slice(bytes);
@@ -579,5 +625,31 @@ impl Transport for FakeTransport {
 
     fn set_timeout(&mut self, t: Duration) {
         self.timeout = t;
+    }
+
+    fn control_out(&mut self, request: u8, data: &[u8]) -> io::Result<()> {
+        let mut p = self.phone.lock();
+        if p.framing.control_dead || request != ptp::USB_CANCEL_REQUEST {
+            return Err(io::Error::other("stall"));
+        }
+        p.cancel(data)
+    }
+
+    fn control_in(&mut self, request: u8, _len: u16) -> io::Result<Vec<u8>> {
+        let mut p = self.phone.lock();
+        if p.framing.control_dead || request != ptp::USB_GET_DEVICE_STATUS {
+            return Err(io::Error::other("stall"));
+        }
+        Ok(p.status())
+    }
+
+    fn reset_pipes(&mut self) -> io::Result<()> {
+        let mut p = self.phone.lock();
+        if p.framing.control_dead {
+            return Err(io::Error::other("stall"));
+        }
+        p.resets += 1;
+        self.current.clear();
+        Ok(())
     }
 }

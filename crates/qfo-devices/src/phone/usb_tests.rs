@@ -94,7 +94,7 @@ fn a_file_being_sent_holds_the_session() {
 }
 
 #[test]
-fn an_abandoned_file_is_removed() {
+fn an_abandoned_small_file_is_removed() {
     let phone = FakePhone::new();
     let b = connect(&phone);
     let mut up = b
@@ -108,19 +108,97 @@ fn an_abandoned_file_is_removed() {
     assert!(b.list(KEY, STORAGE_KEY, None).unwrap().is_empty());
 }
 
+/// R-M1: a request that times out is cancelled (Cancel Request, then
+/// GetDeviceStatus until ready, then the pipes are reset), and the
+/// session goes on once the phone answers again.
 #[test]
-fn a_silent_phone_times_out_and_is_dropped() {
+fn a_request_that_times_out_is_cancelled_and_the_session_goes_on() {
     let phone = FakePhone::new();
     let h = phone.file(0, "a.mp3", b"x");
     let b = connect(&phone);
-    phone.lock().framing.silent = true;
+    let resets = phone.lock().resets;
+    {
+        let mut p = phone.lock();
+        p.framing.silent = true;
+        p.framing.busy_after_cancel = 2;
+    }
     let id = format!("{h:08x}");
     let e = b.info(KEY, &id).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::TimedOut);
-    // The connection is closed: it is opened again on the next scan.
+    {
+        let p = phone.lock();
+        let tid = p.log.len() as u32 - 1;
+        assert_eq!(p.cancels, [tid]);
+        assert!(p.status_polls >= 3);
+        assert!(p.resets > resets);
+    }
     phone.lock().framing.silent = false;
+    assert_eq!(b.info(KEY, &id).unwrap().name, "a.mp3");
+}
+
+/// A phone that cannot even cancel is let go (opened afresh on the next
+/// device scan).
+#[test]
+fn a_phone_that_cannot_cancel_is_dropped() {
+    let phone = FakePhone::new();
+    let h = phone.file(0, "a.mp3", b"x");
+    let b = connect(&phone);
+    {
+        let mut p = phone.lock();
+        p.framing.silent = true;
+        p.framing.control_dead = true;
+    }
+    let id = format!("{h:08x}");
     assert_eq!(
         b.info(KEY, &id).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        b.info(KEY, &id).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+}
+
+/// R-M1: abandoning a big file no longer sends the rest as zeros (minutes
+/// for 1.5 GB): the transaction is cancelled and the partial file deleted.
+#[test]
+fn an_abandoned_file_is_cancelled_not_padded() {
+    let phone = FakePhone::new();
+    phone.lock().framing.busy_after_cancel = 3;
+    let b = connect(&phone);
+    let mut up = b
+        .upload(KEY, STORAGE_KEY, None, "big.flac", 1_500_000_000, None)
+        .unwrap();
+    up.write(&[7u8; 1000]).unwrap();
+    let started = std::time::Instant::now();
+    drop(up);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    {
+        let p = phone.lock();
+        assert_eq!((p.file_bytes, p.zero_bytes), (1000, 0));
+        let send = p
+            .log
+            .iter()
+            .position(|(op, _)| *op == ptp::OP_SEND_OBJECT)
+            .unwrap() as u32;
+        assert_eq!(p.cancels, [send]);
+        assert!(p.status_polls >= 4);
+    }
+    assert!(phone.find("big.flac").is_none());
+    assert!(b.list(KEY, STORAGE_KEY, None).unwrap().is_empty());
+
+    // A phone that cannot cancel is let go.
+    let phone = FakePhone::new();
+    let b = connect(&phone);
+    let mut up = b
+        .upload(KEY, STORAGE_KEY, None, "big.flac", 1_500_000_000, None)
+        .unwrap();
+    up.write(&[7u8; 1000]).unwrap();
+    phone.lock().framing.control_dead = true;
+    drop(up);
+    assert_eq!(phone.lock().zero_bytes, 0);
+    assert_eq!(
+        b.list(KEY, STORAGE_KEY, None).unwrap_err().kind(),
         io::ErrorKind::NotConnected
     );
 }
