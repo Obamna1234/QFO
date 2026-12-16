@@ -8,6 +8,7 @@ use crate::transfer::hash_reader;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::time::SystemTime;
+use unicode_normalization::UnicodeNormalization;
 
 /// What went wrong for one file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -79,8 +80,11 @@ pub fn verify_destination(journal: &Journal, fs: &dyn DestFs) -> VerifyReport {
             return report;
         }
     };
-    let by_name: HashMap<&str, &crate::destfs::ListedFile> =
-        listing.iter().map(|f| (f.name.as_str(), f)).collect();
+    // Keyed by NFC, because some file systems store names decomposed (NFD).
+    let by_name: HashMap<String, &crate::destfs::ListedFile> = listing
+        .iter()
+        .map(|f| (f.name.nfc().collect(), f))
+        .collect();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut names: Vec<&str> = Vec::new();
     let mut times: Vec<(usize, Option<SystemTime>)> = Vec::new();
@@ -91,7 +95,7 @@ pub fn verify_destination(journal: &Journal, fs: &dyn DestFs) -> VerifyReport {
         }
         let name = e.final_name.as_deref().unwrap_or(&e.planned_name);
         report.checked += 1;
-        let Some(listed) = by_name.get(name) else {
+        let Some(listed) = by_name.get(&name.nfc().collect::<String>()) else {
             report.problems.push(VerifyProblem::Missing {
                 index: e.index,
                 name: name.to_string(),
@@ -109,7 +113,7 @@ pub fn verify_destination(journal: &Journal, fs: &dyn DestFs) -> VerifyReport {
             continue;
         }
         match fs
-            .open_read(&journal.dest_dir.join(name))
+            .open_read(&journal.dest_dir.join(&listed.name))
             .and_then(|mut r| hash_reader(&mut r, &mut buf))
         {
             Ok(h) if h.to_hex().as_str() == expected => report.hashes_matched += 1,

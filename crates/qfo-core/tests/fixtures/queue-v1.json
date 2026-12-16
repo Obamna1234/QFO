@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "next_id": 9,
+  "tracks": [
+    {
+      "id": 7,
+      "path": "/music/The Band/Debut/01 - Intro.mp3",
+      "size": 4096000,
+      "tags": {
+        "title": "Intro",
+        "artist": "The Band",
+        "album_artist": "The Band",
+        "album": "Debut",
+        "disc": 1,
+        "disc_total": 2,
+        "track": 1,
+        "track_total": 12,
+        "duration_ms": 183000,
+        "year": 2001,
+        "compilation": false,
+        "from_file_name": false
+      }
+    },
+    {
+      "id": 3,
+      "path": "/music/Loose/untagged.flac"
+    },
+    {
+      "id": 9,
+      "path": "/music/Various/Hits/05 - Song.m4a",
+      "size": 1234,
+      "tags": {
+        "title": "Song",
+        "artist": "Someone",
+        "album": "Hits",
+        "track": 5,
+        "compilation": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,1051 @@
+//! End-to-end tests: scan -> sort -> plan -> transfer -> read back, on real
+//! temporary folders with real (tiny) audio files. These lock in behaviour so
+//! later hardening cannot quietly break a feature.
+
+mod common;
+
+use common::*;
+use qfo_core::destfs::{Faults, FaultyFs, StdFs};
+use qfo_core::error::ErrorCode;
+use qfo_core::events::{Event, NullSink, ScanIssueKind, VecSink};
+use qfo_core::fsinfo::{FsInfo, FsKind};
+use qfo_core::journal::{EntryStatus, Journal};
+use qfo_core::plan::{plan, OrderMethod, PlanOptions, Severity};
+use qfo_core::queue::Queue;
+use qfo_core::scan::{scan, ScanOptions};
+use qfo_core::sort::SortOptions;
+use qfo_core::transfer::{ConflictPolicy, TransferControl, TransferEngine, TransferOptions};
+use qfo_core::verify::{verify_destination, VerifyProblem};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Builds a messy little library and returns its root.
+fn library(root: &Path) -> PathBuf {
+    let lib = root.join("Music");
+    let a = lib.join("Artist A").join("Album One");
+    write_track(
+        &a,
+        "03 - c.mp3",
+        &spec("Artist A", "Album One", None, Some(3), "C"),
+    );
+    write_track(
+        &a,
+        "01 - a.flac",
+        &spec("Artist A", "Album One", None, Some(1), "A"),
+    );
+    write_track(
+        &a,
+        "10 - j.ogg",
+        &spec("Artist A", "Album One", None, Some(10), "J"),
+    );
+    let b = lib.join("Artist B").join("Twin");
+    write_track(
+        &b.join("Disc 2"),
+        "01 x.m4a",
+        &spec("Artist B", "Twin", Some(2), Some(1), "X"),
+    );
+    write_track(
+        &b.join("Disc 1"),
+        "02 y.opus",
+        &spec("Artist B", "Twin", Some(1), Some(2), "Y"),
+    );
+    write_track(
+        &b.join("Disc 1"),
+        "01 z.wav",
+        &spec("Artist B", "Twin", Some(1), Some(1), "Z"),
+    );
+    let m = lib.join("Mixed");
+    write_plain(&m, "05 - no tags.mp3");
+    write_plain(&m, "02 - also plain.aiff");
+    let c = lib.join("Comp");
+    let mut c1 = spec("Z Singer", "Hits", None, Some(1), "Hit 1");
+    c1.compilation = true;
+    let mut c2 = spec("A2 Band", "Hits", None, Some(2), "Hit 2");
+    c2.compilation = true;
+    write_track(&c, "c1.mp3", &c1);
+    write_track(&c, "c2.flac", &c2);
+    let i = lib.join("Intl");
+    write_track(
+        &i,
+        "أغنية.mp3",
+        &spec("فيروز", "حب", None, Some(1), "أغنية"),
+    );
+    write_track(
+        &i,
+        "東京.flac",
+        &spec("東京事変", "教育", None, Some(1), "群青日和"),
+    );
+    write_track(
+        &i,
+        "🎵 été.ogg",
+        &spec("Émile", "Été", None, Some(1), "Ça va"),
+    );
+    // Things that are not music.
+    fs::write(lib.join("notes.txt"), "hello").unwrap();
+    fs::write(lib.join("cover.jpg"), [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+    fs::write(lib.join("fake.mp3"), b"<html>not audio</html>").unwrap();
+    lib
+}
+
+const SORTED: &[&str] = &[
+    "01 - a.flac",
+    "03 - c.mp3",
+    "10 - j.ogg",
+    "01 z.wav",
+    "02 y.opus",
+    "01 x.m4a",
+    "🎵 été.ogg",
+    "c1.mp3",
+    "c2.flac",
+    "أغنية.mp3",
+    "東京.flac",
+    "02 - also plain.aiff",
+    "05 - no tags.mp3",
+];
+
+fn scanned_sorted_queue(root: &Path) -> Queue {
+    let lib = library(root);
+    let report = scan(&[lib], &ScanOptions::default(), &NullSink);
+    assert_eq!(report.files.len(), SORTED.len(), "{:?}", report.issues);
+    assert!(report
+        .issues
+        .iter()
+        .any(|i| i.kind == ScanIssueKind::NotAudio && i.path.ends_with("fake.mp3")));
+    let mut q = queue_from(report.files);
+    q.sort(SortOptions::default());
+    q
+}
+
+fn opts(journal: &Path) -> TransferOptions {
+    TransferOptions::new(journal)
+}
+
+#[test]
+fn tags_are_read_from_every_format() {
+    let t = tempfile::tempdir().unwrap();
+    for ext in ["mp3", "flac", "ogg", "opus", "m4a", "wav", "aiff"] {
+        let mut s = spec("Art", "Alb", Some(2), Some(7), "Ti");
+        s.album_artist = Some("AlbArt");
+        s.year = Some(1999);
+        let p = write_track(t.path(), &format!("x.{ext}"), &s);
+        let (tags, err) = qfo_core::tags::read_tags(&p);
+        assert!(err.is_none(), "{ext}: {err:?}");
+        assert_eq!(tags.title.as_deref(), Some("Ti"), "{ext}");
+        assert_eq!(tags.artist.as_deref(), Some("Art"), "{ext}");
+        assert_eq!(tags.album.as_deref(), Some("Alb"), "{ext}");
+        assert_eq!(tags.album_artist.as_deref(), Some("AlbArt"), "{ext}");
+        assert_eq!(tags.track, Some(7), "{ext}");
+        assert_eq!(tags.disc, Some(2), "{ext}");
+        assert_eq!(tags.year, Some(1999), "{ext}");
+        assert!(tags.duration_ms.unwrap_or(0) > 0, "{ext}: duration");
+    }
+}
+
+#[test]
+fn scan_and_auto_sort() {
+    let t = tempfile::tempdir().unwrap();
+    let q = scanned_sorted_queue(t.path());
+    assert_eq!(file_names(&q), SORTED);
+    // Untagged files fall back to their file names.
+    let last = q.tracks().last().unwrap();
+    assert_eq!(last.tags.title.as_deref(), Some("no tags"));
+}
+
+fn transfer_with(method: OrderMethod) {
+    let t = tempfile::tempdir().unwrap();
+    let q = scanned_sorted_queue(t.path());
+    let dest = t.path().join("USB");
+    fs::create_dir(&dest).unwrap();
+    let journal = t.path().join("appdata");
+    let mut po = PlanOptions::new(method);
+    po.playlist = Some("My Mix".into());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert!(!p.is_blocked(), "{:?}", p.issues);
+    let sink = VecSink::new();
+    let report = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&journal),
+            &TransferControl::default(),
+            &sink,
+        )
+        .unwrap();
+    assert_eq!(report.copied, SORTED.len());
+    assert_eq!(report.skipped, 0);
+    assert!(part_files(&dest).is_empty());
+
+    // Contents and order read back from the destination.
+    let v = verify_destination(&report.journal, &StdFs);
+    assert!(v.ok(), "{method:?}: {:?}", v.problems);
+    assert_eq!(v.hashes_matched, SORTED.len());
+
+    // Names.
+    let names: Vec<String> = report.files.iter().map(|f| f.name.clone()).collect();
+    for (i, (name, orig)) in names.iter().zip(SORTED).enumerate() {
+        if method.renames() {
+            assert_eq!(name, &format!("{:03} - {orig}", i + 1));
+        } else {
+            assert_eq!(name, orig);
+        }
+        // Every byte is identical to the source.
+        let src = &q.tracks()[i].path;
+        assert_eq!(fs::read(src).unwrap(), fs::read(dest.join(name)).unwrap());
+    }
+    // Modification times.
+    if method.sets_times() {
+        let times: Vec<SystemTime> = names
+            .iter()
+            .map(|n| fs::metadata(dest.join(n)).unwrap().modified().unwrap())
+            .collect();
+        for w in times.windows(2) {
+            let gap = w[1].duration_since(w[0]).expect("ascending");
+            assert!(gap >= Duration::from_secs(1));
+        }
+        assert!(*times.last().unwrap() <= SystemTime::now());
+    }
+    // Playlist: relative names in queue order.
+    let m3u = fs::read_to_string(dest.join("My Mix.m3u8")).unwrap();
+    let lines: Vec<&str> = m3u.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines, names.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(m3u.starts_with("#EXTM3U\n#EXTINF:"));
+    // Events tell the story in order.
+    let ev = sink.events();
+    assert!(matches!(ev.first(), Some(Event::TransferStarted { .. })));
+    assert!(matches!(ev.last(), Some(Event::TransferFinished { .. })));
+    let done: Vec<usize> = ev
+        .iter()
+        .filter_map(|e| match e {
+            Event::FileDone { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(done, (0..SORTED.len()).collect::<Vec<_>>());
+    // The journal is complete and the source folder is untouched.
+    assert!(Journal::load(&journal).unwrap().unwrap().completed);
+}
+
+#[test]
+fn transfer_numbered_prefix() {
+    transfer_with(OrderMethod::NumberedPrefix);
+}
+
+#[test]
+fn transfer_sequential_timestamps() {
+    transfer_with(OrderMethod::SequentialTimestamps);
+}
+
+#[test]
+fn transfer_both() {
+    transfer_with(OrderMethod::Both);
+}
+
+#[test]
+fn sources_are_never_modified() {
+    let t = tempfile::tempdir().unwrap();
+    let q = scanned_sorted_queue(t.path());
+    let before: Vec<(Vec<u8>, SystemTime)> = q
+        .tracks()
+        .iter()
+        .map(|t| {
+            (
+                fs::read(&t.path).unwrap(),
+                fs::metadata(&t.path).unwrap().modified().unwrap(),
+            )
+        })
+        .collect();
+    let dest = t.path().join("out");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    for (t, (bytes, mtime)) in q.tracks().iter().zip(before) {
+        assert_eq!(fs::read(&t.path).unwrap(), bytes);
+        assert_eq!(fs::metadata(&t.path).unwrap().modified().unwrap(), mtime);
+    }
+}
+
+/// A queue of `n` small distinct files (WAV, ~3 KB each).
+fn simple_queue(dir: &Path, n: usize) -> Queue {
+    let src = dir.join("src");
+    for i in 0..n {
+        write_plain(&src, &format!("{:02} - song {i}.wav", i + 1));
+    }
+    let report = scan(&[src], &ScanOptions::default(), &NullSink);
+    let mut q = queue_from(report.files);
+    q.sort(SortOptions::default());
+    q
+}
+
+#[test]
+fn resume_after_disconnect() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 6);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("journal");
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    let size = p.files[0].size;
+    // The drive vanishes in the middle of the 4th file.
+    let faulty = FaultyFs::new(Faults {
+        disconnect_after_bytes: Some(size * 3 + size / 2),
+        ..Faults::default()
+    });
+    let mut o = opts(&jdir);
+    o.chunk_size = 4096;
+    let err = TransferEngine::new()
+        .run(&p, &faulty, &o, &TransferControl::default(), &NullSink)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E103);
+    assert_eq!(err.file_index, Some(3));
+    // The drive was gone, so the partial file could not be removed.
+    assert_eq!(part_files(&dest).len(), 1);
+    let j = Journal::load(&jdir).unwrap().unwrap();
+    assert_eq!(j.first_unfinished(), Some(3));
+    assert_eq!(j.entries[3].status, EntryStatus::InProgress);
+
+    // "Plug it back in" and run the same plan again: it resumes at file 4,
+    // removes only its own partial file, and finishes.
+    let p2 = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    assert_eq!(p.id(), p2.id());
+    let sink = VecSink::new();
+    let r = TransferEngine::new()
+        .run(&p2, &StdFs, &o, &TransferControl::default(), &sink)
+        .unwrap();
+    assert_eq!(r.resumed_from, 3);
+    assert_eq!(r.copied, 6);
+    assert!(part_files(&dest).is_empty());
+    let ev = sink.events();
+    assert!(ev.iter().any(|e| matches!(e, Event::PartCleanedUp { .. })));
+    let started: Vec<usize> = ev
+        .iter()
+        .filter_map(|e| match e {
+            Event::FileStarted { index, .. } => Some(*index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, vec![3, 4, 5]);
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.ok(), "{:?}", v.problems);
+}
+
+#[test]
+fn disconnect_before_a_file_starts() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    let faulty = FaultyFs::new(Faults {
+        disconnect_at_file: Some(2),
+        ..Faults::default()
+    });
+    let jdir = t.path().join("j");
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &faulty,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E103);
+    assert!(part_files(&dest).is_empty());
+    assert_eq!(dir_names(&dest).len(), 2);
+    let r = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    assert_eq!(r.resumed_from, 2);
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+}
+
+#[test]
+fn disk_full_mid_transfer_leaves_no_partial_files() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 5);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    let size = p.files[0].size;
+    let faulty = FaultyFs::new(Faults {
+        full_after_bytes: Some(size * 2 + 100),
+        ..Faults::default()
+    });
+    let mut o = opts(&jdir);
+    o.chunk_size = 4096;
+    let sink = VecSink::new();
+    let err = TransferEngine::new()
+        .run(&p, &faulty, &o, &TransferControl::default(), &sink)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E104);
+    assert_eq!(err.file_index, Some(2));
+    assert!(!err.fix.is_empty());
+    assert!(part_files(&dest).is_empty(), "{:?}", dir_names(&dest));
+    assert_eq!(dir_names(&dest).len(), 2);
+    assert!(sink.events().iter().any(|e| matches!(
+        e,
+        Event::TransferFailed {
+            code: ErrorCode::E104,
+            ..
+        }
+    )));
+    let j = Journal::load(&jdir).unwrap().unwrap();
+    assert_eq!(j.first_unfinished(), Some(2));
+    assert_eq!(j.entries[2].status, EntryStatus::Pending);
+    // After freeing space the transfer resumes and completes.
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.resumed_from, 2);
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.ok(), "{:?}", v.problems);
+}
+
+#[test]
+fn not_enough_space_is_caught_before_writing() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let small = FaultyFs::new(Faults {
+        free_bytes: Some(1000),
+        ..Faults::default()
+    });
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &small,
+    )
+    .unwrap();
+    assert!(p.errors().any(|i| i.code == ErrorCode::E104));
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &small,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E104);
+    assert!(dir_names(&dest).is_empty());
+}
+
+#[test]
+fn corrupted_read_back_is_caught() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    let faulty = FaultyFs::new(Faults {
+        corrupt_reads_of: Some("002 - ".into()),
+        ..Faults::default()
+    });
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &faulty,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E108);
+    assert_eq!(err.file_index, Some(1));
+    assert_eq!(dir_names(&dest), vec![p.files[0].dest_name.clone()]);
+}
+
+#[test]
+fn verify_detects_tampering_and_order_problems() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    let r = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+    // Tamper: change a byte, delete a file, reset a time.
+    let n1 = dest.join(&r.files[1].name);
+    let mut b = fs::read(&n1).unwrap();
+    let last = b.len() - 1;
+    b[last] ^= 1;
+    fs::write(&n1, b).unwrap();
+    fs::remove_file(dest.join(&r.files[3].name)).unwrap();
+    let f0 = fs::File::options()
+        .write(true)
+        .open(dest.join(&r.files[0].name))
+        .unwrap();
+    f0.set_modified(SystemTime::now()).unwrap();
+    drop(f0);
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.problems.contains(&VerifyProblem::HashMismatch {
+        index: 1,
+        name: r.files[1].name.clone()
+    }));
+    assert!(v.problems.contains(&VerifyProblem::Missing {
+        index: 3,
+        name: r.files[3].name.clone()
+    }));
+    assert!(v
+        .problems
+        .iter()
+        .any(|p| matches!(p, VerifyProblem::TimeOrder { .. })));
+}
+
+fn conflict_setup(t: &Path) -> (Queue, PathBuf, qfo_core::plan::Plan) {
+    let q = simple_queue(t, 2);
+    let dest = t.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::SequentialTimestamps),
+        &StdFs,
+    )
+    .unwrap();
+    fs::write(dest.join(&p.files[0].dest_name), b"old file").unwrap();
+    // Re-plan so the "already exists" warning is visible.
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::SequentialTimestamps),
+        &StdFs,
+    )
+    .unwrap();
+    assert!(p
+        .issues
+        .iter()
+        .any(|i| i.severity == Severity::Warning && i.message.contains("already exist")));
+    (q, dest, p)
+}
+
+#[test]
+fn conflict_skip() {
+    let t = tempfile::tempdir().unwrap();
+    let (_, dest, p) = conflict_setup(t.path());
+    let mut o = opts(&t.path().join("j"));
+    o.conflict = ConflictPolicy::Skip;
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!((r.copied, r.skipped), (1, 1));
+    assert_eq!(
+        fs::read(dest.join(&p.files[0].dest_name)).unwrap(),
+        b"old file"
+    );
+}
+
+#[test]
+fn conflict_keep_both() {
+    let t = tempfile::tempdir().unwrap();
+    let (q, dest, p) = conflict_setup(t.path());
+    let mut o = opts(&t.path().join("j"));
+    o.conflict = ConflictPolicy::KeepBoth;
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.copied, 2);
+    assert_eq!(
+        fs::read(dest.join(&p.files[0].dest_name)).unwrap(),
+        b"old file"
+    );
+    assert_eq!(r.files[0].name, "01 - song 0 (2).wav");
+    assert_eq!(
+        fs::read(dest.join(&r.files[0].name)).unwrap(),
+        fs::read(&q.tracks()[0].path).unwrap()
+    );
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+}
+
+#[test]
+fn conflict_replace_only_after_verification() {
+    let t = tempfile::tempdir().unwrap();
+    let (q, dest, p) = conflict_setup(t.path());
+    // A failing verification must leave the old file in place.
+    let faulty = FaultyFs::new(Faults {
+        corrupt_reads_of: Some("song 0".into()),
+        ..Faults::default()
+    });
+    let mut o = opts(&t.path().join("j"));
+    o.conflict = ConflictPolicy::Replace;
+    let err = TransferEngine::new()
+        .run(&p, &faulty, &o, &TransferControl::default(), &NullSink)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E108);
+    assert_eq!(
+        fs::read(dest.join(&p.files[0].dest_name)).unwrap(),
+        b"old file"
+    );
+    assert!(part_files(&dest).is_empty());
+    // With a healthy drive it is replaced.
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.copied, 2);
+    assert_eq!(
+        fs::read(dest.join(&p.files[0].dest_name)).unwrap(),
+        fs::read(&q.tracks()[0].path).unwrap()
+    );
+    assert_eq!(dir_names(&dest).len(), 2);
+}
+
+#[test]
+fn identical_names_from_different_folders() {
+    let t = tempfile::tempdir().unwrap();
+    let a = write_track(
+        &t.path().join("a"),
+        "Intro.mp3",
+        &spec("A", "X", None, Some(1), "Intro"),
+    );
+    let b = write_track(
+        &t.path().join("b"),
+        "intro.MP3",
+        &spec("B", "Y", None, Some(1), "Intro"),
+    );
+    let report = scan(
+        &[t.path().join("a"), t.path().join("b")],
+        &ScanOptions::default(),
+        &NullSink,
+    );
+    assert_eq!(report.files.len(), 2);
+    assert_eq!(report.same_names.len(), 1);
+    let q = queue_from(report.files);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::SequentialTimestamps),
+        &StdFs,
+    )
+    .unwrap();
+    assert_eq!(p.files[0].dest_name, "Intro.mp3");
+    assert_eq!(p.files[1].dest_name, "intro (2).MP3");
+    let r = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    assert_eq!(r.copied, 2);
+    assert_eq!(
+        fs::read(dest.join("Intro.mp3")).unwrap(),
+        fs::read(a).unwrap()
+    );
+    assert_eq!(
+        fs::read(dest.join("intro (2).MP3")).unwrap(),
+        fs::read(b).unwrap()
+    );
+}
+
+#[test]
+fn same_device_and_destination_inside_source() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("music");
+    for i in 0..3 {
+        write_plain(&src, &format!("{i} - s.wav"));
+    }
+    // Destination inside the source folder.
+    let dest = src.join("copied");
+    fs::create_dir(&dest).unwrap();
+    let report = scan(
+        std::slice::from_ref(&src),
+        &ScanOptions::default(),
+        &NullSink,
+    );
+    let q = queue_from(report.files);
+    assert_eq!(q.len(), 3);
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    let r = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    assert_eq!(r.copied, 3);
+    // Scanning the source again finds the copies once, and ends.
+    let again = scan(
+        std::slice::from_ref(&src),
+        &ScanOptions::default(),
+        &NullSink,
+    );
+    assert_eq!(again.files.len(), 6);
+
+    // Copying files into their own folder with their own names is refused.
+    let p = plan(
+        q.tracks(),
+        &src,
+        &PlanOptions::new(OrderMethod::SequentialTimestamps),
+        &StdFs,
+    )
+    .unwrap();
+    assert!(p.errors().any(|i| i.code == ErrorCode::E109));
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&t.path().join("j2")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E115);
+    // Sources are intact.
+    for tr in q.tracks() {
+        assert!(fs::metadata(&tr.path).unwrap().len() > 100);
+    }
+}
+
+#[test]
+fn cancel_pause_and_single_transfer() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = Arc::new(
+        plan(
+            q.tracks(),
+            &dest,
+            &PlanOptions::new(OrderMethod::Both),
+            &StdFs,
+        )
+        .unwrap(),
+    );
+    let slow = Arc::new(FaultyFs::new(Faults {
+        write_delay: Some(Duration::from_millis(50)),
+        ..Faults::default()
+    }));
+    let engine = TransferEngine::new();
+    let control = TransferControl::new();
+    let jdir = t.path().join("j");
+    let mut o = opts(&jdir);
+    o.chunk_size = 4096;
+    let o = Arc::new(o);
+    control.pause();
+    let handle = {
+        let (engine, control, p, slow, o) = (
+            engine.clone(),
+            Arc::clone(&control),
+            Arc::clone(&p),
+            Arc::clone(&slow),
+            Arc::clone(&o),
+        );
+        std::thread::spawn(move || engine.run(&p, &*slow, &o, &control, &NullSink))
+    };
+    // Wait until the first transfer holds the running flag.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !engine.is_running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // A second transfer at the same time is refused.
+    let second = engine.run(&p, &StdFs, &o, &TransferControl::default(), &NullSink);
+    assert_eq!(second.unwrap_err().code, ErrorCode::E110);
+    // Paused: nothing is written.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(slow.bytes_written(), 0);
+    control.resume();
+    std::thread::sleep(Duration::from_millis(30));
+    control.cancel();
+    let err = handle.join().unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::E111);
+    assert!(part_files(&dest).is_empty());
+    assert!(!engine.is_running());
+    // A cancelled transfer resumes and finishes.
+    let r = engine
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.copied, 4);
+    assert!(verify_destination(&r.journal, &StdFs).ok());
+}
+
+#[test]
+fn missing_source_stops_cleanly() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    fs::remove_file(&q.tracks()[1].path).unwrap();
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&t.path().join("j")),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E101);
+    assert_eq!(err.file_index, Some(1));
+    assert_eq!(dir_names(&dest).len(), 1);
+}
+
+#[test]
+fn source_changed_during_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let big = src.join("01 - big.wav");
+    let mut bytes = fixture("wav").to_vec();
+    bytes.resize(256 * 1024, 0);
+    fs::write(&big, &bytes).unwrap();
+    let q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    let slow = FaultyFs::new(Faults {
+        write_delay: Some(Duration::from_millis(20)),
+        ..Faults::default()
+    });
+    let mut o = opts(&t.path().join("j"));
+    o.chunk_size = 4096;
+    let writer = {
+        let big = big.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let mut f = fs::OpenOptions::new().append(true).open(big).unwrap();
+            std::io::Write::write_all(&mut f, b"edited").unwrap();
+        })
+    };
+    let err = TransferEngine::new()
+        .run(&p, &slow, &o, &TransferControl::default(), &NullSink)
+        .unwrap_err();
+    writer.join().unwrap();
+    assert_eq!(err.code, ErrorCode::E102);
+    assert!(dir_names(&dest).is_empty());
+}
+
+#[test]
+fn fat32_limits_are_checked() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let long_name = format!("{}.mp3", "ä".repeat(250));
+    write_plain(&src, "ok.mp3");
+    let q = queue_from(
+        scan(
+            std::slice::from_ref(&src),
+            &ScanOptions::default(),
+            &NullSink,
+        )
+        .files,
+    );
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut po = PlanOptions::new(OrderMethod::NumberedPrefix);
+    po.fs_override = Some(FsInfo {
+        kind: FsKind::Fat32,
+        name: "vfat".into(),
+        free_bytes: None,
+    });
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert!(!p.is_blocked());
+    assert_eq!(p.time_step(), Duration::from_secs(2));
+    // A long name is shortened to fit 255 UTF-16 units including ".qfo-part".
+    let mut q2 = q.clone();
+    q2.push(vec![qfo_core::queue::NewTrack {
+        path: src.join(&long_name),
+        size: 10,
+        tags: Default::default(),
+    }]);
+    let p = plan(q2.tracks(), &dest, &po, &StdFs).unwrap();
+    let n = &p.files[1].dest_name;
+    assert!(n.encode_utf16().count() + ".qfo-part".len() <= 255);
+    assert!(n.starts_with("002 - ") && n.ends_with(".mp3"));
+}
+
+#[cfg(unix)]
+#[test]
+fn fat32_rejects_files_of_4_gib() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let big = write_plain(&src, "huge.wav");
+    // Sparse: no real disk space is used.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 * 1024)
+        .unwrap();
+    let q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut po = PlanOptions::new(OrderMethod::Both);
+    po.fs_override = Some(FsInfo {
+        kind: FsKind::Fat32,
+        name: "vfat".into(),
+        free_bytes: Some(u64::MAX),
+    });
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert!(p.errors().any(|i| i.code == ErrorCode::E105));
+    po.fs_override.as_mut().unwrap().kind = FsKind::ExFat;
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert!(!p.errors().any(|i| i.code == ErrorCode::E105));
+}
+
+#[test]
+fn destination_must_be_a_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 1);
+    let err = plan(
+        q.tracks(),
+        &t.path().join("nope"),
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E116);
+}
+
+#[test]
+fn queue_file_round_trip_and_v1_upgrade() {
+    let t = tempfile::tempdir().unwrap();
+    let q = scanned_sorted_queue(t.path());
+    let path = t.path().join("queue.json");
+    q.save(&path).unwrap();
+    let back = Queue::load(&path).unwrap();
+    assert_eq!(back.tracks(), q.tracks());
+
+    // A queue saved by format version 1 still opens with nothing lost.
+    let mut text = include_str!("fixtures/queue-v1.json").to_string();
+    if cfg!(windows) {
+        text = text.replace("\"/music/", "\"C:\\\\music\\\\");
+    }
+    let v1 = Queue::from_json(text.as_bytes()).unwrap();
+    assert_eq!(v1.len(), 3);
+    let t0 = &v1.tracks()[0];
+    assert_eq!(t0.id.0, 7);
+    assert_eq!(t0.tags.title.as_deref(), Some("Intro"));
+    assert_eq!(t0.tags.album_artist.as_deref(), Some("The Band"));
+    assert_eq!(t0.tags.disc, Some(1));
+    assert_eq!(t0.tags.track, Some(1));
+    assert!(v1.tracks()[2].tags.compilation);
+    assert_eq!(v1.tracks()[1].tags, Default::default());
+    let mut v1 = v1;
+    let new = v1.push(vec![qfo_core::queue::NewTrack {
+        path: q.tracks()[0].path.clone(),
+        size: 1,
+        tags: Default::default(),
+    }]);
+    assert!(new[0].0 > 9, "new ids must not reuse saved ones");
+}
+
+#[test]
+fn completed_journal_starts_a_new_transfer() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 2);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("j");
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    let mut o = opts(&jdir);
+    o.now = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    o.conflict = ConflictPolicy::Skip;
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!((r.copied, r.skipped, r.resumed_from), (0, 2, 0));
+}
