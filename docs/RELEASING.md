@@ -24,16 +24,37 @@ Reusable logic is in `.github/scripts/*.sh` (shellcheck-clean). The end-to-end d
    review of the changes since the last release is done.
 3. Tag it: `v0.2.0-1` for a beta (a number after the dash: Windows `.msi` allows nothing else), `v0.2.0`
    for stable. Push the tag. (Or run *Actions > Release (draft only)* with the tag.)
-4. The gate refuses unless the tag's commit is on `main`, `ci.yml` and `e2e.yml` passed on it, the
+4. The gate refuses unless the tag's commit is on `main`, its `release.yml` is `main`'s own, `ci.yml`
+   and `e2e.yml` passed on it, the
    versions in `tauri.conf.json`, `package.json` and `Cargo.toml` equal the tag's, and
    `docs/minisign.pub` exists.
-5. Review the draft: files, `SHA256SUMS`, `SHA256SUMS.minisig`. Publish it by hand only after saying
+5. Approve the `sign` job's deployment to `release` (required reviewer) once the gate and builds passed.
+6. Review the draft: files, `SHA256SUMS`, `SHA256SUMS.minisig`. Publish it by hand only after saying
    "release it".
 
-### One-time setup
+### One-time setup (mandatory)
 
-- Environment `release` (Settings > Environments): deployment branches and tags `main` and `v*` only;
-  add yourself as required reviewer if you want to approve each signing run.
+The workflow cannot protect the signing key by itself: whoever can push a `v*` tag chooses the
+`release.yml` that runs for it, and the `release` environment accepts any `v*` tag. A tag on a commit that
+is not on `main`, with a changed `release.yml`, would get the key. Two GitHub settings close this, and
+**both are required** before the first release (finding P-M2):
+
+- **Required reviewer on the `release` environment.** Settings > Environments > `release`:
+  - Deployment branches and tags: *Selected branches and tags*, `main` and `v*` only.
+  - *Required reviewers*: add yourself (the owner). Every signing run then waits for your approval in
+    the Actions tab. Before approving, check that the run's commit is the one you tagged and that the
+    gate job passed.
+- **A tag ruleset, so only the owner can make release tags.** Settings > Rules > Rulesets > *New ruleset* >
+  *New tag ruleset*:
+  - Name `release tags`, enforcement *Active*, target tags matching `v*`.
+  - Rules: *Restrict creations*, *Restrict updates*, *Restrict deletions* (and *Block force pushes*).
+  - Bypass list: only *Repository admin* (you). No apps, no other roles, no deploy keys.
+
+With these, a leaked token or another collaborator cannot make a tag that reaches the key, and even a
+tag you made cannot sign anything until you approve the run. The gate also checks that the `release.yml`
+in the tagged commit is the same as the one on `main` (a harmless second check: a changed workflow could
+leave it out, which is why the two settings are the real protection).
+
 - Signing key, made on your own computer (never in CI, never committed):
   `minisign -G -p minisign.pub -s minisign.key`. Put the whole `minisign.key` file into the environment
   secret `MINISIGN_SECRET_KEY` and its password into `MINISIGN_PASSWORD`. Commit only `minisign.pub`, as

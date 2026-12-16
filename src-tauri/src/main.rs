@@ -324,6 +324,32 @@ mod tests {
         }
     }
 
+    /// P-M2 (and P-M1): the release pipeline's own guards stay in place.
+    #[test]
+    fn release_pipeline_guards_stay() {
+        let release = include_str!("../../.github/workflows/release.yml").replace("\r\n", "\n");
+        let gate = &release[..release.find("\n  build:").expect("build job")];
+        assert!(
+            gate.contains("contents/.github/workflows/release.yml?ref=main"),
+            "the gate compares release.yml with main's"
+        );
+        let sign = &release[release.find("\n  sign:").expect("sign job")..];
+        assert!(sign.contains("environment: release"));
+        let docs = include_str!("../../docs/RELEASING.md");
+        for must in [
+            "Required reviewers",
+            "New tag ruleset",
+            "Restrict creations",
+        ] {
+            assert!(docs.contains(must), "RELEASING.md lost {must:?}");
+        }
+        let e2e = include_str!("../../.github/workflows/e2e.yml");
+        assert!(
+            e2e.contains("QFO_E2E_STRICT: \"1\""),
+            "e2e runs strict in CI"
+        );
+    }
+
     #[test]
     fn config_uses_the_qfo_identifier() {
         let conf = include_str!("../tauri.conf.json");
