@@ -500,9 +500,38 @@
     gap: 8px;
     align-items: flex-start;
   }
-  @media (max-width: 1000px) {
+  /* One column in narrow windows (Q5): Pause and Cancel come right after
+     the overall progress and any alert, not below the steps. */
+  @media (max-width: 1279px) {
     .prog {
-      grid-template-columns: 1fr;
+      display: flex;
+      flex-direction: column;
+      padding: 0 20px 20px;
+      gap: 12px;
+    }
+    .col {
+      display: contents;
+    }
+    .card.big {
+      order: 1;
+    }
+    .alert {
+      order: 2;
+    }
+    .ctrls {
+      order: 3;
+    }
+    .note {
+      order: 4;
+    }
+    .current {
+      order: 5;
+    }
+    .upnext {
+      order: 6;
+    }
+    .steps {
+      order: 7;
     }
   }
 </style>

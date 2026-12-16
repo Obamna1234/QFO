@@ -165,4 +165,9 @@
   dt {
     color: var(--text-3);
   }
+  @media (max-width: 1279px) {
+    .body {
+      padding: 0 20px 20px;
+    }
+  }
 </style>

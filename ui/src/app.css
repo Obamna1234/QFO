@@ -415,6 +415,11 @@ button {
   justify-content: space-between;
   gap: 16px;
 }
+@media (max-width: 1279px) {
+  .page-head {
+    padding: 16px 20px 12px;
+  }
+}
 .page-head h1 {
   font-size: 22px;
   font-weight: 700;
@@ -492,7 +497,10 @@ button {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  max-height: 100%;
+  /* The scrim's grid track is as wide as its content: limit by the window
+     so small windows (900 x 600) never cut a dialog off (Q5). */
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
 }
 .dialog-head {
   padding: 20px 24px 16px;

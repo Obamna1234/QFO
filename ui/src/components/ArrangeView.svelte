@@ -65,16 +65,16 @@
       </div>
     </div>
     <div class="toolbar" role="toolbar" aria-label="Queue tools">
-      <button type="button" class="btn" onclick={() => app.addFiles()} disabled={q.busy}>
-        <Icon name="file-plus" />Add files
+      <button type="button" class="btn" onclick={() => app.addFiles()} disabled={q.busy} aria-label="Add files" title="Add files">
+        <Icon name="file-plus" /><span class="lbl">Add files</span>
       </button>
-      <button type="button" class="btn" onclick={() => app.addFolder()} disabled={q.busy}>
-        <Icon name="folder-plus" />Add folder
+      <button type="button" class="btn" onclick={() => app.addFolder()} disabled={q.busy} aria-label="Add folder" title="Add folder">
+        <Icon name="folder-plus" /><span class="lbl">Add folder</span>
       </button>
       <span class="vsep" aria-hidden="true"></span>
       <div class="btn-group">
         <button type="button" class="btn" onclick={() => app.sort()} aria-label="Auto-sort by {SORT_LABELS[q.sortKey]}">
-          <Icon name="sort" />Auto-sort
+          <Icon name="sort" /><span class="lbl">Auto-sort</span>
         </button>
         <Menu items={sortItems} label="Sort by" radio>
           {#snippet trigger({ toggle, attrs })}
@@ -149,11 +149,13 @@
   {/if}
 
   <div class="bottombar">
-    <div class="stat"><b>{plural(q.order.length, "track")}</b><span>in queue</span></div>
-    <span class="vsep" aria-hidden="true"></span>
-    <div class="stat"><b>{bytes(q.totalBytes)}</b><span>total size</span></div>
-    <span class="vsep" aria-hidden="true"></span>
-    <div class="stat"><b>{playTime(q.totalMs)}</b><span>play time</span></div>
+    <div class="stat" title="{bytes(q.totalBytes)} · {playTime(q.totalMs)}">
+      <b>{plural(q.order.length, "track")}</b><span>in queue</span>
+    </div>
+    <span class="vsep wide" aria-hidden="true"></span>
+    <div class="stat wide"><b>{bytes(q.totalBytes)}</b><span>total size</span></div>
+    <span class="vsep wide" aria-hidden="true"></span>
+    <div class="stat wide"><b>{playTime(q.totalMs)}</b><span>play time</span></div>
     {#if selCount > 0}
       <span class="vsep" aria-hidden="true"></span>
       <div class="stat"><b class="ok">{selCount.toLocaleString("en-GB")} selected</b><span>Del to remove</span></div>
@@ -209,8 +211,8 @@
   }
   .search {
     height: 32px;
-    width: 240px;
-    min-width: 160px;
+    flex: 0 1 240px;
+    min-width: 140px;
     border-radius: 8px;
     border: 1px solid var(--border-strong);
     background: var(--surface);
@@ -338,5 +340,45 @@
   }
   .dtxt b.choose {
     color: var(--text-2);
+  }
+  .bottombar .stat {
+    white-space: nowrap;
+  }
+
+  /* Narrow windows (down to the 900 x 600 minimum, finding Q5): every tool
+     stays reachable. Buttons keep their icon and accessible name, the sort
+     key shows in its menu, and the bottom bar drops its small captions. */
+  @media (max-width: 1279px) {
+    .toolbar .lbl,
+    .toolbar .key,
+    .kbd {
+      display: none;
+    }
+    .toolbar .btn:has(.lbl) {
+      padding: 0 9px;
+    }
+    .toolbar {
+      padding: 0 20px 12px;
+    }
+    .resume-bar,
+    .filterbar {
+      margin: 0 20px 10px;
+    }
+    .bottombar {
+      padding: 0 20px;
+      gap: 12px;
+      height: 60px;
+      margin-top: 10px;
+    }
+    .bottombar .stat span,
+    .bottombar .wide {
+      display: none;
+    }
+    .bottombar .vsep {
+      height: 20px;
+    }
+    .dest-picker {
+      max-width: 230px;
+    }
   }
 </style>

@@ -75,7 +75,7 @@
 <style>
   .dialog.confirm {
     width: 460px;
-    max-width: 100%;
+    max-width: calc(100vw - 48px);
   }
   .dialog.confirm :global(svg) {
     color: var(--warn);

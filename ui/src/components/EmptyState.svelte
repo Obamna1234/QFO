@@ -64,6 +64,7 @@
     flex-direction: column;
     gap: 24px;
     min-height: 0;
+    overflow-y: auto;
   }
   .dropzone {
     flex: 1;
@@ -170,6 +171,18 @@
   @media (max-width: 1100px) {
     .dev-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 1279px) {
+    .empty-wrap {
+      padding: 0 20px 20px;
+      gap: 16px;
+    }
+    .dropzone {
+      flex: none;
+      min-height: 0;
+      padding-top: 20px;
+      padding-bottom: 20px;
     }
   }
 </style>

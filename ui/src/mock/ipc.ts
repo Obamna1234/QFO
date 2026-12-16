@@ -128,10 +128,13 @@ function startInfo(): StartInfo {
 
 type Args = Record<string, unknown>;
 
+// ?scene=resume starts empty, as QFO does, and restores the last session.
+let restored = scene !== "resume";
+
 function handle(cmd: string, a: Args): unknown {
   switch (cmd) {
     case "queue_state":
-      return state();
+      return restored ? state() : { ...state(), order: [], total_bytes: 0, total_ms: 0 };
     case "queue_rows":
       return (a.ids as number[]).map((id) => rows.get(id)).filter(Boolean);
     case "queue_move": {
@@ -180,7 +183,7 @@ function handle(cmd: string, a: Args): unknown {
     case "choose_destination":
       return destination;
     case "destination":
-      return destination;
+      return restored ? destination : null;
     case "list_volumes":
       return volumes;
     case "plan_transfer":
@@ -193,6 +196,7 @@ function handle(cmd: string, a: Args): unknown {
     case "cancel_transfer":
       return null;
     case "restore_session":
+      restored = true;
       return scene === "resume"
         ? {
             state: state(),

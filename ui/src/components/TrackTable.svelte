@@ -589,4 +589,9 @@
       display: none;
     }
   }
+  @media (max-width: 1279px) {
+    .queue {
+      margin: 0 20px;
+    }
+  }
 </style>

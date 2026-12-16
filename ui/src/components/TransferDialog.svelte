@@ -379,7 +379,7 @@
 <style>
   .dialog.opts {
     width: 960px;
-    max-width: 100%;
+    max-width: calc(100vw - 48px);
   }
   .dialog:focus {
     outline: none;
@@ -571,7 +571,7 @@
     display: block;
     color: var(--text-3);
   }
-  @media (max-width: 900px) {
+  @media (max-width: 760px) {
     .cols {
       grid-template-columns: 1fr;
     }
