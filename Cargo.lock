@@ -2527,6 +2527,7 @@ dependencies = [
  "qfo-core",
  "regex",
  "serde",
+ "unicode-normalization",
 ]
 
 [[package]]

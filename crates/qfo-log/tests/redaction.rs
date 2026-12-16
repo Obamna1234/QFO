@@ -312,6 +312,52 @@ fn uncontrolled_text_is_scrubbed_conservatively() {
     );
 }
 
+/// R4, P-L5: names are matched in one Unicode form, without invisible
+/// characters, whatever form they come in.
+#[test]
+fn names_match_in_any_unicode_form() {
+    let nfd = |s: &str| {
+        s.replace('é', "e\u{301}")
+            .replace('ë', "e\u{308}")
+            .replace('Ñ', "N\u{303}")
+            .replace('ú', "u\u{301}")
+    };
+    // José (a context user) in decomposed form, and with a zero-width
+    // space inside.
+    assert_eq!(
+        text(&nfd("user José is not allowed")),
+        "user <USER> is not allowed"
+    );
+    assert_eq!(
+        text("user Jo\u{200b}sé is not allowed"),
+        "user <USER> is not allowed"
+    );
+    assert_eq!(
+        text("user ＪＯＳÉ is not allowed"),
+        "user <USER> is not allowed"
+    );
+    // A home folder with a decomposed or zero-width user name, with full
+    // file names on.
+    let ctx = ScrubContext::new(&["/home/Zoë Ñandú"], &["zq7user"]);
+    for input in [
+        nfd("/home/Zoë Ñandú/Music/a.mp3"),
+        "/home/Zo\u{200b}ë Ñandú/Music/a.mp3".to_string(),
+        "/home/zq7\u{200b}user/Music/a.mp3".to_string(),
+    ] {
+        let log = Log::new(ctx.clone());
+        log.record(Entry::info().text(input.clone()));
+        log.record(Entry::info().file_path(input.clone()));
+        for l in log.view(0, true).lines {
+            assert_eq!(l.text, "<HOME>/Music/a.mp3", "{input:?}");
+        }
+    }
+    // A typed name in one form is hidden in free text in the other.
+    let log = Log::new(ctx);
+    log.record(Entry::info().tag(nfd("Café Ñandú")));
+    log.record(Entry::info().text("tag Café Ñandú unreadable"));
+    assert_eq!(log.view(0, true).lines[1].text, "tag <tag-1> unreadable");
+}
+
 /// The junk-text list from the brief (Sevbify), in every kind of field.
 #[test]
 fn junk_text_list() {
@@ -346,11 +392,8 @@ fn junk_text_list() {
     for (input, want) in &cases {
         assert_eq!(text(input), *want, "{input:?}");
     }
-    // The escaped control looks like a path ("evil\u{202e}3pm.exe"): hidden.
-    assert_eq!(
-        text(&format!("evil{rlo}3pm.exe")),
-        "<folder-1>\\<file-1>.exe"
-    );
+    // Invisible and reordering characters are dropped from free text.
+    assert_eq!(text(&format!("evil{rlo}3pm.exe")), "<text>.exe");
     assert!(text(&long).len() <= 2100);
 
     // As file names, tags and device names they are all hidden, and the

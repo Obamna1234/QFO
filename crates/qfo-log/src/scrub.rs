@@ -21,7 +21,7 @@
 
 use crate::entry::{Entry, Field, Fix, Part};
 use crate::find::{find_ext_names, find_file_urls, find_paths, find_quoted_names};
-use crate::redact::{self, neutralize, Segs};
+use crate::redact::{self, neutralize, normalize, Segs};
 use crate::vocab;
 use std::collections::{HashMap, HashSet};
 
@@ -136,7 +136,7 @@ impl ScrubContext {
     pub fn new<H: AsRef<str>, U: AsRef<str>>(homes: &[H], users: &[U]) -> Self {
         let mut ctx = ScrubContext::default();
         for h in homes {
-            let parts = split(h.as_ref());
+            let parts = split(&normalize(h.as_ref()));
             let (root, start) = root_of(&parts);
             let comps: Vec<String> = parts[start..].iter().map(|(_, c)| lower(c)).collect();
             if comps.is_empty() || root == Root::Relative {
@@ -154,7 +154,7 @@ impl ScrubContext {
     }
 
     fn add_user(&mut self, u: &str) {
-        let u = lower(u.trim());
+        let u = lower(normalize(u).trim());
         if !u.is_empty() && !self.users.contains(&u) {
             self.users.push(u);
         }
@@ -803,7 +803,7 @@ impl Scrubber<'_> {
     /// common word or part of a system message.
     pub fn text(&mut self, raw: &str) -> (String, usize) {
         let decoded = crate::find::percent_decode(raw);
-        let mut segs = Segs::new(neutralize(&decoded, MAX_TEXT_CHARS));
+        let mut segs = Segs::new(neutralize(&normalize(&decoded), MAX_TEXT_CHARS));
         self.file_urls(&mut segs);
         redact::links(&mut segs);
         self.free_paths(&mut segs);
@@ -820,7 +820,7 @@ impl Scrubber<'_> {
     }
 
     fn name(&mut self, raw: &str, file: bool) -> String {
-        let s = neutralize(raw, MAX_NAME_CHARS);
+        let s = neutralize(&normalize(raw), MAX_NAME_CHARS);
         if self.is_user(&s) {
             return "<USER>".into();
         }
@@ -864,32 +864,32 @@ impl Scrubber<'_> {
             Field::Bytes(n) => (format_bytes(*n), 0),
             Field::Text(t) => self.text(t),
             Field::FilePath(p) => {
-                let s = neutralize(p, MAX_PATH_CHARS);
+                let s = neutralize(&normalize(p), MAX_PATH_CHARS);
                 count(self.path(&s, PathKind::File))
             }
             Field::FolderPath(p) => {
-                let s = neutralize(p, MAX_PATH_CHARS);
+                let s = neutralize(&normalize(p), MAX_PATH_CHARS);
                 count(self.path(&s, PathKind::Folder))
             }
             Field::FileName(n) => count(self.name(n, true)),
             Field::FolderName(n) => count(self.name(n, false)),
             Field::Tag(t) => {
-                let s = neutralize(t, MAX_NAME_CHARS);
+                let s = neutralize(&normalize(t), MAX_NAME_CHARS);
                 let p = numbered("tag", self.st.tags.number(&s));
                 self.st.sweep.add(&s, Kind::Tag, &p);
                 (p, 1)
             }
             Field::Device(d) => {
-                let s = neutralize(d, MAX_NAME_CHARS);
+                let s = neutralize(&normalize(d), MAX_NAME_CHARS);
                 (self.device_placeholder(&s), 1)
             }
             Field::Serial(d) => {
-                let s = neutralize(d, MAX_NAME_CHARS);
+                let s = neutralize(&normalize(d), MAX_NAME_CHARS);
                 self.st.sweep.add(&s, Kind::Serial, "<device-serial>");
                 ("<device-serial>".into(), 1)
             }
             Field::User(u) => {
-                let s = neutralize(u, MAX_NAME_CHARS);
+                let s = neutralize(&normalize(u), MAX_NAME_CHARS);
                 self.learn_user(&s);
                 ("<USER>".into(), 1)
             }

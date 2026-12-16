@@ -107,6 +107,16 @@ fn is_combining(c: char) -> bool {
         | '\u{fe20}'..='\u{fe2f}')
 }
 
+/// The form every value is matched in (finding R4): invisible and
+/// reordering characters removed (a zero-width space inside a user name
+/// must not hide it from the scrubber), then Unicode compatibility
+/// normalisation (NFKC: "e" plus a combining accent is "é", a full-width
+/// "Ｂｏｂ" is "Bob").
+pub fn normalize(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.chars().filter(|&c| !is_invisible(c)).nfkc().collect()
+}
+
 /// Makes text safe to show on one line of the log: ANSI escape sequences
 /// are removed; newlines, tabs and other control characters, and invisible
 /// or reordering characters, become visible escapes (`\n`, `\u{202e}`);
@@ -354,6 +364,13 @@ mod tests {
         let zalgo = format!("e{}", "\u{301}".repeat(50));
         assert_eq!(neutralize(&zalgo, 100).chars().count(), 3);
         assert_eq!(neutralize("日本語 🎵 é", 100), "日本語 🎵 é");
+    }
+
+    #[test]
+    fn normalize_composes_and_drops_invisibles() {
+        assert_eq!(normalize("Zoe\u{308} N\u{303}andu\u{301}"), "Zoë Ñandú");
+        assert_eq!(normalize("zq7\u{200b}user\u{202e}"), "zq7user");
+        assert_eq!(normalize("Ｂｏｂ"), "Bob");
     }
 
     #[test]
