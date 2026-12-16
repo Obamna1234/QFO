@@ -294,6 +294,10 @@ function cli(...args) {
 }
 
 function real(p) {
+  // QFO saves canonical Windows paths with the verbatim prefix (\\?\D:\...),
+  // which Node's realpathSync cannot walk. Drop it first.
+  if (p.startsWith("\\\\?\\UNC\\")) p = "\\\\" + p.slice(8);
+  else if (p.startsWith("\\\\?\\")) p = p.slice(4);
   return realpathSync(p);
 }
 

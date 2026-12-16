@@ -32,6 +32,22 @@ function svelteFiles(dir) {
   );
 }
 
+/** The component source without its `<tag ...>...</tag>` blocks (any case), so only markup is checked. */
+function withoutBlocks(src, tag) {
+  const lower = src.toLowerCase();
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const open = lower.indexOf("<" + tag, at);
+    if (open < 0) return out + src.slice(at);
+    const close = lower.indexOf("</" + tag, open);
+    out += src.slice(at, open);
+    if (close < 0) return out;
+    const end = lower.indexOf(">", close);
+    at = end < 0 ? src.length : end + 1;
+  }
+}
+
 describe("every text surface uses safeText (C2-L3)", () => {
   // Backend text: messages and fixes of errors and issues, names of files,
   // folders, drives, phones and queues, tags, sources and log text.
@@ -39,7 +55,7 @@ describe("every text surface uses safeText (C2-L3)", () => {
   it("no component shows backend text without it", () => {
     const bad = [];
     for (const f of svelteFiles(UI)) {
-      const markup = readFileSync(f, "utf8").replace(/<script[\s\S]*?<\/script>/g, "").replace(/<style[\s\S]*?<\/style>/g, "");
+      const markup = withoutBlocks(withoutBlocks(readFileSync(f, "utf8"), "script"), "style");
       for (const m of markup.matchAll(EXTERNAL)) {
         const expr = m[1].trim();
         // An attribute's value ({...} right after "="): a condition or handler, not shown text.
