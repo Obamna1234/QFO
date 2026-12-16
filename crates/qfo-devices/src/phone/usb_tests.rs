@@ -12,6 +12,7 @@ fn limits() -> Limits {
         io_timeout: Duration::from_millis(300),
         wait_for_session: Duration::from_millis(400),
         transaction: Duration::from_secs(2),
+        busy_wait: Duration::from_millis(5),
     }
 }
 
@@ -546,4 +547,35 @@ impl std::io::Read for BackendReader<'_> {
         self.pos += n as u64;
         Ok(n)
     }
+}
+
+/// R-L3: a phone that is busy for a moment is asked again (at most 5
+/// more times) instead of failing the whole transfer.
+#[test]
+fn a_busy_phone_is_asked_again() {
+    let phone = FakePhone::new();
+    let h = phone.file(0, "a.mp3", b"x");
+    let b = connect(&phone);
+    let id = format!("{h:08x}");
+    let infos = |phone: &FakePhone| {
+        phone
+            .lock()
+            .log
+            .iter()
+            .filter(|(op, _)| *op == ptp::OP_GET_OBJECT_INFO)
+            .count()
+    };
+    let before = infos(&phone);
+    phone.lock().refuse.extend([ptp::RC_DEVICE_BUSY; 3]);
+    assert_eq!(b.info(KEY, &id).unwrap().name, "a.mp3");
+    assert_eq!(infos(&phone) - before, 4);
+
+    // Busy for good: given up after 1 + 5 tries.
+    let before = infos(&phone);
+    phone.lock().refuse.extend([ptp::RC_DEVICE_BUSY; 10]);
+    let e = b.info(KEY, &id).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+    assert_eq!(infos(&phone) - before, 6);
+    phone.lock().refuse.clear();
+    assert_eq!(b.info(KEY, &id).unwrap().name, "a.mp3");
 }

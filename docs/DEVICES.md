@@ -175,7 +175,9 @@ request to a phone (command, data, answer) may take 60 seconds in all,
 however slowly the phone sends its answer; past that it is cancelled. A
 phone that can't be opened, or whose connection broke, is tried again
 after 4 seconds, then 8, 16 and so on up to 5 minutes, until it is ready
-or unplugged.
+or unplugged. A request the phone answers with "device busy" (Android
+does this for a moment, say while its media scanner runs) is asked again
+up to 5 times, half a second apart, before it counts as an error.
 
 ## How a transfer to a phone works
 

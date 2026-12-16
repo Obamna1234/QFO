@@ -52,6 +52,11 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// How long one request (command, data, answer) may take in all. A read
 /// is at most 1 MB, which a phone sends in well under a second.
 const TRANSACTION_LIMIT: Duration = Duration::from_secs(60);
+/// How often a request a phone answers with "device busy" is asked
+/// again, and how long QFO waits before each time (R-L3: Android says
+/// busy for a moment, for instance while its media scanner runs).
+const BUSY_RETRIES: u32 = 5;
+const BUSY_WAIT: Duration = Duration::from_millis(500);
 
 fn usb_err(e: io::Error) -> io::Error {
     match e.kind() {
@@ -342,6 +347,8 @@ pub(crate) struct Limits {
     /// How long one request may take in all, however the phone drips its
     /// answer (finding SS1).
     pub transaction: Duration,
+    /// How long to wait before asking a busy phone again.
+    pub busy_wait: Duration,
 }
 
 impl Default for Limits {
@@ -350,6 +357,7 @@ impl Default for Limits {
             io_timeout: IO_TIMEOUT,
             wait_for_session: WAIT_FOR_SESSION,
             transaction: TRANSACTION_LIMIT,
+            busy_wait: BUSY_WAIT,
         }
     }
 }
@@ -560,6 +568,7 @@ impl Session {
     }
 
     /// A transaction that must succeed; returns its data and parameters.
+    /// A phone that says it is busy is asked again a few times (R-L3).
     fn ok(
         &mut self,
         op: u16,
@@ -567,11 +576,18 @@ impl Session {
         data_out: Option<&[u8]>,
         in_cap: usize,
     ) -> io::Result<(Vec<u32>, Vec<u8>)> {
-        let (r, data) = self.transact(op, params, data_out, in_cap)?;
-        if r.code != ptp::RC_OK {
-            return Err(response_error(r.code));
+        let mut tries = 0;
+        loop {
+            let (r, data) = self.transact(op, params, data_out, in_cap)?;
+            match r.code {
+                ptp::RC_OK => return Ok((r.params, data)),
+                ptp::RC_DEVICE_BUSY if tries < BUSY_RETRIES => {
+                    tries += 1;
+                    std::thread::sleep(self.limits.busy_wait);
+                }
+                code => return Err(response_error(code)),
+            }
         }
-        Ok((r.params, data))
     }
 
     fn device_info(&mut self) -> io::Result<ptp::DeviceInfo> {
