@@ -6,7 +6,8 @@
 use crate::audio::{has_audio_extension, sniff_reader};
 use crate::destfs::DestFs;
 use crate::error::{ErrorCode, QfoError};
-use crate::fsinfo::{self, FsInfo};
+use crate::fsinfo::{self, FsInfo, FsKind};
+use crate::journal::{EntryStatus, Journal};
 use crate::manifest::Manifest;
 use crate::naming::{
     clean_line, fold_key, names_clash, numbered_prefix, sanitize_name_with_limit, with_counter,
@@ -15,6 +16,7 @@ use crate::naming::{
 use crate::queue::{Track, TrackId};
 use crate::srcfile::{open_source, SourceError, SourceId};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +56,14 @@ impl OrderMethod {
     }
 }
 
+/// The order method QFO suggests for a destination. Numbered names plus
+/// ordered dates works whichever way a player sorts (by name or by date),
+/// and costs nothing extra on any file system, so it is the suggestion for
+/// every plain drive. Phones (milestone 4) may differ.
+pub fn recommended_method(_kind: FsKind) -> OrderMethod {
+    OrderMethod::Both
+}
+
 /// How bad a preflight issue is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +82,29 @@ pub struct PlanIssue {
     /// Queue position (0-based), if about one file.
     pub index: Option<usize>,
     pub message: String,
+    /// A fix for this finding, where the code's general one would mislead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+impl PlanIssue {
+    /// What the user can do about it.
+    pub fn fix(&self) -> &str {
+        self.fix
+            .as_deref()
+            .unwrap_or_else(|| self.code.suggested_fix())
+    }
+}
+
+/// An unfinished earlier run of the same transfer, found in the journal:
+/// starting this plan resumes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ResumeInfo {
+    /// Files already copied (or skipped) by the earlier run.
+    pub done: usize,
+    pub total: usize,
+    /// Bytes of those files.
+    pub bytes: u64,
 }
 
 /// One file of a plan.
@@ -127,16 +160,32 @@ pub struct Plan {
     pub total_bytes: u64,
     /// Bytes kept free on top of the files (a small margin for the file system).
     pub margin_bytes: u64,
+    /// Bytes of QFO's own leftover partial files (`.qfo-part`) that the
+    /// transfer removes before copying: free for this transfer (Q12).
+    pub reclaim_bytes: u64,
     pub playlist_name: Option<String>,
     /// Files in the destination folder that an earlier QFO transfer wrote
     /// (listed in its manifest, same size). The transfer option
     /// `replace_earlier` removes those not part of this transfer, after it
     /// has verified every new file.
     pub earlier_files: Vec<String>,
+    /// Set when this plan continues an unfinished transfer (finding Q4).
+    pub resume: Option<ResumeInfo>,
     pub issues: Vec<PlanIssue>,
 }
 
 impl Plan {
+    /// Whether what is left to copy fits in the free space (counting QFO's
+    /// leftover partial files as free), with the margin; `None` if the free
+    /// space is not known.
+    pub fn fits(&self) -> Option<bool> {
+        let free = self.fs.free_bytes?.saturating_add(self.reclaim_bytes);
+        let left = self
+            .total_bytes
+            .saturating_sub(self.resume.map(|r| r.bytes).unwrap_or(0));
+        Some(free >= left.saturating_add(self.margin_bytes))
+    }
+
     /// Whether any issue blocks the transfer.
     pub fn is_blocked(&self) -> bool {
         self.issues.iter().any(|i| i.severity == Severity::Error)
@@ -150,18 +199,7 @@ impl Plan {
     /// A fingerprint of what this plan writes where, used to match a resume
     /// journal to the transfer it belongs to.
     pub fn id(&self) -> String {
-        let mut h = blake3::Hasher::new();
-        h.update(self.dest_dir.to_string_lossy().as_bytes());
-        h.update(&[0]);
-        h.update(format!("{:?}", self.method).as_bytes());
-        for f in &self.files {
-            h.update(&[0]);
-            h.update(f.source.to_string_lossy().as_bytes());
-            h.update(&[0]);
-            h.update(&f.size.to_le_bytes());
-            h.update(f.dest_name.as_bytes());
-        }
-        h.finalize().to_hex()[..32].to_string()
+        plan_id(&self.dest_dir, self.method, &self.files)
     }
 
     /// The modification-time step between files on this destination.
@@ -192,12 +230,28 @@ pub fn timestamp_for(base: SystemTime, index: usize, step: Duration) -> SystemTi
     base + step * u32::try_from(index).unwrap_or(u32::MAX)
 }
 
+fn plan_id(dest_dir: &Path, method: OrderMethod, files: &[PlannedFile]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(dest_dir.to_string_lossy().as_bytes());
+    h.update(&[0]);
+    h.update(format!("{method:?}").as_bytes());
+    for f in files {
+        h.update(&[0]);
+        h.update(f.source.to_string_lossy().as_bytes());
+        h.update(&[0]);
+        h.update(&f.size.to_le_bytes());
+        h.update(f.dest_name.as_bytes());
+    }
+    h.finalize().to_hex()[..32].to_string()
+}
+
 fn issue(severity: Severity, code: ErrorCode, index: Option<usize>, message: String) -> PlanIssue {
     PlanIssue {
         severity,
         code,
         index,
         message,
+        fix: None,
     }
 }
 
@@ -232,6 +286,8 @@ pub fn plan(
             "the destination is a network or device path; QFO only copies to drives on this computer",
         ));
     }
+    let places = fsinfo::Places::read();
+    places.check(dest_dir, "The destination")?;
     if !fs.is_dir(dest_dir) {
         return Err(QfoError::new(
             ErrorCode::E116,
@@ -240,6 +296,7 @@ pub fn plan(
     }
     let dest_dir = std::fs::canonicalize(dest_dir)
         .map_err(|e| QfoError::new(ErrorCode::E116, format!("cannot open the destination: {e}")))?;
+    places.check(&dest_dir, "The destination")?;
     let mut info = match &opts.fs_override {
         Some(i) => i.clone(),
         None => fsinfo::detect(&dest_dir).unwrap_or_else(|_| FsInfo::unknown()),
@@ -254,7 +311,7 @@ pub fn plan(
     let total = tracks.len();
     let mut total_bytes: u64 = 0;
     let mut renamed_for_safety = 0usize;
-    let mut existing = 0usize;
+    let mut existing: Vec<String> = Vec::new();
 
     for (i, t) in tracks.iter().enumerate() {
         let original = t.file_name();
@@ -354,7 +411,7 @@ pub fn plan(
             }
         }
         if fs.exists(&target).unwrap_or(false) {
-            existing += 1;
+            existing.push(name.clone());
         }
         let display = {
             let title = t.tags.title.clone().unwrap_or_else(|| original.clone());
@@ -385,27 +442,103 @@ pub fn plan(
             ),
         ));
     }
+    // QFO's own files are not "already there" (finding Q4): those an
+    // unfinished run of this very transfer wrote are resumed, and those an
+    // earlier transfer wrote are reported as such (E117) below.
+    let journal = opts
+        .journal_dir
+        .as_ref()
+        .and_then(|d| Journal::load_for(d, &dest_dir).ok().flatten());
+    let mut manifest = opts
+        .journal_dir
+        .as_ref()
+        .map(|d| Manifest::load_for(d, &dest_dir))
+        .unwrap_or_else(|| Manifest::new(&dest_dir));
+    // An unfinished run of another transfer: what it wrote is QFO's too
+    // (the transfer records it in the manifest when it starts).
+    let (journal, other) = match journal {
+        Some(j) if !j.completed && j.plan_id == plan_id(&dest_dir, opts.method, &files) => {
+            (Some(j), None)
+        }
+        j => (None, j),
+    };
+    if let Some(o) = &other {
+        manifest.record_journal(o);
+    }
+    let recorded = manifest.by_name();
+    let mut ours: HashSet<String> = HashSet::new();
+    let resume = journal.as_ref().map(|j| {
+        for e in &j.entries {
+            if let Some(n) = &e.final_name {
+                ours.insert(fold_key(n));
+            }
+        }
+        let finished = || {
+            j.entries
+                .iter()
+                .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+        };
+        ResumeInfo {
+            done: finished().count(),
+            total: j.entries.len(),
+            bytes: finished().map(|e| e.size).sum(),
+        }
+    });
+    let existing = existing
+        .iter()
+        .filter(|n| {
+            let k = fold_key(n);
+            !ours.contains(&k) && !recorded.contains_key(&k)
+        })
+        .count();
     if existing > 0 {
-        issues.push(issue(
+        let mut i = issue(
             Severity::Warning,
             ErrorCode::E106,
             None,
-            format!("{existing} file(s) already exist in the destination folder"),
-        ));
+            format!(
+                "{existing} file(s) with the same name already exist in the destination folder"
+            ),
+        );
+        i.fix = Some(
+            "Choose below whether to keep both, skip or replace them, or pick an empty folder."
+                .into(),
+        );
+        issues.push(i);
     }
 
+    // Space (finding Q12): files an unfinished run already copied need
+    // none, and QFO's partial files from a run that was stopped (or
+    // killed) are removed before copying, so their space counts as free.
     let margin_bytes = (16 * 1024 * 1024u64).max(total_bytes / 100);
+    let parts: HashSet<&str> = journal
+        .iter()
+        .chain(other.iter())
+        .flat_map(|j| j.entries.iter().filter_map(|e| e.part_name.as_deref()))
+        .collect();
+    let reclaim_bytes: u64 = if parts.is_empty() {
+        0
+    } else {
+        fs.list(&dest_dir)
+            .map(|l| {
+                l.iter()
+                    .filter(|f| parts.contains(f.name.as_str()))
+                    .map(|f| f.size)
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let needed = total_bytes
+        .saturating_sub(resume.map(|r| r.bytes).unwrap_or(0))
+        .saturating_add(margin_bytes);
     if let Some(free) = info.free_bytes {
-        if total_bytes.saturating_add(margin_bytes) > free {
+        let free = free.saturating_add(reclaim_bytes);
+        if needed > free {
             issues.push(issue(
                 Severity::Error,
                 ErrorCode::E104,
                 None,
-                format!(
-                    "not enough free space: {} needed (with margin), {} free",
-                    total_bytes.saturating_add(margin_bytes),
-                    free
-                ),
+                format!("not enough free space: {needed} needed (with margin), {free} free"),
             ));
         }
     }
@@ -414,13 +547,11 @@ pub fn plan(
     let mut earlier_files = Vec::new();
     let mut foreign_numbered = 0usize;
     if let Ok(listing) = fs.list(&dest_dir) {
-        let manifest = opts
-            .journal_dir
-            .as_ref()
-            .map(|d| Manifest::load_for(d, &dest_dir));
-        let recorded = manifest.as_ref().map(|m| m.by_name()).unwrap_or_default();
         for f in &listing {
             let key = fold_key(&f.name);
+            if ours.contains(&key) {
+                continue;
+            }
             match recorded.get(&key) {
                 Some(e) if e.size == f.size && crate::transfer::is_qfo_written_kind(&f.name) => {
                     earlier_files.push(f.name.clone())
@@ -477,8 +608,10 @@ pub fn plan(
         files,
         total_bytes,
         margin_bytes,
+        reclaim_bytes,
         playlist_name,
         earlier_files,
+        resume,
         issues,
     })
 }

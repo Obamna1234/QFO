@@ -1,15 +1,159 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app;
+mod commands;
+mod dto;
+mod grants;
+
+#[cfg(test)]
+mod app_tests;
+
+use app::{App, Emit, EV_CLOSE_REQUESTED, EV_DROP};
+use std::sync::Arc;
+use std::time::Duration;
+use tauri::{DragDropEvent, Emitter, Manager, RunEvent, WindowEvent};
+
+/// How often the drive list is refreshed.
+const VOLUME_POLL: Duration = Duration::from_secs(2);
+
+/// Keeps the drive watcher alive for the app's lifetime.
+struct Watcher(#[allow(dead_code)] qfo_devices::VolumeWatch);
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .run(tauri::generate_context!())
-        .expect("error while running QFO");
+        .setup(|app| {
+            let handle = app.handle().clone();
+            // The resume journals live in the app's own data folder.
+            let journal_dir = app.path().app_data_dir()?.join("journals");
+            std::fs::create_dir_all(&journal_dir)?;
+            let emit: Emit = Arc::new(move |name, payload| {
+                let _ = handle.emit(name, payload);
+            });
+            let session_dir = app.path().app_data_dir()?.join("session");
+            let state = Arc::new(App::new(journal_dir, emit).with_session_dir(session_dir));
+            let watched = Arc::clone(&state);
+            let watch = qfo_devices::watch_volumes(VOLUME_POLL, move |v| watched.set_volumes(v));
+            app.manage(state);
+            app.manage(Watcher(watch));
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing while a transfer runs asks first (finding Q4); the
+            // session is kept either way.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<Arc<App>>();
+                if state.status().running {
+                    api.prevent_close();
+                    let _ = window.emit(EV_CLOSE_REQUESTED, ());
+                } else {
+                    let _ = state.save_session();
+                }
+                return;
+            }
+            // Files and folders dropped onto the window: the paths come
+            // from the operating system, so they are what the user chose.
+            let WindowEvent::DragDrop(drag) = event else {
+                return;
+            };
+            match drag {
+                DragDropEvent::Enter { .. } => {
+                    let _ = window.emit(EV_DROP, serde_json::json!({ "state": "enter" }));
+                }
+                DragDropEvent::Leave => {
+                    let _ = window.emit(EV_DROP, serde_json::json!({ "state": "leave" }));
+                }
+                DragDropEvent::Drop { paths, .. } => {
+                    let state = Arc::clone(&*window.state::<Arc<App>>());
+                    let paths = paths.clone();
+                    // Scanning big folders takes a while: not on the UI thread.
+                    std::thread::spawn(move || state.add_dropped(&paths));
+                }
+                _ => {}
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::queue_state,
+            commands::queue_rows,
+            commands::queue_move,
+            commands::queue_remove,
+            commands::queue_undo,
+            commands::queue_redo,
+            commands::queue_sort,
+            commands::queue_search,
+            commands::add_files,
+            commands::add_folder,
+            commands::save_queue,
+            commands::load_queue,
+            commands::choose_destination,
+            commands::destination,
+            commands::list_volumes,
+            commands::plan_transfer,
+            commands::start_transfer,
+            commands::retry_transfer,
+            commands::pause_transfer,
+            commands::resume_transfer,
+            commands::cancel_transfer,
+            commands::transfer_status,
+            commands::verify_transfer,
+            commands::restore_session,
+            commands::resume_session,
+            commands::stop_and_close,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building QFO")
+        .run(|handle, event| {
+            // Quitting from the menu or the dock (Cmd+Q) does not close the
+            // window first: ask here too while a transfer runs.
+            if let RunEvent::ExitRequested { api, code, .. } = event {
+                let state = handle.state::<Arc<App>>();
+                if code.is_none() && state.status().running {
+                    api.prevent_exit();
+                    let _ = handle.emit(EV_CLOSE_REQUESTED, ());
+                } else {
+                    let _ = state.save_session();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
+    /// Q3: every native dialog is released once it closes (a leaked GTK
+    /// file chooser froze the window during transfers).
+    #[test]
+    fn every_dialog_is_released() {
+        let src = include_str!("commands.rs");
+        let dialogs =
+            src.matches(".blocking_pick_").count() + src.matches(".blocking_save_").count();
+        let released = src.matches("release_dialogs(&app);").count();
+        assert!(dialogs >= 5);
+        assert_eq!(dialogs, released);
+        // Q10: and every command that opens one claims the single dialog
+        // slot first, so repeated clicks never queue up more dialogs.
+        for f in src.split("#[tauri::command]").skip(1) {
+            if f.contains(".blocking_pick_") || f.contains(".blocking_save_") {
+                let claim = f.find("state.begin_dialog()").unwrap_or(usize::MAX);
+                let open = f.find(".blocking_").unwrap();
+                assert!(claim < open, "{}", &f[..f.find('{').unwrap_or(0)]);
+            }
+        }
+    }
+
+    /// Q13: the app and the command-line tool build different binaries,
+    /// so neither overwrites the other in target/.
+    #[test]
+    fn the_app_binary_is_not_the_cli_binary() {
+        let app = include_str!("../Cargo.toml");
+        // A Windows checkout may turn line endings into CRLF.
+        let cli = include_str!("../../crates/qfo-cli/Cargo.toml").replace("\r\n", "\n");
+        assert!(app.contains("name = \"qfo-app\""));
+        assert!(!app.contains("[[bin]]"));
+        assert!(cli.contains("[[bin]]\nname = \"qfo\"\n"));
+        assert!(include_str!("../tauri.conf.json").contains("\"productName\": \"QFO\""));
+    }
+
     #[test]
     fn config_uses_the_qfo_identifier() {
         let conf = include_str!("../tauri.conf.json");

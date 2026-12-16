@@ -120,19 +120,48 @@ impl Manifest {
 
     /// Records a file QFO wrote (replacing any entry with the same name).
     pub fn record(&mut self, name: &str, size: u64, hash: &str) {
-        let key = fold_key(name);
-        self.files.retain(|f| fold_key(&f.name) != key);
-        self.files.push(ManifestEntry {
+        self.record_all(std::iter::once(ManifestEntry {
             name: name.to_string(),
             size,
             hash: hash.to_string(),
-        });
+        }));
+    }
+
+    /// Records files QFO wrote, replacing entries with the same names (a
+    /// later one of `entries` wins over an earlier one). Linear in the
+    /// number of files: calling [`Manifest::record`] once per file was
+    /// quadratic, and took minutes at the end of a 100,000-file transfer
+    /// (finding Q2).
+    pub fn record_all(&mut self, entries: impl IntoIterator<Item = ManifestEntry>) {
+        let mut new: Vec<ManifestEntry> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for e in entries {
+            match at.entry(fold_key(&e.name)) {
+                std::collections::hash_map::Entry::Occupied(o) => new[*o.get()] = e,
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(new.len());
+                    new.push(e);
+                }
+            }
+        }
+        if new.is_empty() {
+            return;
+        }
+        self.files.retain(|f| !at.contains_key(&fold_key(&f.name)));
+        self.files.extend(new);
     }
 
     /// Forgets the entry for `name`, if any.
     pub fn forget(&mut self, name: &str) {
-        let key = fold_key(name);
-        self.files.retain(|f| fold_key(&f.name) != key);
+        self.forget_all(std::iter::once(fold_key(name)));
+    }
+
+    /// Forgets the entries with these folded names ([`fold_key`]).
+    pub fn forget_all(&mut self, keys: impl IntoIterator<Item = String>) {
+        let keys: std::collections::HashSet<String> = keys.into_iter().collect();
+        if !keys.is_empty() {
+            self.files.retain(|f| !keys.contains(&fold_key(&f.name)));
+        }
     }
 
     /// Records every file a journal says QFO copied and verified.
@@ -140,14 +169,16 @@ impl Manifest {
         if j.dest_dir != self.dest_dir {
             return;
         }
-        for e in &j.entries {
-            if e.status != EntryStatus::Done {
-                continue;
+        self.record_all(j.entries.iter().filter_map(|e| {
+            match (e.status, &e.final_name, &e.hash) {
+                (EntryStatus::Done, Some(name), Some(hash)) => Some(ManifestEntry {
+                    name: name.clone(),
+                    size: e.size,
+                    hash: hash.clone(),
+                }),
+                _ => None,
             }
-            if let (Some(name), Some(hash)) = (&e.final_name, &e.hash) {
-                self.record(name, e.size, hash);
-            }
-        }
+        }));
     }
 }
 

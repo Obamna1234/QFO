@@ -52,6 +52,9 @@ jobs:
       - name: Frontend (svelte-check + vite build)
         run: npm run build
 
+      - name: Frontend unit tests (vitest)
+        run: npm test
+
       - name: Formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
@@ -60,4 +63,6 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests (includes privacy guard tests)
-        run: cargo test --workspace --locked
+        # --no-fail-fast: one failing crate must not hide the results of the
+        # others (on Windows and macOS only qfo-app's tests ran once).
+        run: cargo test --workspace --locked --no-fail-fast

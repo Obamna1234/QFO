@@ -6,8 +6,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:mock": "vite --mode mock",
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
     "build": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && vite build",
+    "build:mock": "vite build --mode mock --outDir ../dist-mock",
+    "test": "vitest run",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -21,6 +24,7 @@
     "svelte": "^5.61.1",
     "svelte-check": "^4.8.1",
     "typescript": "^6.0.3",
-    "vite": "^8.4.4"
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   }
 }

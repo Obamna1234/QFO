@@ -54,6 +54,9 @@ pub enum Event {
         files: usize,
         total_bytes: u64,
         resume_from: usize,
+        /// Bytes already in place: of the files before `resume_from`, and
+        /// of later ones finished earlier. Progress counts on from here.
+        bytes_done: u64,
     },
     PartCleanedUp {
         name: String,
@@ -73,6 +76,8 @@ pub enum Event {
         index: usize,
         file_bytes: u64,
         file_size: u64,
+        /// Of the whole plan, counting files already in place before this
+        /// run (see `TransferStarted::bytes_done`).
         bytes_done: u64,
         bytes_total: u64,
         bytes_per_sec: u64,

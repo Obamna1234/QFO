@@ -116,6 +116,12 @@ pub trait DestFs: Send + Sync {
         let (f, id) = open_regular(path)?;
         Ok((id, f.metadata()?.len()))
     }
+    /// Which mounted volume holds the folder `dir` (Unix: its device
+    /// number), if known. Tells a removed destination folder from an
+    /// unplugged drive (finding Q11).
+    fn volume_id(&self, _dir: &Path) -> Option<u64> {
+        None
+    }
 }
 
 /// Opens an existing destination file for reading the way source files are
@@ -185,6 +191,19 @@ impl DestFs for StdFs {
 
     fn is_dir(&self, path: &Path) -> bool {
         fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+    }
+
+    fn volume_id(&self, dir: &Path) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(dir).ok().map(|m| m.dev())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            None
+        }
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {

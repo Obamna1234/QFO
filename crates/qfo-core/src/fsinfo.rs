@@ -154,12 +154,220 @@ pub fn windows_path_is_local(path: &str) -> bool {
         && (p.len() == 6 || p[6] == '\\')
 }
 
+/// Whether a file system type name (from `/proc/self/mountinfo` on Linux
+/// or `f_fstypename` on macOS) is a network file system: the files live on
+/// another computer, so QFO refuses it (finding R5).
+pub fn is_network_fs_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n
+        .strip_prefix("fuse.")
+        .or_else(|| n.strip_prefix("fuse3."))
+        .unwrap_or(&n);
+    matches!(
+        n,
+        "nfs"
+            | "nfs4"
+            | "smbfs"
+            | "smb3"
+            | "cifs"
+            | "afpfs"
+            | "webdav"
+            | "davfs"
+            | "davfs2"
+            | "sshfs"
+            | "ftp"
+            | "ftpfs"
+            | "curlftpfs"
+            | "afs"
+            | "ncpfs"
+            | "ncp"
+            | "ceph"
+            | "glusterfs"
+            | "lustre"
+            | "gvfsd-fuse"
+            | "rclone"
+            | "s3fs"
+            | "9p"
+    )
+}
+
+/// The drive letter a Windows path starts with (`C:\...`, `\\?\C:\...`).
+pub fn windows_drive_letter(path: &str) -> Option<char> {
+    let rest = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix("//?/"))
+        .unwrap_or(path);
+    let mut chars = rest.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), Some(':')) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// The text of a verbatim Windows path to a drive letter without its
+/// `\\?\` prefix (`\\?\C:\Music` gives `C:\Music`); `None` for any other
+/// path. Canonicalising a path on Windows adds that prefix, while mount
+/// points, drive roots and the paths the user chose have none, and
+/// `Path::starts_with` treats the two forms as different prefixes.
+pub fn strip_verbatim_disk(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\'))
+        .then_some(rest)
+}
+
+/// `path` in the form used to compare it with mount points: on Windows
+/// without the `\\?\X:` verbatim prefix ([`strip_verbatim_disk`]); as is
+/// elsewhere.
+pub fn comparable_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if cfg!(windows) {
+        if let Some(rest) = path.to_str().and_then(strip_verbatim_disk) {
+            return std::borrow::Cow::Owned(rest.into());
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// The network file systems mounted on this computer, read once without
+/// touching any of them (a stalled share can make every call on it hang).
+/// On Windows each path's drive letter is asked instead
+/// (`GetDriveTypeW`, which does not connect).
+#[derive(Debug, Clone, Default)]
+pub struct Places {
+    /// Mount points of network file systems, and of the local ones inside
+    /// them, longest match wins: `(mount point, is network)`.
+    mounts: Vec<(std::path::PathBuf, bool)>,
+}
+
+impl Places {
+    /// Reads this computer's mounts.
+    pub fn read() -> Places {
+        Places {
+            mounts: platform::mounts(),
+        }
+    }
+
+    /// From `/proc/self/mountinfo` text (Linux), for tests on every platform.
+    pub fn from_mountinfo(info: &str) -> Places {
+        let mut mounts = Vec::new();
+        for line in info.lines() {
+            let Some((left, right)) = line.split_once(" - ") else {
+                continue;
+            };
+            let (Some(mount_point), Some(fstype)) =
+                (left.split(' ').nth(4), right.split(' ').next())
+            else {
+                continue;
+            };
+            mounts.push((
+                unescape_mount(mount_point).into(),
+                is_network_fs_name(fstype),
+            ));
+        }
+        Places { mounts }
+    }
+
+    /// Whether `path` (absolute; checked as written, so pass a canonical
+    /// path where links matter) is on a network drive or share.
+    pub fn is_network(&self, path: &Path) -> bool {
+        if !is_local_path(path) {
+            return true;
+        }
+        // The scan passes canonical paths, which carry `\\?\` on Windows.
+        let plain = comparable_path(path);
+        let mut best: Option<(usize, bool)> = None;
+        for (mount, network) in &self.mounts {
+            let mount = comparable_path(mount);
+            if plain.starts_with(&mount) {
+                let len = mount.as_os_str().len();
+                if best.map(|(l, _)| len >= l).unwrap_or(true) {
+                    best = Some((len, *network));
+                }
+            }
+        }
+        best.map(|(_, n)| n).unwrap_or(false) || platform::on_remote_drive(path)
+    }
+
+    /// Refuses a path on a network drive or share with [`ErrorCode::E118`],
+    /// naming `what` ("the destination", "this file", ...).
+    pub fn check(&self, path: &Path, what: &str) -> Result<(), crate::error::QfoError> {
+        if self.is_network(path) {
+            return Err(crate::error::QfoError::new(
+                crate::error::ErrorCode::E118,
+                format!(
+                    "{what} '{}' is on a network drive or share; QFO works only with drives on this computer",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Undoes the octal escapes of `/proc/self/mountinfo` (`\040` for a space).
+fn unescape_mount(s: &str) -> String {
+    s.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
 #[cfg(unix)]
 mod platform {
     use std::ffi::CString;
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
+
+    #[cfg(target_os = "linux")]
+    pub fn mounts() -> Vec<(std::path::PathBuf, bool)> {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .map(|info| super::Places::from_mountinfo(&info).mounts)
+            .unwrap_or_default()
+    }
+
+    /// The mounts from `getmntinfo(MNT_NOWAIT)`, which answers from the
+    /// kernel's table without asking any file system.
+    #[cfg(target_os = "macos")]
+    pub fn mounts() -> Vec<(std::path::PathBuf, bool)> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut buf: *mut libc::statfs = std::ptr::null_mut();
+        // SAFETY: getmntinfo stores a pointer to `n` statfs records in a
+        // buffer it owns; they are only read below, before any other call.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let n = unsafe { libc::getmntinfo(&mut buf, libc::MNT_NOWAIT) };
+        if n <= 0 || buf.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: as above; `buf` holds `n` records.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let all = unsafe { std::slice::from_raw_parts(buf, n as usize) };
+        let text = |raw: &[libc::c_char]| -> Vec<u8> {
+            raw.iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect()
+        };
+        all.iter()
+            .map(|st| {
+                let on = text(&st.f_mntonname);
+                let kind = text(&st.f_fstypename);
+                (
+                    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&on)),
+                    super::is_network_fs_name(&String::from_utf8_lossy(&kind)),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn mounts() -> Vec<(std::path::PathBuf, bool)> {
+        Vec::new()
+    }
+
+    pub fn on_remote_drive(_path: &Path) -> bool {
+        false
+    }
 
     fn c_path(path: &Path) -> io::Result<CString> {
         CString::new(path.as_os_str().as_bytes())
@@ -275,6 +483,28 @@ mod platform {
         GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW,
     };
 
+    pub fn mounts() -> Vec<(std::path::PathBuf, bool)> {
+        Vec::new()
+    }
+
+    /// Whether the path's drive letter is a mapped network drive. Asks only
+    /// the local drive table (no connection is made).
+    pub fn on_remote_drive(path: &Path) -> bool {
+        const DRIVE_REMOTE: u32 = 4;
+        let Some(letter) = super::windows_drive_letter(&path.as_os_str().to_string_lossy()) else {
+            return false;
+        };
+        let root: Vec<u16> = format!("{letter}:\\")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `root` is NUL-terminated.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE
+        }
+    }
+
     fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str()
             .encode_wide()
@@ -381,6 +611,111 @@ mod local_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A canonical Windows path (`\\?\C:\...`) is compared with mount
+    /// points and drive roots written without the prefix.
+    #[test]
+    fn verbatim_disk_prefixes_are_stripped() {
+        assert_eq!(
+            strip_verbatim_disk(r"\\?\C:\Music\a.mp3"),
+            Some(r"C:\Music\a.mp3")
+        );
+        assert_eq!(strip_verbatim_disk(r"\\?\d:"), Some("d:"));
+        assert_eq!(strip_verbatim_disk(r"\\?\d:\"), Some(r"d:\"));
+        for other in [
+            r"C:\Music",
+            r"\\?\UNC\host\share",
+            r"\\?\CC:\x",
+            r"\\?\",
+            r"\\host\share",
+            "/tmp/x",
+        ] {
+            assert_eq!(strip_verbatim_disk(other), None, "{other}");
+        }
+        #[cfg(windows)]
+        {
+            let info = "40 22 0:40 / C:\\Users\\me\\nas rw - nfs4 host:/music rw\n";
+            let p = Places::from_mountinfo(info);
+            assert!(p.is_network(Path::new(r"\\?\C:\Users\me\nas\a.mp3")));
+            assert!(p.is_network(Path::new(r"C:\Users\me\nas\a.mp3")));
+            assert!(!p.is_network(Path::new(r"\\?\C:\Users\me\local\a.mp3")));
+        }
+    }
+
+    /// R5: network file systems are found by type, longest mount wins, and
+    /// paths are compared as written.
+    #[test]
+    fn network_mounts_are_found() {
+        for n in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smbfs",
+            "smb3",
+            "afpfs",
+            "webdav",
+            "fuse.sshfs",
+            "sshfs",
+            "davfs",
+            "9p",
+        ] {
+            assert!(is_network_fs_name(n), "{n}");
+        }
+        for n in [
+            "ext4",
+            "vfat",
+            "fuseblk",
+            "fuse.exfat",
+            "apfs",
+            "msdos",
+            "tmpfs",
+            "btrfs",
+        ] {
+            assert!(!is_network_fs_name(n), "{n}");
+        }
+        let info = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+40 22 0:40 / /mnt/nas rw,relatime shared:2 - nfs4 host:/music rw
+41 40 7:0 / /mnt/nas/local rw shared:3 - ext4 /dev/loop0 rw
+42 22 0:41 / /media/me/My\\040Share rw - cifs //host/share rw
+43 22 0:42 / /home/me/remote rw - fuse.sshfs me@host:/ rw
+44 22 8:17 / /media/me/USB rw - vfat /dev/sdb1 rw
+";
+        let p = Places::from_mountinfo(info);
+        assert!(p.is_network(Path::new("/mnt/nas")));
+        assert!(p.is_network(Path::new("/mnt/nas/Album/x.mp3")));
+        assert!(!p.is_network(Path::new("/mnt/nas/local/x.mp3")));
+        assert!(!p.is_network(Path::new("/mnt/nasty/x.mp3")));
+        assert!(p.is_network(Path::new("/media/me/My Share/x.mp3")));
+        assert!(p.is_network(Path::new("/home/me/remote/Music")));
+        assert!(!p.is_network(Path::new("/home/me/Music")));
+        assert!(!p.is_network(Path::new("/media/me/USB/Music")));
+        let e = p
+            .check(Path::new("/mnt/nas/Music"), "The destination")
+            .unwrap_err();
+        assert_eq!(e.code, crate::error::ErrorCode::E118);
+        assert!(p
+            .check(Path::new("/media/me/USB"), "The destination")
+            .is_ok());
+        // Without any mounts known, only the network-path rule applies.
+        assert!(!Places::default().is_network(Path::new("/x")));
+        assert_eq!(
+            Places::default().is_network(Path::new(r"\\host\share")),
+            cfg!(windows)
+        );
+        // The real table can be read.
+        let _ = Places::read().is_network(Path::new("/"));
+    }
+
+    #[test]
+    fn windows_drive_letters() {
+        assert_eq!(windows_drive_letter(r"z:\Music"), Some('Z'));
+        assert_eq!(windows_drive_letter(r"\\?\C:\Music"), Some('C'));
+        assert_eq!(windows_drive_letter("C:"), Some('C'));
+        assert_eq!(windows_drive_letter(r"\\host\share"), None);
+        assert_eq!(windows_drive_letter("/music"), None);
+        assert_eq!(windows_drive_letter("1:"), None);
+    }
 
     #[test]
     fn names_map_to_kinds() {
