@@ -347,6 +347,21 @@ export class AppState {
     if (s) await this.queue.apply(s);
   }
 
+  /** Takes these tracks out of the queue (undoable). */
+  async removeTracks(ids: number[]): Promise<void> {
+    await this.op(() => api.queueRemove(ids));
+    this.announce(`${plural(ids.length, "track")} removed from the queue`);
+  }
+
+  /** Takes every track whose file is missing or unusable out of the queue (undoable). */
+  async removeMissingFromQueue(): Promise<number> {
+    const r = await this.run(api.removeUnavailable);
+    if (!r) return 0;
+    await this.queue.apply(r.state);
+    this.announce(`${plural(r.removed, "missing file")} removed from the queue`);
+    return r.removed;
+  }
+
   undo = () => this.op(api.queueUndo);
   redo = () => this.op(api.queueRedo);
 

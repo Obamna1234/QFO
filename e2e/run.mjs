@@ -24,7 +24,7 @@
 // Exit code: 0 if no step failed (and, when strict, none was blocked), 1 otherwise.
 
 import { spawn, spawnSync } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, extname, join, relative, resolve } from "node:path";
 import { Driver, KEY, sleep } from "./lib/webdriver.mjs";
@@ -506,6 +506,40 @@ if (cfg.only.includes("journey")) {
     if (/mixed in/.test(banner ?? "")) problems.push(`banner says "${banner}"`);
     if (problems.length) throw new Error(problems.join("; "));
     return `Replace was on by default; "${banner}"; the folder holds exactly ${files.length} files, dated in order`;
+  });
+
+  // C1-L5: a queued file swapped for a link to somewhere else. The check is
+  // refused; the dialog says which track, offers to remove it, and Esc closes
+  // it wherever the focus is.
+  await step("A queued file replaced by a link: the dialog names it and offers removal", async () => {
+    if (WIN) throw skipped("making a symbolic link needs extra rights on Windows");
+    const dir = join(work, "swapped");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "zz swapped.mp3");
+    writeFileSync(file, readFileSync(finalOrder?.[0] ?? join(libRoot, "missing")));
+    const n0 = (await queue()).order.length;
+    answer(file);
+    await click("Add files");
+    await until(async () => (await queue()).order.length === n0 + 1, { what: "the new track" });
+    const outside = join(work, "outside.mp3");
+    writeFileSync(outside, readFileSync(file));
+    rmSync(file);
+    symlinkSync(outside, file);
+    await click("Transfer", { exact: true });
+    await d.waitFor('[role=dialog][aria-labelledby="xfer-title"]');
+    const shown = await until(
+      () => d.exec('return [...document.querySelectorAll("[role=dialog] [role=alert]")].map((e) => e.textContent).join(" ")'),
+      { what: "the refused check in the dialog" },
+    );
+    if (!/QFO-E107/.test(shown) || !shown.includes("zz swapped.mp3") || !shown.includes(`track ${n0 + 1}`)) throw new Error(`the dialog says: ${shown.slice(0, 300)}`);
+    await click("Remove from queue", { within: "[role=dialog]" });
+    await until(async () => (await queue()).order.length === n0, { what: "the track to be removed" });
+    await until(() => d.exec('return !document.querySelector("[role=dialog] [role=alert]") && !document.querySelector("[role=dialog] .btn.primary").disabled'), { what: "a passing check" });
+    // Focus outside the dialog, then Esc.
+    await d.exec("document.activeElement?.blur(); document.body.focus();");
+    await d.keys(KEY.Escape);
+    await until(() => d.exec('return !document.querySelector("[role=dialog][aria-labelledby=xfer-title]")'), { what: "Esc to close the dialog" });
+    return `"${shown.trim().slice(0, 120)}…"; removed from the queue, the check passed, Esc closed the dialog`;
   });
 
   await step("Troubleshooting panel shows the activity", async () => {

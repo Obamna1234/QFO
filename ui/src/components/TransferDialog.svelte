@@ -2,7 +2,7 @@
   import { onMount, tick } from "svelte";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
-  import { api, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
+  import { api, asError, type CmdError, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
   import { bytes, clock, eta, plural, playlistFile, splitPrefix, transferSeconds } from "../lib/format";
   import { isPlugged, volumeIcon } from "../lib/devices";
   import { mixWarnings } from "../lib/transfer";
@@ -19,6 +19,8 @@
   // order by players (C1-M4).
   let replaceEarlier = $state(true);
   let plan = $state.raw<PlanSummary | null>(null);
+  /** The check itself was refused (e.g. a queued file is no longer the one added): shown here (C1-L5). */
+  let planError = $state.raw<CmdError | null>(null);
   let planning = $state(false);
   let starting = $state(false);
   let prefixExamples = $state.raw<string[]>([]);
@@ -37,9 +39,17 @@
   async function refresh() {
     const mine = ++seq;
     planning = true;
-    const p = await app.run(() => api.planTransfer(request));
+    let p: PlanSummary | null = null;
+    let failed: CmdError | null = null;
+    try {
+      p = await api.planTransfer(request);
+    } catch (e) {
+      failed = asError(e);
+    }
     if (mine !== seq) return;
     planning = false;
+    planError = failed;
+    if (failed) plan = null;
     if (p) {
       plan = p;
       if (p.examples.length && method !== "sequential_timestamps") prefixExamples = p.examples;
@@ -83,12 +93,28 @@
     if (ok) onClose();
   }
 
-  function onKey(e: KeyboardEvent) {
-    if (e.key === "Escape") {
+  /** Esc closes the dialog wherever the focus is (it may have left the dialog, C1-L5). */
+  function onWindowKey(e: KeyboardEvent) {
+    if (e.key === "Escape" && !e.defaultPrevented) {
       e.preventDefault();
       onClose();
-      return;
     }
+  }
+
+  /** Takes the track the refused check named out of the queue, then checks again. */
+  async function removeNamed() {
+    const id = planError?.index != null ? app.queue.order[planError.index] : undefined;
+    if (id === undefined) return;
+    await app.removeTracks([id]);
+    await refresh();
+  }
+
+  async function removeMissing() {
+    await app.removeMissingFromQueue();
+    await refresh();
+  }
+
+  function onKey(e: KeyboardEvent) {
     if (e.key !== "Tab" || !dialog) return;
     // Keep focus inside the dialog.
     const f = Array.from(
@@ -163,6 +189,8 @@
     return `${eta(secs)} ${removable ? "over USB" : "on this computer"}`;
   });
 </script>
+
+<svelte:window onkeydown={onWindowKey} />
 
 <div class="scrim">
   <div
@@ -359,6 +387,22 @@
             {/if}
           </dl>
         </div>
+        {#if planError}
+          <ul class="issues" aria-label="The check was refused">
+            <li class="err" role="alert">
+              <Icon name="err" size={14} />
+              <span
+                ><b class="mono">{planError.code}</b> {planError.message}<small>{planError.fix}</small>
+                {#if planError.index != null}
+                  <button type="button" class="btn" onclick={removeNamed}>Remove from queue</button>
+                {/if}
+              </span>
+            </li>
+          </ul>
+        {/if}
+        {#if errors.some((i) => i.code === "QFO-E101")}
+          <button type="button" class="btn" onclick={removeMissing}>Remove missing files from the queue</button>
+        {/if}
         {#if errors.length || warnings.length}
           <ul class="issues" aria-label="Problems found">
             {#each [...errors, ...warnings].slice(0, 4) as i, n (n)}

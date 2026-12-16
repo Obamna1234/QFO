@@ -1396,13 +1396,27 @@ impl App {
                     "Add some music first.",
                 ));
             }
-            if inner
+            // A queued file that is no longer one the user chose (it was
+            // replaced by a link to somewhere else): named, with its
+            // position, so the interface can offer to remove it (C1-L5).
+            if let Some((i, t)) = inner
                 .queue
                 .tracks()
                 .iter()
-                .any(|t| !inner.grants.allows(&t.path))
+                .enumerate()
+                .find(|(_, t)| !inner.grants.allows(&t.path))
             {
-                return Err(CmdError::not_granted());
+                return Err(CmdError::new(
+                    "QFO-E107",
+                    qfo_core::Msg::new()
+                        .t("'")
+                        .file(t.file_name())
+                        .t("' (track ")
+                        .n(i + 1)
+                        .t(") is no longer the file you added: it was moved, or replaced by a link to somewhere else"),
+                    "Remove it from the queue, or add it again.",
+                )
+                .at(Some(i)));
             }
             let dto = destination_dto(&dest, &inner);
             (inner.queue.tracks().to_vec(), dest, dto)

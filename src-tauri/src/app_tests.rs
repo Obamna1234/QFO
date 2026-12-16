@@ -632,6 +632,33 @@ fn a_destination_another_qfo_is_sending_to_is_refused_at_start() {
     }
 }
 
+/// C1-L5: a queued file swapped for a link to a file the user did not
+/// choose: the check is refused naming the track and its position, so the
+/// interface can offer to take it out.
+#[cfg(unix)]
+#[test]
+fn a_queued_file_swapped_for_a_link_is_named() {
+    let t = tempfile::tempdir().unwrap();
+    let (app, _) = app(t.path());
+    let src = music(t.path(), "src", &["a", "b"]);
+    let outside = music(t.path(), "outside", &["x"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.sort(SortKey::FileName, false);
+    app.set_destination(&dest).unwrap();
+    std::fs::remove_file(src.join("b.mp3")).unwrap();
+    std::os::unix::fs::symlink(outside.join("x.mp3"), src.join("b.mp3")).unwrap();
+    let e = app.plan(&request()).unwrap_err();
+    assert_eq!((e.code.as_str(), e.index), ("QFO-E107", Some(1)), "{e:?}");
+    let text = e.message.to_string();
+    assert!(text.contains("'b.mp3' (track 2)"), "{text}");
+    let id = app.queue_state().order[1];
+    app.remove(&[id]);
+    assert!(app.plan(&request()).is_ok());
+}
+
 /// C1-M2: a queued file that is gone blocks the transfer with an error
 /// naming its position; "Remove missing files from the queue" and "Skip
 /// this file" take tracks out (undoably) so the transfer can go on.

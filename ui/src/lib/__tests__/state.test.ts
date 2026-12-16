@@ -303,6 +303,19 @@ describe("rows are fetched for what is shown (C1-M3)", () => {
   });
 });
 
+describe("removing tracks from the transfer dialog (C1-L5)", () => {
+  it("removes the named track, or every missing one", async () => {
+    const app = new AppState();
+    await app.queue.apply(qs([1, 2, 3]));
+    replies.queueRemove = (ids) => qs([1, 2, 3].filter((i) => !(ids as number[]).includes(i)));
+    await app.removeTracks([2]);
+    expect(app.queue.order).toEqual([1, 3]);
+    replies.removeUnavailable = () => ({ state: qs([1]), removed: 1 });
+    expect(await app.removeMissingFromQueue()).toBe(1);
+    expect(app.queue.order).toEqual([1]);
+  });
+});
+
 describe("file dialogs (Q10)", () => {
   it("opens one dialog at a time, however fast the clicks", async () => {
     const app = new AppState();
