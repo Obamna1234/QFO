@@ -699,7 +699,9 @@ if (cfg.only.includes("journey")) {
 
 // -------------------------------------------------- the difficult user
 
-const JUNK = ["", " ", "😀🎵", "日本語のタイトル", "<b>bold</b>", "' OR 1=1 --", "../../etc/passwd", "‮gnp.exe", "x".repeat(600), "%s%s%s", "{}", "null"];
+// (The right-to-left override is built from its code point: no literal bidi
+// control characters anywhere in the repository.)
+const JUNK = ["", " ", "😀🎵", "日本語のタイトル", "<b>bold</b>", "' OR 1=1 --", "../../etc/passwd", String.fromCodePoint(0x202e) + "gnp.exe", "x".repeat(600), "%s%s%s", "{}", "null"];
 
 if (cfg.only.includes("chaos")) {
   if (!driverProc && !blockedBy) {
