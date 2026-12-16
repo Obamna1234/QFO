@@ -412,6 +412,79 @@ fn id3_tag(frames: &[Vec<u8>], claimed: Option<[u8; 4]>) -> Vec<u8> {
     t
 }
 
+/// A zlib stream that inflates to `out_len` zero bytes, built by hand (fixed
+/// Huffman codes: one literal, then 258-byte back-references), so the test
+/// needs no compression crate. About 160:1.
+fn zlib_bomb(out_len: usize) -> Vec<u8> {
+    struct Bits {
+        out: Vec<u8>,
+        acc: u64,
+        n: u32,
+    }
+    impl Bits {
+        // Deflate packs values LSB-first.
+        fn put(&mut self, value: u32, bits: u32) {
+            self.acc |= u64::from(value) << self.n;
+            self.n += bits;
+            while self.n >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.n -= 8;
+            }
+        }
+        // Huffman codes are sent most significant bit first.
+        fn code(&mut self, code: u32, bits: u32) {
+            let rev = code.reverse_bits() >> (32 - bits);
+            self.put(rev, bits);
+        }
+    }
+    let mut b = Bits {
+        out: vec![0x78, 0x9C],
+        acc: 0,
+        n: 0,
+    };
+    b.put(1, 1); // final block
+    b.put(1, 2); // fixed Huffman
+    b.code(0x30, 8); // literal 0
+    let mut left = out_len - 1;
+    while left >= 258 {
+        b.code(0xC5, 8); // length 258
+        b.code(0, 5); // distance 1
+        left -= 258;
+    }
+    for _ in 0..left {
+        b.code(0x30, 8);
+    }
+    b.code(0, 7); // end of block
+    if b.n > 0 {
+        b.put(0, 8 - b.n);
+    }
+    // Adler-32 of `out_len` zero bytes.
+    let a: u64 = 1;
+    let s2: u64 = (out_len as u64) % 65521;
+    let adler = ((s2 << 16) | a) as u32;
+    b.out.extend_from_slice(&adler.to_be_bytes());
+    b.out
+}
+
+/// An MP3 whose ID3v2.4 tag holds `frames` zlib-compressed frames that each
+/// claim and inflate to `inflated` bytes (the pen test's bomb3.mp3, smaller).
+fn id3_zlib_bomb(frames: usize, inflated: usize) -> Vec<u8> {
+    let comp = zlib_bomb(inflated);
+    let mut all = Vec::new();
+    for i in 0..frames {
+        let mut body = syncsafe(inflated as u32 & 0x0FFF_FFFF).to_vec();
+        body.extend_from_slice(&comp);
+        let id: &[u8; 4] = [b"XYZW", b"TIT2", b"COMM"][i % 3];
+        let mut f = id.to_vec();
+        f.extend_from_slice(&syncsafe(body.len() as u32));
+        f.extend_from_slice(&[0x00, 0x09]); // compressed + data length indicator
+        f.extend_from_slice(&body);
+        all.push(f);
+    }
+    id3_tag(&all, None)
+}
+
 /// Hostile files: (name, bytes).
 fn hostile_files() -> Vec<(String, Vec<u8>)> {
     let mut v: Vec<(String, Vec<u8>)> = Vec::new();
@@ -591,6 +664,34 @@ fn malformed_audio_on_disk_is_scanned_safely() {
             .filter(|i| matches!(i.kind, ScanIssueKind::NotAudio | ScanIssueKind::Unreadable))
             .count();
     assert_eq!(n, files.len());
+}
+
+/// H1: compressed ID3v2 frames are never inflated (lofty's
+/// `id3v2_compression_support` feature is off), so a zlib bomb cannot use
+/// memory. Each frame here inflates to 64 MiB; three of them used 3.2 GB
+/// with 1 GiB frames in the pen test.
+#[test]
+fn id3_compressed_frame_bomb_is_not_inflated() {
+    const INFLATED: usize = 64 * 1024 * 1024;
+    let bomb = id3_zlib_bomb(3, INFLATED);
+    assert!(bomb.len() < 2 * 1024 * 1024, "bomb is {} bytes", bomb.len());
+    let ((tags, _), peak) = peak_heap(|| read_tags_from_bytes(&bomb, "01 - bomb3.mp3"));
+    assert!(peak < INFLATED / 4, "in memory: used {peak} bytes of heap");
+    assert!(tags.title.is_some());
+
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("lib");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("bomb3.mp3"), &bomb).unwrap();
+    let (report, peak) = peak_heap(|| {
+        scan(
+            std::slice::from_ref(&dir),
+            &ScanOptions::default(),
+            &NullSink,
+        )
+    });
+    assert!(peak < INFLATED / 4, "scan: used {peak} bytes of heap");
+    assert_eq!(report.files.len(), 1);
 }
 
 #[test]
