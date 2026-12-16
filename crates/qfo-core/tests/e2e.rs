@@ -1305,6 +1305,34 @@ fn dst_change_during_a_fat_transfer_keeps_the_order() {
     assert!(v.ok(), "{:?}", v.problems);
 }
 
+/// R-L11: two sources whose names differ only by final sigma (one file on
+/// NTFS/FAT/exFAT) get distinct destination names.
+#[test]
+fn names_that_clash_on_ntfs_get_distinct_names() {
+    let t = tempfile::tempdir().unwrap();
+    write_plain(&t.path().join("a"), "λόγος.wav");
+    write_plain(&t.path().join("b"), "λόγοσ.wav");
+    let q = queue_from(
+        scan(
+            &[t.path().join("a"), t.path().join("b")],
+            &ScanOptions::default(),
+            &NullSink,
+        )
+        .files,
+    );
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let mut po = PlanOptions::new(OrderMethod::SequentialTimestamps);
+    po.fs_override = Some(FsInfo {
+        kind: FsKind::Ntfs,
+        name: "ntfs".into(),
+        free_bytes: None,
+    });
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    assert_eq!(p.files[0].dest_name, "λόγος.wav");
+    assert_eq!(p.files[1].dest_name, "λόγοσ (2).wav");
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();

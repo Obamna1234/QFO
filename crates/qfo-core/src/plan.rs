@@ -9,12 +9,12 @@ use crate::error::{ErrorCode, QfoError};
 use crate::fsinfo::{self, FsInfo};
 use crate::manifest::Manifest;
 use crate::naming::{
-    clean_line, fold_key, numbered_prefix, sanitize_name_with_limit, with_counter, NameLimit,
+    clean_line, fold_key, names_clash, numbered_prefix, sanitize_name_with_limit, with_counter,
+    NameLimit, NameSet,
 };
 use crate::queue::{Track, TrackId};
 use crate::srcfile::{open_source, SourceError, SourceId};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -241,7 +241,7 @@ pub fn plan(
     }
     let limit = info.kind.name_limit().shorter_by(PART_SUFFIX.len());
     let mut issues = Vec::new();
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used = NameSet::new();
     let mut files = Vec::with_capacity(tracks.len());
     let total = tracks.len();
     let mut total_bytes: u64 = 0;
@@ -260,7 +260,7 @@ pub fn plan(
             renamed_for_safety += 1;
         }
         let mut n = 2;
-        while !used.insert(fold_key(&name)) {
+        while !used.insert(&name) {
             name = with_counter(&sanitize_name_with_limit(&raw, limit), n, limit);
             n += 1;
         }
@@ -329,7 +329,7 @@ pub fn plan(
                 .map(|n| {
                     let n = n.to_string_lossy();
                     if info.kind.case_insensitive() {
-                        fold_key(&n) == fold_key(&name)
+                        names_clash(&n, &name)
                     } else {
                         n == name
                     }
@@ -415,7 +415,7 @@ pub fn plan(
             match recorded.get(&key) {
                 Some(e) if e.size == f.size => earlier_files.push(f.name.clone()),
                 _ => {
-                    if !used.contains(&key) && looks_numbered(&f.name) {
+                    if !used.contains(&f.name) && looks_numbered(&f.name) {
                         foreign_numbered += 1;
                     }
                 }
@@ -448,7 +448,7 @@ pub fn plan(
     let playlist_name = opts.playlist.as_ref().map(|p| {
         let mut name = sanitize_name_with_limit(&format!("{p}.m3u8"), limit);
         let mut n = 2;
-        while used.contains(&fold_key(&name)) {
+        while used.contains(&name) {
             name = with_counter(
                 &sanitize_name_with_limit(&format!("{p}.m3u8"), limit),
                 n,

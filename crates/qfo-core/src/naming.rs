@@ -300,6 +300,57 @@ pub fn fold_key(name: &str) -> String {
     name.nfkc().flat_map(char::to_lowercase).collect()
 }
 
+/// A key for comparing names the way NTFS, FAT and exFAT do: every
+/// character through a simple one-to-one upper-case mapping (their up-case
+/// tables), without normalisation. It catches clashes [`fold_key`] misses,
+/// such as final sigma `ς` / `σ` or dotless `ı` / `i` (finding R-L11).
+pub fn upcase_key(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut u = c.to_uppercase();
+            match (u.next(), u.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// Whether two names are the same file on a case-insensitive destination
+/// (by either [`fold_key`] or [`upcase_key`]).
+pub fn names_clash(a: &str, b: &str) -> bool {
+    fold_key(a) == fold_key(b) || upcase_key(a) == upcase_key(b)
+}
+
+/// A set of names that treats clashing names (see [`names_clash`]) as equal.
+#[derive(Debug, Clone, Default)]
+pub struct NameSet {
+    fold: std::collections::HashSet<String>,
+    up: std::collections::HashSet<String>,
+}
+
+impl NameSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a name clashing with `name` is in the set.
+    pub fn contains(&self, name: &str) -> bool {
+        self.fold.contains(&fold_key(name)) || self.up.contains(&upcase_key(name))
+    }
+
+    /// Adds `name`; returns false (and adds nothing) if a clashing name is
+    /// already in the set.
+    pub fn insert(&mut self, name: &str) -> bool {
+        if self.contains(name) {
+            return false;
+        }
+        self.fold.insert(fold_key(name));
+        self.up.insert(upcase_key(name));
+        true
+    }
+}
+
 /// The zero-padded position prefix for item `position` (1-based) in a list of
 /// `total` items, at least three digits wide and growing with the list:
 /// `numbered_prefix(3, 120)` is `"003"`, `numbered_prefix(7, 1500)` is `"0007"`.
@@ -435,6 +486,24 @@ pub enum NaturalChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-L11: names NTFS/FAT/exFAT treat as the same file (one-to-one
+    /// upper-casing) clash even where NFKC + lower-casing differs.
+    #[test]
+    fn upcase_clashes_are_caught() {
+        assert!(names_clash("Σοφίας.mp3", "ΣΟΦΊΑΣ.mp3"));
+        assert!(names_clash("λόγος.mp3", "λόγοσ.mp3")); // final sigma
+        assert!(names_clash("ıx.mp3", "ix.mp3")); // dotless i
+        assert!(names_clash("ABC.mp3", "abc.MP3"));
+        assert!(!names_clash("a.mp3", "b.mp3"));
+        assert_ne!(fold_key("λόγος"), fold_key("λόγοσ"));
+        let mut set = NameSet::new();
+        assert!(set.insert("λόγος.mp3"));
+        assert!(!set.insert("ΛΌΓΟΣ.MP3"));
+        assert!(!set.insert("λόγοσ.mp3"));
+        assert!(set.contains("ΛΌΓΟς.mp3"));
+        assert!(set.insert("other.mp3"));
+    }
 
     fn safe(n: &str) {
         assert!(!n.is_empty());

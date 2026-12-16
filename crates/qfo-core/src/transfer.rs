@@ -19,7 +19,7 @@ use crate::events::{Event, EventSink};
 use crate::fsinfo::FsKind;
 use crate::journal::{EntryStatus, Journal, JournalLock};
 use crate::manifest::Manifest;
-use crate::naming::{fold_key, with_counter};
+use crate::naming::{fold_key, with_counter, NameSet};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
 use crate::srcfile::{open_source, SourceError};
 use serde::{Deserialize, Serialize};
@@ -474,7 +474,10 @@ impl Run<'_> {
             resume_from: start,
         });
 
-        let planned: HashSet<String> = plan.files.iter().map(|f| fold_key(&f.dest_name)).collect();
+        let mut planned = NameSet::new();
+        for f in &plan.files {
+            planned.insert(&f.dest_name);
+        }
         let base = UNIX_EPOCH + Duration::from_secs(journal.base_time_secs);
         let step = Duration::from_secs(journal.step_secs.max(1));
         let mut done_bytes: u64 = 0;
@@ -624,7 +627,7 @@ impl Run<'_> {
         i: usize,
         journal: &mut Journal,
         manifest: &Manifest,
-        planned: &HashSet<String>,
+        planned: &NameSet,
         times: Option<Times>,
         buf: &mut [u8],
         done_bytes: &mut u64,
@@ -734,7 +737,7 @@ impl Run<'_> {
                     let mut n = 2;
                     loop {
                         let candidate = with_counter(&pf.dest_name, n, limit);
-                        if !planned.contains(&fold_key(&candidate)) && !exists(&candidate)? {
+                        if !planned.contains(&candidate) && !exists(&candidate)? {
                             name = candidate;
                             break;
                         }
