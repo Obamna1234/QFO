@@ -72,10 +72,36 @@ pub struct ScanIssue {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ScanReport {
     pub files: Vec<ScannedFile>,
+    /// The first [`MAX_SCAN_ISSUES`] issues.
     pub issues: Vec<ScanIssue>,
+    /// Issues past the first [`MAX_SCAN_ISSUES`]: counted, not kept.
+    pub more_issues: usize,
     /// File names (case-insensitively) shared by more than one file. They are
     /// all kept; the destination plan gives them distinct names.
     pub same_names: Vec<String>,
+}
+
+/// The most issues a scan keeps; past them it only counts (finding SS2:
+/// a folder of a million unusable files used to keep a million issues).
+pub const MAX_SCAN_ISSUES: usize = 1_000;
+
+impl ScanReport {
+    /// Keeps `issue` if fewer than [`MAX_SCAN_ISSUES`] are kept, else
+    /// counts it. Returns whether it was kept.
+    pub fn add_issue(&mut self, issue: ScanIssue) -> bool {
+        if self.issues.len() < MAX_SCAN_ISSUES {
+            self.issues.push(issue);
+            true
+        } else {
+            self.more_issues += 1;
+            false
+        }
+    }
+
+    /// How many issues the scan had, kept or not.
+    pub fn issue_count(&self) -> usize {
+        self.issues.len() + self.more_issues
+    }
 }
 
 struct Walker<'a> {
@@ -96,7 +122,7 @@ impl Walker<'_> {
             kind,
             path: path.to_string_lossy().into_owned(),
         });
-        self.report.issues.push(ScanIssue {
+        self.report.add_issue(ScanIssue {
             kind,
             path: path.to_path_buf(),
             detail,

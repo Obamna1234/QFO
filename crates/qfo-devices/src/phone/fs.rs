@@ -903,12 +903,14 @@ struct Scan<'a> {
 
 impl Scan<'_> {
     fn issue(&mut self, kind: ScanIssueKind, path: PathBuf, detail: Option<String>) {
-        self.bytes += path.as_os_str().len() + detail.as_ref().map_or(0, String::len);
         self.sink.emit(Event::ScanIssue {
             kind,
             path: path.to_string_lossy().into_owned(),
         });
-        self.report.issues.push(ScanIssue { kind, path, detail });
+        let bytes = path.as_os_str().len() + detail.as_ref().map_or(0, String::len);
+        if self.report.add_issue(ScanIssue { kind, path, detail }) {
+            self.bytes += bytes;
+        }
     }
 
     fn cancelled(&mut self) -> bool {

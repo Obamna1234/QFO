@@ -5,7 +5,7 @@
 
 use qfo_core::events::{NullSink, ScanIssueKind};
 use qfo_core::phonepath::PhonePath;
-use qfo_core::scan::ScanOptions;
+use qfo_core::scan::{ScanOptions, MAX_SCAN_ISSUES};
 use qfo_devices::phone::fs::{
     scan_phone, scan_phone_with, PhoneFs, LISTING_CACHE_BYTES, PHONE_MAX_ENTRIES, PHONE_SCAN_BYTES,
     TAG_READ_BUDGET,
@@ -35,6 +35,8 @@ enum Mode {
     Tree,
     /// A folder that lists itself, and one MP3.
     SelfLoop,
+    /// This many entries QFO cannot use (names with a separator).
+    BadNames(usize),
 }
 
 struct Evil {
@@ -113,6 +115,9 @@ impl PhoneBackend for Evil {
                 obj("loop", "loop", true, 0),
                 obj(&format!("{n}m"), "a.mp3", false, mp3),
             ],
+            Mode::BadNames(count) => (0..count)
+                .map(|i| obj(&format!("b{i}"), format!("{long}/{i}.mp3"), false, mp3))
+                .collect(),
         })
     }
     fn info(&self, _: &str, id: &str) -> io::Result<ObjectInfo> {
@@ -268,4 +273,17 @@ fn a_folder_inside_itself_is_entered_once() {
     assert_eq!(r.files.len(), 2, "{:?}", r.issues);
     assert_eq!(b.lists.load(Ordering::Relaxed), 2);
     assert!(r.issues.iter().any(|i| i.kind == ScanIssueKind::LinkLoop));
+}
+
+/// SS2: a phone listing 50,000 entries QFO cannot use (with long names)
+/// makes it keep only the first MAX_SCAN_ISSUES issues; the rest are
+/// counted.
+#[test]
+fn a_phone_full_of_bad_names_keeps_few_issues() {
+    let b = Arc::new(Evil::new(Mode::BadNames(50_000)));
+    let fs = PhoneFs::new(Arc::clone(&b) as Arc<dyn PhoneBackend>);
+    let r = scan_phone(&fs, &[root()], &ScanOptions::default(), &NullSink);
+    assert!(r.files.is_empty());
+    assert_eq!(r.issues.len(), MAX_SCAN_ISSUES);
+    assert_eq!(r.issue_count(), 50_000);
 }

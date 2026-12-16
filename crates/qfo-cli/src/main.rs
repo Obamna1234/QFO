@@ -153,13 +153,16 @@ fn cmd_scan(a: &Args) -> Result<Output, Failure> {
     let mut text = format!(
         "{} audio file(s) found, {} issue(s)\n",
         report.files.len(),
-        report.issues.len()
+        report.issue_count()
     );
     for f in &report.files {
         text.push_str(&format!("  {}\n", shown_path(&f.path)));
     }
     for i in &report.issues {
         text.push_str(&format!("  ! {:?}: {}\n", i.kind, shown_path(&i.path)));
+    }
+    if report.more_issues > 0 {
+        text.push_str(&format!("  ! ...and {} more\n", report.more_issues));
     }
     Ok(Output::Done(text, to_json(&report)))
 }

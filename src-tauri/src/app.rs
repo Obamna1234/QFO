@@ -518,6 +518,7 @@ impl App {
         let report = scan(paths, &opts, &qfo_core::events::NullSink);
         let mut inner = self.lock();
         let added = report.files.len();
+        let skipped = report.issue_count();
         inner
             .queue
             .push(report.files.into_iter().map(NewTrack::from).collect());
@@ -525,7 +526,7 @@ impl App {
         Ok(AddResult {
             state,
             added,
-            skipped: report.issues.len(),
+            skipped,
             stopped: false,
         })
     }
@@ -1119,6 +1120,7 @@ impl App {
         }
         let mut inner = self.lock();
         let added = report.files.len();
+        let skipped = report.issue_count();
         inner
             .queue
             .push(report.files.into_iter().map(NewTrack::from).collect());
@@ -1128,7 +1130,7 @@ impl App {
         Ok(AddResult {
             state,
             added,
-            skipped: report.issues.len(),
+            skipped,
             stopped: false,
         })
     }

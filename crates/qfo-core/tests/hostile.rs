@@ -1595,3 +1595,25 @@ fn damaged_journals_never_panic() {
     );
     assert_eq!(fs::read(&victim).unwrap(), b"someone else's");
 }
+
+/// SS2: a folder full of unusable files keeps only the first
+/// MAX_SCAN_ISSUES issues; the rest are counted.
+#[test]
+fn scan_issues_are_capped_and_counted() {
+    use qfo_core::scan::MAX_SCAN_ISSUES;
+    let t = tempfile::tempdir().unwrap();
+    let n = MAX_SCAN_ISSUES + 250;
+    for i in 0..n {
+        fs::write(t.path().join(format!("junk{i}.mp3")), b"not audio").unwrap();
+    }
+    let r = scan(
+        &[t.path().to_path_buf()],
+        &ScanOptions::default(),
+        &NullSink,
+    );
+    assert!(r.files.is_empty());
+    assert_eq!(r.issues.len(), MAX_SCAN_ISSUES);
+    assert_eq!(r.more_issues, 250);
+    assert_eq!(r.issue_count(), n);
+    assert!(r.issues.iter().all(|i| i.kind == ScanIssueKind::NotAudio));
+}

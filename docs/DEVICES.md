@@ -72,7 +72,9 @@ Each phone appears in the Devices sidebar with a phone icon, for example
   entries and 64 MB of paths, each folder entered once (a folder a phone
   lists inside itself is skipped), and at most 64 MB of folder listings
   kept, keyed by object id rather than by path. Past a limit QFO says the
-  search stopped and adds what it found.
+  search stopped and adds what it found. Of the files it skips, the first
+  1,000 are kept with their reason and the rest only counted (this holds
+  for drives too).
 - **Send here** opens the same browser as a folder picker, with **New folder**.
   The music goes into the folder you are in.
 
