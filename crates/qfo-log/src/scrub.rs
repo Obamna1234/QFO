@@ -15,7 +15,11 @@
 //!
 //! Every name the scrubber has replaced is remembered, and hidden again
 //! wherever it turns up later in free text (an error message that quotes
-//! a file name, say).
+//! a file name, say), however its apostrophes and quote marks are written.
+//! Names with fewer than 3 letters or digits, or only digits (a tag `Go`,
+//! a year `1999`), are not hidden elsewhere: that would hide ordinary
+//! words and numbers. They are still hidden in their own fields, and free
+//! text hides unknown words anyway.
 //!
 //! With "Include full file names", file and folder names are kept; user
 //! names, home folders, device names, serials and metadata are still
@@ -212,6 +216,18 @@ fn lower1(c: char) -> char {
     match (l.next(), l.next()) {
         (Some(a), None) => a,
         _ => c,
+    }
+}
+
+/// [`lower1`], with the other ways to write an apostrophe or a quote mark
+/// made plain, so remembered names match however they are typed (`Bob’s`
+/// is `Bob's`; finding R8). One character for one.
+fn fold1(c: char) -> char {
+    match lower1(c) {
+        '\u{2019}' | '\u{2018}' | '\u{201B}' | '\u{02BC}' | '\u{02B9}' | '\u{2032}' | '`'
+        | '\u{00B4}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201F}' | '\u{2033}' => '"',
+        l => l,
     }
 }
 
@@ -414,7 +430,7 @@ impl Sweep {
         let key: Vec<char> = raw
             .trim_matches(|c: char| !c.is_alphanumeric())
             .chars()
-            .map(lower1)
+            .map(fold1)
             .collect();
         let alnum = key.iter().filter(|c| c.is_alphanumeric()).count();
         let digits = key
@@ -514,7 +530,7 @@ impl Sweep {
         }
         segs.replace(|s| {
             let idx: Vec<(usize, char)> = s.char_indices().collect();
-            let low: Vec<char> = idx.iter().map(|&(_, c)| lower1(c)).collect();
+            let low: Vec<char> = idx.iter().map(|&(_, c)| fold1(c)).collect();
             let n = low.len();
             let byte = |i: usize| if i < n { idx[i].0 } else { s.len() };
             let mut out = Vec::new();

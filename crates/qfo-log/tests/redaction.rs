@@ -710,3 +710,20 @@ fn more_home_folders_and_the_computer_name_are_hidden() {
     assert_eq!(lines[0].text, "<HOME>/<host> backup.mp3");
     assert_eq!(lines[1].text, "<HOME>/<host>.json");
 }
+
+/// Finding R8: a remembered name matches whichever apostrophe or quote
+/// mark it is written with.
+#[test]
+fn remembered_names_match_any_apostrophe() {
+    let log = Log::new(ctx());
+    log.record(Entry::info().device("Bob's Galaxy S24"));
+    log.record(Entry::info().file_path("/home/bob/Bob’s Galaxy S24 notes.mp3"));
+    log.record(Entry::info().file_path("/home/bob/Bob`s Galaxy S24.mp3"));
+    log.record(Entry::info().device("The “Big” Player"));
+    log.record(Entry::info().file_path("/home/bob/the \"big\" player.mp3"));
+    let lines = log.view(0, true).lines;
+    assert_eq!(lines[0].text, "<device-1>");
+    assert_eq!(lines[1].text, "<HOME>/<device-1> notes.mp3");
+    assert_eq!(lines[2].text, "<HOME>/<device-1>.mp3");
+    assert_eq!(lines[4].text, "<HOME>/<device-2>.mp3");
+}
