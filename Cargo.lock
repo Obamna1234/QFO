@@ -2260,6 +2260,9 @@ name = "qfo-cli"
 version = "0.1.0"
 dependencies = [
  "qfo-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

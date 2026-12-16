@@ -5,7 +5,8 @@ use std::fmt;
 use std::io;
 
 /// A short, stable error code shown to the user and in the log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+/// Serialised as its display form, such as `"QFO-E101"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
     /// A source file is missing (deleted, moved, or its drive was removed).
     E101,
@@ -88,6 +89,12 @@ impl ErrorCode {
             ErrorCode::E116 => "Choose a folder on a connected drive as the destination.",
             ErrorCode::E199 => "Try again. If it keeps happening, copy the log and ask for help.",
         }
+    }
+}
+
+impl Serialize for ErrorCode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
     }
 }
 
