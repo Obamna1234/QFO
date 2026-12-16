@@ -1228,3 +1228,72 @@ fn the_activity_log_records_a_session_and_hides_names() {
     assert!(!app.log().debug());
     assert_eq!(app.log_view(0, false).lines[0].text, "Debug logging off");
 }
+
+/// Upgrade data test: a session saved by the earliest QFO (session format 1
+/// beside a queue file in the earliest queue format, see
+/// `crates/qfo-core/tests/fixtures/upgrade/`) is restored by today's app with
+/// nothing lost, and its transfer still runs.
+#[test]
+fn the_earliest_saved_session_is_restored_and_still_transfers() {
+    let t = tempfile::tempdir().unwrap();
+    let root = real(t.path());
+    let esc = root.to_str().unwrap().replace('\\', "\\\\");
+    let journal = root.join("journal");
+    let session = root.join("session");
+    std::fs::create_dir_all(&journal).unwrap();
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::create_dir_all(root.join("dest")).unwrap();
+    // A Windows checkout may turn line endings into CRLF.
+    let queue = include_str!("../../crates/qfo-core/tests/fixtures/upgrade/queue-v1-earliest.json")
+        .replace("\r\n", "\n")
+        .replace("@ROOT@", &esc);
+    // The fixture's file identity came from another computer (where it was
+    // saved, it matched): here it would name a different file.
+    let id = ",\n      \"source_id\": {\n        \"dev\": 2049,\n        \"ino\": 1311\n      }";
+    assert!(queue.contains(id));
+    let queue = queue.replace(id, "");
+    std::fs::write(session.join("session-queue.qfo.json"), queue).unwrap();
+    let saved = include_str!("../../crates/qfo-core/tests/fixtures/upgrade/session-v1.json")
+        .replace("@ROOT@", &esc);
+    std::fs::write(session.join("session.json"), saved).unwrap();
+    for (i, f) in [
+        "music/Night Drive/CD1/track 1.mp3",
+        "music/Night Drive/CD1/track 10.mp3",
+        "music/Voice memos/Voice memo 12.wav",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = root.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut bytes = MP3.to_vec();
+        bytes.extend_from_slice(format!("unique {i}").as_bytes());
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.send(v);
+        }
+    });
+    let app = Arc::new(App::new(journal, emit).with_session_dir(session));
+    let s = app.restore_session().expect("the old session is restored");
+    assert_eq!(s.state.name, "Road trip");
+    assert_eq!(s.state.order, [1, 3, 2], "the saved order is kept");
+    assert_eq!(s.destination.as_ref().unwrap().volume_name, "dest");
+    assert_eq!(s.unfinished, None);
+    let req = s.request.expect("the last transfer's options are kept");
+    assert_eq!(req, request());
+    let rows = app.rows(&s.state.order);
+    let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, ["Ignition", "Tunnel", "Voice memo 12"]);
+    assert_eq!(rows[0].album, "Night Drive");
+    assert_eq!((rows[0].disc, rows[0].track), (Some(1), Some(1)));
+    // The restored session transfers, with the restored options.
+    app.start(req).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    assert_eq!(end["copied"], 3, "{end}");
+    assert_eq!(end["verify"]["ok"], true, "{end}");
+}

@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "next_id": 4,
+  "tracks": [
+    {
+      "id": 1,
+      "path": "@ROOT@/music/Night Drive/CD1/track 1.mp3",
+      "size": 1234,
+      "tags": {
+        "title": "Ignition",
+        "artist": "The Lanterns",
+        "album_artist": null,
+        "album": "Night Drive",
+        "disc": 1,
+        "disc_total": 2,
+        "track": 1,
+        "track_total": 10,
+        "duration_ms": 200,
+        "year": 2019,
+        "compilation": false,
+        "from_file_name": false
+      },
+      "source_id": {
+        "dev": 2049,
+        "ino": 1311
+      }
+    },
+    {
+      "id": 3,
+      "path": "@ROOT@/music/Night Drive/CD1/track 10.mp3",
+      "size": 1234,
+      "tags": {
+        "title": "Tunnel",
+        "artist": "The Lanterns",
+        "album_artist": null,
+        "album": "Night Drive",
+        "disc": 1,
+        "disc_total": 2,
+        "track": 10,
+        "track_total": 10,
+        "duration_ms": 200,
+        "year": 2019,
+        "compilation": false,
+        "from_file_name": false
+      }
+    },
+    {
+      "id": 2,
+      "path": "@ROOT@/music/Voice memos/Voice memo 12.wav",
+      "size": 3244,
+      "tags": {
+        "title": "Voice memo 12",
+        "artist": null,
+        "album_artist": null,
+        "album": null,
+        "disc": null,
+        "disc_total": null,
+        "track": null,
+        "track_total": null,
+        "duration_ms": null,
+        "year": null,
+        "compilation": false,
+        "from_file_name": true
+      }
+    }
+  ]
+}
