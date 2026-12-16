@@ -22,12 +22,13 @@ use crate::naming::{fold_key, with_counter};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
 use crate::srcfile::{open_source, SourceError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_normalization::UnicodeNormalization;
 
 /// What to do when a file with the planned name already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -347,6 +348,38 @@ impl Run<'_> {
             }
         };
         self.clean_parts(&journal);
+        // Files an earlier run finished must still be there, whole: a file
+        // deleted or truncated since is copied again (finding R-L9).
+        if journal
+            .entries
+            .iter()
+            .any(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+        {
+            let present: HashMap<String, u64> = self
+                .fs
+                .list(&plan.dest_dir)
+                .map_err(|e| dest_error(&e, self.fs, &plan.dest_dir, "listing the destination"))?
+                .into_iter()
+                .map(|f| (f.name.nfc().collect::<String>(), f.size))
+                .collect();
+            for e in &mut journal.entries {
+                let Some(name) = e.final_name.as_deref() else {
+                    continue;
+                };
+                let size = present.get(&name.nfc().collect::<String>()).copied();
+                let still_there = match e.status {
+                    EntryStatus::Done => size == Some(e.size),
+                    EntryStatus::Skipped => size.is_some(),
+                    _ => true,
+                };
+                if !still_there {
+                    e.status = EntryStatus::Pending;
+                    e.final_name = None;
+                    e.hash = None;
+                    e.read_back = None;
+                }
+            }
+        }
         for e in &mut journal.entries {
             if e.status == EntryStatus::InProgress {
                 e.status = EntryStatus::Pending;

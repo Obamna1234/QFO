@@ -1161,6 +1161,69 @@ fn damaged_journal_is_reported_and_kept() {
     );
 }
 
+/// R-L9 / R-L12: on resume, files the journal says are done must still be
+/// there with their size; a deleted or truncated one is copied again.
+#[test]
+fn resume_recopies_files_removed_since() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 5);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("journal");
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::Both),
+        &StdFs,
+    )
+    .unwrap();
+    // Stop before the 4th file.
+    let faulty = FaultyFs::new(Faults {
+        disconnect_at_file: Some(3),
+        ..Faults::default()
+    });
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &faulty,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.file_index, Some(3));
+    // Meanwhile: file 2 is deleted, file 3 is cut short.
+    fs::remove_file(dest.join(&p.files[1].dest_name)).unwrap();
+    let f3 = dest.join(&p.files[2].dest_name);
+    let len = fs::metadata(&f3).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&f3)
+        .unwrap()
+        .set_len(len / 2)
+        .unwrap();
+
+    let r = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap();
+    assert_eq!(r.resumed_from, 1);
+    assert_eq!(r.copied, 5);
+    let v = verify_destination(&r.journal, &StdFs);
+    assert!(v.ok(), "{:?}", v.problems);
+    assert_eq!(v.hashes_matched, 5);
+    assert_eq!(r.files[1].name, p.files[1].dest_name);
+    // The changed file may be someone's own now: the conflict policy
+    // (keep both, by default) applies, so it is not overwritten.
+    assert!(r.files[2].name.ends_with("(2).wav"), "{}", r.files[2].name);
+    assert_eq!(fs::metadata(&f3).unwrap().len(), len / 2);
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();
