@@ -623,10 +623,7 @@ impl App {
         let too_large = limit
             .map(|l| p.files.iter().filter(|f| f.size > l).count())
             .unwrap_or(0);
-        let fits =
-            p.fs.free_bytes
-                .map(|f| f >= p.total_bytes.saturating_add(p.margin_bytes))
-                .unwrap_or(true);
+        let fits = p.fits().unwrap_or(true);
         Ok(PlanSummary {
             tracks: p.files.len(),
             total_bytes: p.total_bytes,

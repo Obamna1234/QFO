@@ -160,6 +160,9 @@ pub struct Plan {
     pub total_bytes: u64,
     /// Bytes kept free on top of the files (a small margin for the file system).
     pub margin_bytes: u64,
+    /// Bytes of QFO's own leftover partial files (`.qfo-part`) that the
+    /// transfer removes before copying: free for this transfer (Q12).
+    pub reclaim_bytes: u64,
     pub playlist_name: Option<String>,
     /// Files in the destination folder that an earlier QFO transfer wrote
     /// (listed in its manifest, same size). The transfer option
@@ -172,6 +175,17 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Whether what is left to copy fits in the free space (counting QFO's
+    /// leftover partial files as free), with the margin; `None` if the free
+    /// space is not known.
+    pub fn fits(&self) -> Option<bool> {
+        let free = self.fs.free_bytes?.saturating_add(self.reclaim_bytes);
+        let left = self
+            .total_bytes
+            .saturating_sub(self.resume.map(|r| r.bytes).unwrap_or(0));
+        Some(free >= left.saturating_add(self.margin_bytes))
+    }
+
     /// Whether any issue blocks the transfer.
     pub fn is_blocked(&self) -> bool {
         self.issues.iter().any(|i| i.severity == Severity::Error)
@@ -493,18 +507,38 @@ pub fn plan(
         issues.push(i);
     }
 
+    // Space (finding Q12): files an unfinished run already copied need
+    // none, and QFO's partial files from a run that was stopped (or
+    // killed) are removed before copying, so their space counts as free.
     let margin_bytes = (16 * 1024 * 1024u64).max(total_bytes / 100);
+    let parts: HashSet<&str> = journal
+        .iter()
+        .chain(other.iter())
+        .flat_map(|j| j.entries.iter().filter_map(|e| e.part_name.as_deref()))
+        .collect();
+    let reclaim_bytes: u64 = if parts.is_empty() {
+        0
+    } else {
+        fs.list(&dest_dir)
+            .map(|l| {
+                l.iter()
+                    .filter(|f| parts.contains(f.name.as_str()))
+                    .map(|f| f.size)
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let needed = total_bytes
+        .saturating_sub(resume.map(|r| r.bytes).unwrap_or(0))
+        .saturating_add(margin_bytes);
     if let Some(free) = info.free_bytes {
-        if total_bytes.saturating_add(margin_bytes) > free {
+        let free = free.saturating_add(reclaim_bytes);
+        if needed > free {
             issues.push(issue(
                 Severity::Error,
                 ErrorCode::E104,
                 None,
-                format!(
-                    "not enough free space: {} needed (with margin), {} free",
-                    total_bytes.saturating_add(margin_bytes),
-                    free
-                ),
+                format!("not enough free space: {needed} needed (with margin), {free} free"),
             ));
         }
     }
@@ -574,6 +608,7 @@ pub fn plan(
         files,
         total_bytes,
         margin_bytes,
+        reclaim_bytes,
         playlist_name,
         earlier_files,
         resume,

@@ -604,6 +604,62 @@ fn resume_after_unplug_and_replug() {
     }
 }
 
+/// Q12: a partial file left by a run that was stopped mid-file does not
+/// count against the free space, and files already copied need none.
+#[test]
+fn leftover_parts_and_done_files_do_not_count_against_free_space() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("journal");
+    let mut po = PlanOptions::new(OrderMethod::NumberedPrefix);
+    po.journal_dir = Some(jdir.clone());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    let size = p.files[0].size;
+    let unplugged = Unplugged(FaultyFs::new(Faults {
+        disconnect_after_bytes: Some(size * 2 + size / 2),
+        ..Faults::default()
+    }));
+    let mut o = opts(&jdir);
+    o.chunk_size = 4096;
+    TransferEngine::new()
+        .run(&p, &unplugged, &o, &TransferControl::default(), &NullSink)
+        .unwrap_err();
+    let parts = part_files(&dest);
+    assert_eq!(parts.len(), 1);
+    let part = fs::metadata(dest.join(&parts[0])).unwrap().len();
+    assert!(part > 0);
+
+    // What the drive reports as free already lacks the partial file.
+    let need = size * 2 + p.margin_bytes;
+    let with_free = |free: u64| {
+        let fs = FaultyFs::new(Faults {
+            free_bytes: Some(free),
+            ..Faults::default()
+        });
+        plan(q.tracks(), &dest, &po, &fs).unwrap()
+    };
+    let p2 = with_free(need - part);
+    assert_eq!(p2.resume.map(|r| r.done), Some(2));
+    assert_eq!(p2.reclaim_bytes, part);
+    assert_eq!(p2.fits(), Some(true));
+    assert!(
+        !p2.issues.iter().any(|i| i.code == ErrorCode::E104),
+        "{:?}",
+        p2.issues
+    );
+    let p3 = with_free(need - part - 1);
+    assert_eq!(p3.fits(), Some(false));
+    assert!(p3.issues.iter().any(|i| i.code == ErrorCode::E104));
+    // The transfer removes the part before it checks the space again.
+    let r = TransferEngine::new()
+        .run(&p2, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.copied, 4);
+    assert!(part_files(&dest).is_empty());
+}
+
 #[test]
 fn disconnect_before_a_file_starts() {
     let t = tempfile::tempdir().unwrap();
