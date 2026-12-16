@@ -28,7 +28,7 @@ use super::{
 };
 use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, Direction, In, Out, Recipient};
 use nusb::MaybeFuture;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -49,12 +49,19 @@ const TRANSFER_SIZE: usize = 256 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long QFO waits for a phone to finish cancelling.
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
+/// How long one request (command, data, answer) may take in all. A read
+/// is at most 1 MB, which a phone sends in well under a second.
+const TRANSACTION_LIMIT: Duration = Duration::from_secs(60);
 
 fn usb_err(e: io::Error) -> io::Error {
     match e.kind() {
         io::ErrorKind::ConnectionAborted => not_connected(),
         _ => e,
     }
+}
+
+fn too_slow() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the phone took too long to answer")
 }
 
 fn protocol_error(what: &str) -> io::Error {
@@ -130,7 +137,9 @@ pub(crate) trait Transport: Send {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     /// Appends what arrives on the bulk IN pipe up to the end of a short
     /// packet, stopping once `out` holds more than `cap` bytes.
-    fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()>;
+    /// Stops with a timeout at `deadline`, whatever the phone sends.
+    fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize, deadline: Instant)
+        -> io::Result<()>;
     /// How long one read or write may wait.
     fn set_timeout(&mut self, t: Duration);
     /// A class request with data to the interface (Cancel: 0x64).
@@ -226,12 +235,24 @@ impl Transport for NusbTransport {
         }
     }
 
-    fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()> {
+    fn read_to_short(
+        &mut self,
+        out: &mut Vec<u8>,
+        cap: usize,
+        deadline: Instant,
+    ) -> io::Result<()> {
         let mut msg = self.reader()?.until_short_packet();
-        (&mut msg)
-            .take(cap as u64 + 1 - (out.len() as u64).min(cap as u64 + 1))
-            .read_to_end(out)
-            .map_err(usb_err)?;
+        let mut buf = vec![0u8; TRANSFER_SIZE];
+        while out.len() <= cap {
+            if Instant::now() >= deadline {
+                return Err(too_slow());
+            }
+            let want = buf.len().min(cap + 1 - out.len());
+            match msg.read(&mut buf[..want]).map_err(usb_err)? {
+                0 => break,
+                n => out.extend_from_slice(&buf[..n]),
+            }
+        }
         if out.len() <= cap {
             msg.consume_end()
                 .map_err(|_| protocol_error("no end of message"))?;
@@ -317,6 +338,9 @@ pub(crate) struct Limits {
     pub io_timeout: Duration,
     /// How long a request waits for a file being sent to finish.
     pub wait_for_session: Duration,
+    /// How long one request may take in all, however the phone drips its
+    /// answer (finding SS1).
+    pub transaction: Duration,
 }
 
 impl Default for Limits {
@@ -324,6 +348,7 @@ impl Default for Limits {
         Limits {
             io_timeout: IO_TIMEOUT,
             wait_for_session: WAIT_FOR_SESSION,
+            transaction: TRANSACTION_LIMIT,
         }
     }
 }
@@ -332,13 +357,21 @@ impl Default for Limits {
 struct Session {
     io: Box<dyn Transport>,
     transaction: u32,
+    limits: Limits,
+    /// When the request under way must be over.
+    deadline: Option<Instant>,
 }
 
 impl Session {
     /// Opens a session over a transport (closing one an earlier run left
     /// open).
     fn open(io: Box<dyn Transport>, limits: Limits) -> io::Result<Session> {
-        let mut s = Session { io, transaction: 0 };
+        let mut s = Session {
+            io,
+            transaction: 0,
+            limits,
+            deadline: None,
+        };
         s.io.set_timeout(limits.io_timeout);
         // A clean start: whatever an earlier session left in the pipes
         // (say, after a timeout) is dropped.
@@ -397,13 +430,39 @@ impl Session {
         self.transaction
     }
 
+    /// Starts the clock for one request ([`Limits::transaction`]).
+    fn arm(&mut self) {
+        self.deadline = Some(Instant::now() + self.limits.transaction);
+    }
+
+    /// The request is over: USB transfers get their usual timeout again.
+    fn disarm(&mut self) {
+        self.deadline = None;
+        self.io.set_timeout(self.limits.io_timeout);
+    }
+
+    /// Fails once the request has taken too long; otherwise lets the next
+    /// USB transfer wait only for what is left of its time.
+    fn time_left(&mut self) -> io::Result<()> {
+        if let Some(d) = self.deadline {
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(too_slow());
+            }
+            self.io.set_timeout(left.min(self.limits.io_timeout));
+        }
+        Ok(())
+    }
+
     fn send_message(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.time_left()?;
         self.io.write(bytes)?;
         self.io.end_message()
     }
 
     fn read_exact(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
+            self.time_left()?;
             let n = self.io.read(buf)?;
             buf = &mut buf[n..];
         }
@@ -427,7 +486,11 @@ impl Session {
         };
         if h.length == u32::MAX {
             let mut v = Vec::new();
-            self.io.read_to_short(&mut v, cap)?;
+            self.time_left()?;
+            let deadline = self
+                .deadline
+                .unwrap_or_else(|| Instant::now() + self.limits.transaction);
+            self.io.read_to_short(&mut v, cap, deadline)?;
             if v.len() > cap {
                 return Err(too_much());
             }
@@ -451,8 +514,21 @@ impl Session {
     }
 
     /// One transaction: command, optional data out, optional data in (at
-    /// most `in_cap` bytes), response.
+    /// most `in_cap` bytes), response; in at most [`Limits::transaction`].
     fn transact(
+        &mut self,
+        op: u16,
+        params: &[u32],
+        data_out: Option<&[u8]>,
+        in_cap: usize,
+    ) -> io::Result<(Response, Vec<u8>)> {
+        self.arm();
+        let r = self.transact_now(op, params, data_out, in_cap);
+        self.disarm();
+        r
+    }
+
+    fn transact_now(
         &mut self,
         op: u16,
         params: &[u32],
@@ -722,9 +798,155 @@ fn fatal(e: &io::Error) -> bool {
 /// The MTP client for macOS and Linux.
 #[derive(Default)]
 pub struct UsbBackend {
+    shared: Arc<Phones>,
+}
+
+/// The phones a [`UsbBackend`] knows, shared with the threads that open
+/// them.
+#[derive(Default)]
+struct Phones {
     conns: Mutex<HashMap<String, Arc<Conn>>>,
-    /// Phones that could not be opened, by key, with when to try again.
-    failed: Mutex<HashMap<String, (PhoneInfo, Instant)>>,
+    /// Phones that could not be opened (or whose connection broke), by
+    /// key.
+    failed: Mutex<HashMap<String, Failure>>,
+    /// Phones being opened on a thread of their own.
+    connecting: Mutex<HashSet<String>>,
+}
+
+/// A phone that could not be opened or whose connection broke.
+#[derive(Clone)]
+struct Failure {
+    info: PhoneInfo,
+    /// Not tried again before this.
+    retry_at: Instant,
+    /// Failures in a row (since it was last ready).
+    count: u32,
+}
+
+/// The first wait before a failed phone is tried again; it doubles with
+/// each failure in a row, up to [`MAX_RETRY`] (finding SS1: a phone that
+/// never answers used to cost 30 s on every device scan).
+const FIRST_RETRY: Duration = Duration::from_secs(4);
+const MAX_RETRY: Duration = Duration::from_secs(300);
+
+fn retry_after(count: u32) -> Duration {
+    FIRST_RETRY
+        .saturating_mul(1 << count.saturating_sub(1).min(16))
+        .min(MAX_RETRY)
+}
+
+/// How a phone is opened (tests: a fake phone).
+type Opener = Box<dyn FnOnce() -> Result<Arc<Conn>, Box<PhoneInfo>> + Send>;
+
+impl Phones {
+    fn failed(&self, key: &str, info: PhoneInfo) {
+        if let Ok(mut f) = self.failed.lock() {
+            let count = f.get(key).map_or(0, |x| x.count) + 1;
+            f.insert(
+                key.to_string(),
+                Failure {
+                    info,
+                    retry_at: Instant::now() + retry_after(count),
+                    count,
+                },
+            );
+        }
+    }
+
+    /// What to show for the phone `key` that is plugged in, opening it on
+    /// a thread of its own if needed (finding SS1: opening a phone can
+    /// take a minute, and the device scan must go on meanwhile). `None`:
+    /// being opened.
+    fn track(self: &Arc<Self>, key: &str, open: Opener) -> Option<PhoneInfo> {
+        let existing = self.conns.lock().ok().and_then(|m| m.get(key).cloned());
+        if let Some(c) = existing {
+            if !c.dead.load(Ordering::SeqCst) {
+                let info = UsbBackend::refresh(&c);
+                if info.state == PhoneState::Ready {
+                    if let Ok(mut f) = self.failed.lock() {
+                        f.remove(key);
+                    }
+                }
+                if c.dead.load(Ordering::SeqCst) {
+                    // Broke while refreshing: tried again later.
+                    self.failed(
+                        key,
+                        PhoneInfo {
+                            state: PhoneState::Failed,
+                            ..info.clone()
+                        },
+                    );
+                }
+                return Some(info);
+            }
+            if let Ok(mut m) = self.conns.lock() {
+                m.remove(key);
+            }
+            let info = c.info.lock().map(|i| i.clone()).ok()?;
+            self.failed(
+                key,
+                PhoneInfo {
+                    state: PhoneState::Failed,
+                    ..info
+                },
+            );
+        }
+        let failure = self.failed.lock().ok().and_then(|f| f.get(key).cloned());
+        if let Some(f) = &failure {
+            if Instant::now() < f.retry_at {
+                return Some(f.info.clone());
+            }
+        }
+        let shown = failure.map(|f| f.info);
+        let started = self
+            .connecting
+            .lock()
+            .map(|mut c| c.insert(key.to_string()))
+            .unwrap_or(false);
+        if !started {
+            return shown;
+        }
+        let me = Arc::clone(self);
+        let k = key.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("qfo-phone-open".into())
+            .spawn(move || {
+                match open() {
+                    Ok(c) => {
+                        if let Ok(mut m) = me.conns.lock() {
+                            m.insert(k.clone(), c);
+                        }
+                    }
+                    Err(info) => me.failed(&k, *info),
+                }
+                if let Ok(mut c) = me.connecting.lock() {
+                    c.remove(&k);
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(mut c) = self.connecting.lock() {
+                c.remove(key);
+            }
+        }
+        shown
+    }
+
+    /// Unplugged phones: their sessions end and their failures are
+    /// forgotten.
+    fn keep_only(&self, present: &[String]) {
+        if let Ok(mut m) = self.conns.lock() {
+            m.retain(|k, c| {
+                let keep = present.contains(k);
+                if !keep {
+                    c.kill();
+                }
+                keep
+            });
+        }
+        if let Ok(mut f) = self.failed.lock() {
+            f.retain(|k, _| present.contains(k));
+        }
+    }
 }
 
 /// An MTP interface on a USB device: its number and bulk endpoints.
@@ -823,7 +1045,7 @@ impl UsbBackend {
         limits: Limits,
     ) -> Result<(), PhoneState> {
         let c = Arc::new(Conn::start(io, limits, key)?);
-        if let Ok(mut m) = self.conns.lock() {
+        if let Ok(mut m) = self.shared.conns.lock() {
             m.insert(key.to_string(), c);
         }
         Ok(())
@@ -838,6 +1060,7 @@ impl UsbBackend {
 
     fn conn(&self, key: &str) -> io::Result<Arc<Conn>> {
         let c = self
+            .shared
             .conns
             .lock()
             .ok()
@@ -850,7 +1073,7 @@ impl UsbBackend {
     }
 
     /// Opens a phone: claims its MTP interface and starts a session.
-    fn connect(&self, dev: &nusb::DeviceInfo, key: &str) -> Result<Arc<Conn>, Box<PhoneInfo>> {
+    fn connect(dev: &nusb::DeviceInfo, key: &str) -> Result<Arc<Conn>, Box<PhoneInfo>> {
         let maker = dev.manufacturer_string().unwrap_or("").to_string();
         let product = dev.product_string().unwrap_or("").to_string();
         let failed = |state| {
@@ -951,64 +1174,13 @@ impl PhoneBackend for UsbBackend {
             }
             let key = key_for(&dev);
             present.push(key.clone());
-            let existing = self
-                .conns
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&key).cloned())
-                .filter(|c| !c.dead.load(Ordering::SeqCst));
-            let conn = match existing {
-                Some(c) => c,
-                None => {
-                    // A phone that could not be opened is tried again
-                    // every few seconds (the user may close the program
-                    // holding it, or unlock it).
-                    let retry = self
-                        .failed
-                        .lock()
-                        .ok()
-                        .and_then(|f| f.get(&key).cloned())
-                        .filter(|(_, at)| at.elapsed() < Duration::from_secs(4));
-                    if let Some((info, _)) = retry {
-                        out.push(info);
-                        continue;
-                    }
-                    match self.connect(&dev, &key) {
-                        Ok(c) => {
-                            if let Ok(mut m) = self.conns.lock() {
-                                m.insert(key.clone(), Arc::clone(&c));
-                            }
-                            if let Ok(mut f) = self.failed.lock() {
-                                f.remove(&key);
-                            }
-                            c
-                        }
-                        Err(info) => {
-                            let info = *info;
-                            if let Ok(mut f) = self.failed.lock() {
-                                f.insert(key.clone(), (info.clone(), Instant::now()));
-                            }
-                            out.push(info);
-                            continue;
-                        }
-                    }
-                }
-            };
-            out.push(Self::refresh(&conn));
+            let k = key.clone();
+            let open: Opener = Box::new(move || Self::connect(&dev, &k));
+            if let Some(info) = self.shared.track(&key, open) {
+                out.push(info);
+            }
         }
-        // Unplugged phones: their sessions end.
-        if let Ok(mut m) = self.conns.lock() {
-            m.retain(|k, c| {
-                let keep = present.contains(k) && !c.dead.load(Ordering::SeqCst);
-                if !keep {
-                    c.kill();
-                }
-                keep
-            });
-        }
-        if let Ok(mut f) = self.failed.lock() {
-            f.retain(|k, _| present.contains(k));
-        }
+        self.shared.keep_only(&present);
         out
     }
 
@@ -1293,7 +1465,12 @@ impl Upload for UsbUpload {
         }
         let tid = self.tid;
         let mut s = self.session.take().ok_or_else(not_connected)?;
-        let r = s.io.end_message().and_then(|_| s.read_response(tid));
+        let r = s.io.end_message().and_then(|_| {
+            s.arm();
+            let r = s.read_response(tid);
+            s.disarm();
+            r
+        });
         match r {
             Ok(r) if r.code == ptp::RC_OK => {
                 self.conn.checkin(s);

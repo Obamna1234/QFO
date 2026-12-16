@@ -641,7 +641,12 @@ impl Transport for FakeTransport {
         Ok(n)
     }
 
-    fn read_to_short(&mut self, out: &mut Vec<u8>, cap: usize) -> io::Result<()> {
+    fn read_to_short(
+        &mut self,
+        out: &mut Vec<u8>,
+        cap: usize,
+        deadline: Instant,
+    ) -> io::Result<()> {
         if !self.current.is_empty() {
             out.append(&mut self.current);
             if self.current_short || out.len() > cap {
@@ -649,6 +654,9 @@ impl Transport for FakeTransport {
             }
         }
         loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline"));
+            }
             let p = self.packet()?;
             out.extend_from_slice(&p);
             if p.len() < PACKET || out.len() > cap {

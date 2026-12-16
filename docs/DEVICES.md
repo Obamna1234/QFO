@@ -162,6 +162,14 @@ decision:** keep this, or open the phone only while the browser is open or a
 transfer runs. The second option needs more work and means slower first
 listings.
 
+A phone is opened on a thread of its own, so a slow or silent phone never
+holds up the device list or other phones; it appears once it is open. One
+request to a phone (command, data, answer) may take 60 seconds in all,
+however slowly the phone sends its answer; past that it is cancelled. A
+phone that can't be opened, or whose connection broke, is tried again
+after 4 seconds, then 8, 16 and so on up to 5 minutes, until it is ready
+or unplugged.
+
 ## How a transfer to a phone works
 
 The same engine and checks as for drives (`crates/qfo-core/src/transfer.rs`,

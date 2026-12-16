@@ -2,6 +2,7 @@
 
 use super::fake::{FakePhone, Framing, STORAGE_KEY};
 use super::*;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 const KEY: &str = "fakephone";
@@ -10,6 +11,7 @@ fn limits() -> Limits {
     Limits {
         io_timeout: Duration::from_millis(300),
         wait_for_session: Duration::from_millis(400),
+        transaction: Duration::from_secs(2),
     }
 }
 
@@ -362,4 +364,148 @@ fn a_container_longer_than_asked_for_is_refused() {
         b.read_at(KEY, &id, 0, &mut buf).unwrap_err().kind(),
         io::ErrorKind::NotConnected
     );
+}
+
+/// SS1: a phone that drips its answer (each packet just inside the USB
+/// timeout) cannot hold a request for ever: each request has a time limit
+/// in all, with or without a known length. The session goes on after.
+#[test]
+fn a_phone_dripping_its_answer_is_cut_off() {
+    for unknown_length in [false, true] {
+        let phone = FakePhone::new();
+        let data = vec![7u8; 128 * 1024];
+        let h = phone.file(0, "a.mp3", &data);
+        let b = connect(&phone);
+        {
+            let mut p = phone.lock();
+            p.framing.drip = Some(Duration::from_millis(40));
+            p.framing.unknown_length = unknown_length;
+        }
+        let id = format!("{h:08x}");
+        let mut buf = vec![0u8; data.len()];
+        let t = Instant::now();
+        let e = b.read_at(KEY, &id, 0, &mut buf).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        // 256 packets at 40 ms would take over 10 s.
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        phone.lock().framing.drip = None;
+        assert_eq!(b.read_at(KEY, &id, 0, &mut buf).unwrap(), data.len());
+    }
+}
+
+fn failed_info(state: PhoneState) -> Box<PhoneInfo> {
+    Box::new(PhoneInfo {
+        key: KEY.into(),
+        name: "Fake".into(),
+        manufacturer: "Fake".into(),
+        model: "Fake".into(),
+        state,
+        storages: Vec::new(),
+    })
+}
+
+fn opener(phone: &FakePhone, delay: Duration, opens: &Arc<AtomicUsize>) -> Opener {
+    let io = phone.transport();
+    let opens = Arc::clone(opens);
+    Box::new(move || {
+        opens.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(delay);
+        Conn::start(io, limits(), KEY)
+            .map(Arc::new)
+            .map_err(failed_info)
+    })
+}
+
+fn failing(opens: &Arc<AtomicUsize>) -> Opener {
+    let opens = Arc::clone(opens);
+    Box::new(move || {
+        opens.fetch_add(1, Ordering::SeqCst);
+        Err(failed_info(PhoneState::Failed))
+    })
+}
+
+/// Waits until no phone is being opened.
+fn settle(p: &Phones) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !p.connecting.lock().unwrap().is_empty() {
+        assert!(Instant::now() < until, "still opening");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// SS1: a phone that is slow to open does not hold up the device scan:
+/// it is opened on a thread of its own and listed once it is open.
+#[test]
+fn opening_a_phone_does_not_hold_up_the_device_scan() {
+    let phone = FakePhone::new();
+    let p = Arc::new(Phones::default());
+    let opens = Arc::new(AtomicUsize::new(0));
+    let t = Instant::now();
+    assert!(p
+        .track(KEY, opener(&phone, Duration::from_millis(800), &opens))
+        .is_none());
+    // A second scan while it is being opened neither waits nor opens it
+    // twice.
+    assert!(p
+        .track(KEY, opener(&phone, Duration::ZERO, &opens))
+        .is_none());
+    assert!(
+        t.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        t.elapsed()
+    );
+    settle(&p);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    let info = p.track(KEY, failing(&opens)).unwrap();
+    assert_eq!(info.state, PhoneState::Ready);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
+
+/// SS1: a phone that cannot be opened is tried again less and less often
+/// (4 s, 8 s, ... up to 5 minutes), not on every device scan.
+#[test]
+fn a_phone_that_fails_is_tried_less_and_less_often() {
+    assert_eq!(retry_after(1), Duration::from_secs(4));
+    assert_eq!(retry_after(2), Duration::from_secs(8));
+    assert_eq!(retry_after(40), MAX_RETRY);
+    let p = Arc::new(Phones::default());
+    let opens = Arc::new(AtomicUsize::new(0));
+    assert!(p.track(KEY, failing(&opens)).is_none());
+    settle(&p);
+    for _ in 0..20 {
+        let info = p.track(KEY, failing(&opens)).unwrap();
+        assert_eq!(info.state, PhoneState::Failed);
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    // Its time comes: tried once more, then it waits twice as long.
+    p.failed.lock().unwrap().get_mut(KEY).unwrap().retry_at = Instant::now();
+    p.track(KEY, failing(&opens)).unwrap();
+    settle(&p);
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    let f = p.failed.lock().unwrap().get(KEY).cloned().unwrap();
+    assert_eq!(f.count, 2);
+    assert!(f.retry_at > Instant::now() + Duration::from_secs(7));
+    // Unplugged: forgotten.
+    p.keep_only(&[]);
+    assert!(p.failed.lock().unwrap().is_empty());
+}
+
+/// SS1: a phone whose connection broke (say, it stopped answering) is
+/// not opened again on the very next scan.
+#[test]
+fn a_broken_connection_is_not_reopened_at_once() {
+    let phone = FakePhone::new();
+    let p = Arc::new(Phones::default());
+    let opens = Arc::new(AtomicUsize::new(0));
+    p.track(KEY, opener(&phone, Duration::ZERO, &opens));
+    settle(&p);
+    let c = p.conns.lock().unwrap().get(KEY).cloned().unwrap();
+    c.kill();
+    let info = p.track(KEY, failing(&opens)).unwrap();
+    assert_eq!(info.state, PhoneState::Failed);
+    assert_eq!(info.name, c.info.lock().unwrap().name);
+    p.track(KEY, failing(&opens)).unwrap();
+    settle(&p);
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert!(p.conns.lock().unwrap().is_empty());
 }
