@@ -1,0 +1,264 @@
+//! Reading music tags safely.
+//!
+//! Tags come from untrusted files, so reading is bounded:
+//! - cover art and other pictures are never loaded or decoded;
+//! - lofty's per-item allocation limit is lowered to [`TAG_ALLOCATION_LIMIT`];
+//! - every text field is cleaned of control characters and capped at
+//!   [`MAX_TEXT_CHARS`] characters;
+//! - a file that cannot be parsed (or that makes the parser panic) falls back
+//!   to information taken from its file name.
+
+use crate::naming::{leading_number, split_extension};
+use lofty::config::{apply_global_options, GlobalOptions, ParseOptions, ParsingMode};
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::{Accessor, ItemKey, Tag};
+use serde::{Deserialize, Serialize};
+use std::io::{Cursor, Read, Seek};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+
+/// The longest text field QFO keeps, in characters.
+pub const MAX_TEXT_CHARS: usize = 1024;
+
+/// The most memory lofty may allocate for any one tag item.
+pub const TAG_ALLOCATION_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Track and disc numbers above this are treated as missing.
+const MAX_NUMBER: u32 = 9999;
+
+/// The metadata QFO uses for sorting and display.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrackTags {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub album: Option<String>,
+    pub disc: Option<u32>,
+    pub disc_total: Option<u32>,
+    pub track: Option<u32>,
+    pub track_total: Option<u32>,
+    pub duration_ms: Option<u64>,
+    pub year: Option<u16>,
+    pub compilation: bool,
+    /// True when the tags could not be read and the title came from the file name.
+    pub from_file_name: bool,
+}
+
+/// Cleans a text field: drops control characters, trims, caps the length.
+pub fn clean_text(s: &str) -> Option<String> {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TEXT_CHARS)
+        .collect();
+    let t = cleaned.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn number(n: Option<u32>) -> Option<u32> {
+    n.filter(|&v| v > 0 && v <= MAX_NUMBER)
+}
+
+fn parse_options() -> ParseOptions {
+    ParseOptions::new()
+        .read_cover_art(false)
+        .read_properties(true)
+        .read_tags(true)
+        .parsing_mode(ParsingMode::BestAttempt)
+}
+
+fn apply_limits() {
+    apply_global_options(
+        GlobalOptions::new()
+            .allocation_limit(TAG_ALLOCATION_LIMIT)
+            .use_custom_resolvers(false)
+            .preserve_format_specific_items(false),
+    );
+}
+
+fn year_from(tag: &Tag) -> Option<u16> {
+    if let Some(d) = tag.date() {
+        if (1..=9999).contains(&d.year) {
+            return Some(d.year);
+        }
+    }
+    for key in [ItemKey::Year, ItemKey::RecordingDate, ItemKey::ReleaseDate] {
+        if let Some(s) = tag.get_string(key) {
+            let digits: String = s.trim().chars().take(4).collect();
+            if digits.len() == 4 && digits.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(y) = digits.parse::<u16>() {
+                    if y > 0 {
+                        return Some(y);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_true(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+}
+
+/// Fills empty fields of `out` from `tag`.
+fn merge_tag(out: &mut TrackTags, tag: &Tag) {
+    fn fill(slot: &mut Option<String>, v: Option<std::borrow::Cow<'_, str>>) {
+        if slot.is_none() {
+            *slot = v.and_then(|s| clean_text(&s));
+        }
+    }
+    fill(&mut out.title, tag.title());
+    fill(&mut out.artist, tag.artist());
+    fill(&mut out.album, tag.album());
+    if out.album_artist.is_none() {
+        out.album_artist = tag.get_string(ItemKey::AlbumArtist).and_then(clean_text);
+    }
+    out.track = out.track.or(number(tag.track()));
+    out.track_total = out.track_total.or(number(tag.track_total()));
+    out.disc = out.disc.or(number(tag.disk()));
+    out.disc_total = out.disc_total.or(number(tag.disk_total()));
+    out.year = out.year.or_else(|| year_from(tag));
+    if !out.compilation {
+        out.compilation = tag
+            .get_string(ItemKey::FlagCompilation)
+            .map(is_true)
+            .unwrap_or(false);
+    }
+}
+
+/// Information taken from a file name when tags are missing or unreadable:
+/// the title is the name without its extension and leading track number.
+pub fn tags_from_file_name(file_name: &str) -> TrackTags {
+    let (stem, _) = split_extension(file_name);
+    let mut title = stem;
+    if leading_number(file_name).is_some() {
+        // Drop "Disc 2 - 05", "03 - ", "3. " and similar from the front.
+        let lower = stem.to_lowercase();
+        let mut cut = 0;
+        for word in ["disc", "disk", "cd"] {
+            if lower.starts_with(word) {
+                cut = word.len();
+                break;
+            }
+        }
+        let bytes = stem.as_bytes();
+        while cut < bytes.len() && (bytes[cut].is_ascii_digit() || b" _.-)]".contains(&bytes[cut]))
+        {
+            cut += 1;
+        }
+        if cut < stem.len() && stem.is_char_boundary(cut) {
+            title = &stem[cut..];
+        }
+    }
+    TrackTags {
+        title: clean_text(title).or_else(|| clean_text(stem)),
+        from_file_name: true,
+        ..TrackTags::default()
+    }
+}
+
+fn read_with<R: Read + Seek>(reader: R) -> Result<TrackTags, String> {
+    apply_limits();
+    let tagged = Probe::new(reader)
+        .options(parse_options())
+        .guess_file_type()
+        .map_err(|e| e.to_string())?
+        .read()
+        .map_err(|e| e.to_string())?;
+    let mut out = TrackTags::default();
+    if let Some(primary) = tagged.primary_tag() {
+        merge_tag(&mut out, primary);
+    }
+    for tag in tagged.tags() {
+        merge_tag(&mut out, tag);
+    }
+    let ms = tagged.properties().duration().as_millis();
+    if ms > 0 {
+        out.duration_ms = u64::try_from(ms).ok();
+    }
+    Ok(out)
+}
+
+fn guarded<R: Read + Seek>(reader: R) -> Result<TrackTags, String> {
+    match catch_unwind(AssertUnwindSafe(|| read_with(reader))) {
+        Ok(r) => r,
+        Err(_) => Err("the tag reader failed on this file".to_string()),
+    }
+}
+
+/// Reads tags from `path`. Never fails: on any problem it returns tags taken
+/// from the file name and the reason the real tags could not be read.
+pub fn read_tags(path: &Path) -> (TrackTags, Option<String>) {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let result = std::fs::File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| guarded(std::io::BufReader::new(f)));
+    finish(result, &file_name)
+}
+
+/// Reads tags from bytes already in memory (used by tests and fuzzing).
+pub fn read_tags_from_bytes(bytes: &[u8], file_name: &str) -> (TrackTags, Option<String>) {
+    finish(guarded(Cursor::new(bytes)), file_name)
+}
+
+fn finish(result: Result<TrackTags, String>, file_name: &str) -> (TrackTags, Option<String>) {
+    match result {
+        Ok(mut t) => {
+            if t.title.is_none() {
+                t.title = tags_from_file_name(file_name).title;
+            }
+            (t, None)
+        }
+        Err(e) => (
+            tags_from_file_name(file_name),
+            Some(e.chars().take(200).collect()),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_is_cleaned_and_capped() {
+        assert_eq!(clean_text("  a\u{0}b\r\n "), Some("ab".to_string()));
+        assert_eq!(clean_text(" \u{0} "), None);
+        let long = "x".repeat(5000);
+        assert_eq!(clean_text(&long).unwrap().chars().count(), MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn file_name_fallback() {
+        let t = tags_from_file_name("03 - Song Name.mp3");
+        assert_eq!(t.title.as_deref(), Some("Song Name"));
+        assert!(t.from_file_name);
+        let t = tags_from_file_name("Disc 2 - 05 Other.flac");
+        assert_eq!(t.title.as_deref(), Some("Other"));
+        let t = tags_from_file_name("Plain.ogg");
+        assert_eq!(t.title.as_deref(), Some("Plain"));
+        let t = tags_from_file_name("07.mp3");
+        assert_eq!(t.title.as_deref(), Some("07"));
+        let t = tags_from_file_name("");
+        assert_eq!(t.title, None);
+    }
+
+    #[test]
+    fn garbage_bytes_fall_back() {
+        let (t, err) = read_tags_from_bytes(b"not audio at all", "01 - x.mp3");
+        assert!(err.is_some());
+        assert_eq!(t.title.as_deref(), Some("x"));
+        let (_, err) = read_tags_from_bytes(b"", "a.mp3");
+        assert!(err.is_some());
+    }
+}

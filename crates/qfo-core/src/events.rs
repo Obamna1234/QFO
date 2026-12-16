@@ -1,0 +1,137 @@
+//! Structured events. The core never logs text itself: it emits [`Event`]s to
+//! an [`EventSink`], so the activity log (and its privacy scrubber) can
+//! subscribe later and decide what to show.
+
+use crate::error::ErrorCode;
+use serde::Serialize;
+use std::sync::Mutex;
+
+/// Why a scanned path was not added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanIssueKind {
+    /// A link that points outside the chosen folders.
+    LinkOutsideRoots,
+    /// A link that leads back into a folder already being scanned.
+    LinkLoop,
+    /// A link whose target does not exist.
+    BrokenLink,
+    /// The file or folder could not be read.
+    Unreadable,
+    /// The file has an audio extension but its contents are not audio.
+    NotAudio,
+    /// The same file was added twice (possibly through a link).
+    Duplicate,
+    /// The folder is nested deeper than the limit.
+    TooDeep,
+    /// The scan stopped at the maximum number of files.
+    TooManyFiles,
+    /// A chosen path does not exist.
+    Missing,
+    /// Tags could not be read; the file name was used instead.
+    TagsUnreadable,
+}
+
+/// Something that happened in the core.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    ScanStarted {
+        roots: usize,
+    },
+    ScanIssue {
+        kind: ScanIssueKind,
+        path: String,
+    },
+    ScanFinished {
+        files: usize,
+        issues: usize,
+    },
+    TransferStarted {
+        files: usize,
+        total_bytes: u64,
+        resume_from: usize,
+    },
+    PartCleanedUp {
+        name: String,
+    },
+    FileStarted {
+        index: usize,
+        name: String,
+        size: u64,
+    },
+    Progress {
+        index: usize,
+        file_bytes: u64,
+        file_size: u64,
+        bytes_done: u64,
+        bytes_total: u64,
+        bytes_per_sec: u64,
+    },
+    FileDone {
+        index: usize,
+        name: String,
+        verified: bool,
+    },
+    FileSkipped {
+        index: usize,
+        name: String,
+        reason: String,
+    },
+    Paused,
+    Resumed,
+    PlaylistWritten {
+        name: String,
+    },
+    TransferFailed {
+        code: ErrorCode,
+        message: String,
+    },
+    TransferFinished {
+        copied: usize,
+        skipped: usize,
+        bytes: u64,
+    },
+}
+
+/// Receives events. Implemented for closures, so `&|e| println!("{e:?}")` works.
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: Event);
+}
+
+impl<F: Fn(Event) + Send + Sync> EventSink for F {
+    fn emit(&self, event: Event) {
+        self(event)
+    }
+}
+
+/// Discards every event.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullSink;
+
+impl EventSink for NullSink {
+    fn emit(&self, _event: Event) {}
+}
+
+/// Keeps every event in memory (for tests and the command line).
+#[derive(Debug, Default)]
+pub struct VecSink(Mutex<Vec<Event>>);
+
+impl VecSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A copy of the events so far.
+    pub fn events(&self) -> Vec<Event> {
+        self.0.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+impl EventSink for VecSink {
+    fn emit(&self, event: Event) {
+        if let Ok(mut v) = self.0.lock() {
+            v.push(event);
+        }
+    }
+}

@@ -1,0 +1,347 @@
+//! Destination file system detection and free space.
+//!
+//! - Windows: `GetVolumePathNameW` + `GetVolumeInformationW`, `GetDiskFreeSpaceExW`.
+//! - macOS: `statfs` (`f_fstypename`), `statvfs` for free space.
+//! - Linux: `statfs` (`f_type` magic), `/proc/self/mountinfo` for FUSE mounts,
+//!   `statvfs` for free space.
+//!
+//! This is the only module in qfo-core with `unsafe` code: the calls above
+//! through `libc` / `windows-sys`, each with a fixed-size, zero-initialised
+//! output buffer.
+
+use crate::naming::NameLimit;
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+
+/// The kinds of file system QFO knows the limits of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsKind {
+    Fat32,
+    ExFat,
+    Ntfs,
+    Ext4,
+    Apfs,
+    HfsPlus,
+    Other,
+}
+
+impl FsKind {
+    /// Maps a file system name from any platform ("vfat", "msdos", "FAT32",
+    /// "exFAT", "ntfs3", "ext4", "apfs", "hfs", ...) to a kind.
+    pub fn from_name(name: &str) -> FsKind {
+        let n = name.trim().to_ascii_lowercase();
+        let n = n.strip_prefix("fuse.").unwrap_or(&n);
+        match n {
+            "vfat" | "msdos" | "fat" | "fat32" | "fat16" | "fat12" => FsKind::Fat32,
+            "exfat" => FsKind::ExFat,
+            "ntfs" | "ntfs3" | "ntfs-3g" => FsKind::Ntfs,
+            "ext4" | "ext3" | "ext2" => FsKind::Ext4,
+            "apfs" => FsKind::Apfs,
+            "hfs" | "hfsplus" | "hfs+" => FsKind::HfsPlus,
+            _ => FsKind::Other,
+        }
+    }
+
+    /// The longest file name allowed.
+    pub fn name_limit(self) -> NameLimit {
+        match self {
+            FsKind::Fat32 | FsKind::ExFat | FsKind::Ntfs | FsKind::HfsPlus => {
+                NameLimit::Utf16Units(255)
+            }
+            FsKind::Ext4 | FsKind::Apfs => NameLimit::Utf8Bytes(255),
+            FsKind::Other => NameLimit::Both(255),
+        }
+    }
+
+    /// The largest file allowed, if the limit matters for music.
+    pub fn max_file_size(self) -> Option<u64> {
+        match self {
+            FsKind::Fat32 => Some(4 * 1024 * 1024 * 1024 - 1),
+            _ => None,
+        }
+    }
+
+    /// Whether names differing only in case clash (assumed for unknown kinds).
+    pub fn case_insensitive(self) -> bool {
+        !matches!(self, FsKind::Ext4)
+    }
+
+    /// The smallest reliable step between modification times, in seconds
+    /// (FAT stores them in 2-second units; unknown kinds get the safe value).
+    pub fn mtime_step_secs(self) -> u64 {
+        match self {
+            FsKind::Fat32 | FsKind::Other => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// What QFO found out about a destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsInfo {
+    pub kind: FsKind,
+    /// The platform's own name for the file system, for the log.
+    pub name: String,
+    /// Bytes free for the current user, if known.
+    pub free_bytes: Option<u64>,
+}
+
+impl FsInfo {
+    /// Info for a file system that could not be identified.
+    pub fn unknown() -> FsInfo {
+        FsInfo {
+            kind: FsKind::Other,
+            name: "unknown".to_string(),
+            free_bytes: None,
+        }
+    }
+}
+
+/// Detects the file system holding `path` (an existing folder) and its free space.
+pub fn detect(path: &Path) -> io::Result<FsInfo> {
+    let name = platform::fs_name(path)?;
+    let free_bytes = platform::free_bytes(path).ok();
+    Ok(FsInfo {
+        kind: FsKind::from_name(&name),
+        name,
+        free_bytes,
+    })
+}
+
+/// Free bytes for the current user on the file system holding `path`.
+pub fn free_bytes(path: &Path) -> io::Result<u64> {
+    platform::free_bytes(path)
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    fn c_path(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
+    }
+
+    pub fn free_bytes(path: &Path) -> io::Result<u64> {
+        let c = c_path(path)?;
+        // SAFETY: `c` is a valid NUL-terminated string; `st` is a zeroed
+        // statvfs that the call fills in.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn fs_name(path: &Path) -> io::Result<String> {
+        let c = c_path(path)?;
+        // SAFETY: as above, with statfs.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bytes: Vec<u8> = st
+            .f_fstypename
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn fs_name(path: &Path) -> io::Result<String> {
+        let c = c_path(path)?;
+        // SAFETY: as above, with statfs.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let magic = st.f_type as u64;
+        let name = match magic {
+            0x4d44 => "vfat",
+            0x2011_BAB0 => "exfat",
+            0x5346_544e | 0x7366_746e => "ntfs",
+            0xEF53 => "ext4",
+            0x482b => "hfsplus",
+            0x6573_5546 => return Ok(fuse_name(path).unwrap_or_else(|| "fuse".to_string())),
+            other => return Ok(format!("0x{other:x}")),
+        };
+        Ok(name.to_string())
+    }
+
+    /// For FUSE mounts, the file system type from `/proc/self/mountinfo`
+    /// (such as "fuse.exfat" or "fuseblk").
+    #[cfg(target_os = "linux")]
+    fn fuse_name(path: &Path) -> Option<String> {
+        let canonical = std::fs::canonicalize(path).ok()?;
+        let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        super::best_mount(&info, &canonical)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn fs_name(_path: &Path) -> io::Result<String> {
+        Ok("unknown".to_string())
+    }
+}
+
+/// Finds the file system type of the longest mount point containing `path`
+/// in `/proc/self/mountinfo` text.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn best_mount(mountinfo: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(mount_point), Some(fstype)) = (left.split(' ').nth(4), right.split(' ').next())
+        else {
+            continue;
+        };
+        let mount_point = mount_point.replace("\\040", " ").replace("\\011", "\t");
+        let fstype = fstype.to_string();
+        if path.starts_with(&mount_point) {
+            let len = mount_point.len();
+            if best.as_ref().map(|(l, _)| len >= *l).unwrap_or(true) {
+                best = Some((len, fstype));
+            }
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn free_bytes(path: &Path) -> io::Result<u64> {
+        let w = wide(path);
+        let mut free: u64 = 0;
+        // SAFETY: `w` is NUL-terminated; the out pointers are valid or null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                w.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(free)
+    }
+
+    pub fn fs_name(path: &Path) -> io::Result<String> {
+        let w = wide(path);
+        let mut root = [0u16; 1024];
+        // SAFETY: `w` is NUL-terminated; `root` holds `root.len()` u16s.
+        let ok = unsafe { GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut name = [0u16; 64];
+        // SAFETY: `root` is NUL-terminated by the previous call; `name` holds
+        // `name.len()` u16s; unused outputs are null.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        Ok(String::from_utf16_lossy(&name[..end]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_map_to_kinds() {
+        assert_eq!(FsKind::from_name("vfat"), FsKind::Fat32);
+        assert_eq!(FsKind::from_name("FAT32"), FsKind::Fat32);
+        assert_eq!(FsKind::from_name("msdos"), FsKind::Fat32);
+        assert_eq!(FsKind::from_name("exFAT"), FsKind::ExFat);
+        assert_eq!(FsKind::from_name("fuse.exfat"), FsKind::ExFat);
+        assert_eq!(FsKind::from_name("NTFS"), FsKind::Ntfs);
+        assert_eq!(FsKind::from_name("ntfs3"), FsKind::Ntfs);
+        assert_eq!(FsKind::from_name("ext4"), FsKind::Ext4);
+        assert_eq!(FsKind::from_name("apfs"), FsKind::Apfs);
+        assert_eq!(FsKind::from_name("hfs"), FsKind::HfsPlus);
+        assert_eq!(FsKind::from_name("btrfs"), FsKind::Other);
+        assert_eq!(FsKind::from_name("fuseblk"), FsKind::Other);
+    }
+
+    #[test]
+    fn limits() {
+        assert_eq!(FsKind::Fat32.max_file_size(), Some(4_294_967_295));
+        assert_eq!(FsKind::ExFat.max_file_size(), None);
+        assert_eq!(FsKind::Ext4.name_limit(), NameLimit::Utf8Bytes(255));
+        assert_eq!(FsKind::Ntfs.name_limit(), NameLimit::Utf16Units(255));
+        assert!(!FsKind::Ext4.case_insensitive());
+        assert!(FsKind::Fat32.case_insensitive());
+        assert_eq!(FsKind::Fat32.mtime_step_secs(), 2);
+    }
+
+    #[test]
+    fn detects_the_temp_folder() {
+        let dir = std::env::temp_dir();
+        let info = detect(&dir).expect("detect");
+        assert!(!info.name.is_empty());
+        assert!(info.free_bytes.is_some());
+    }
+
+    #[test]
+    fn mountinfo_longest_match() {
+        let info = "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                    40 22 8:17 / /media/usb\\040stick rw - fuseblk /dev/sdb1 rw\n\
+                    41 22 8:18 / /media/ex rw - fuse.exfat /dev/sdc1 rw\n";
+        assert_eq!(
+            best_mount(info, Path::new("/media/usb stick/Music")).as_deref(),
+            Some("fuseblk")
+        );
+        assert_eq!(
+            best_mount(info, Path::new("/media/ex/a")).as_deref(),
+            Some("fuse.exfat")
+        );
+        assert_eq!(
+            best_mount(info, Path::new("/home/x")).as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(best_mount("garbage", Path::new("/")), None);
+    }
+}
