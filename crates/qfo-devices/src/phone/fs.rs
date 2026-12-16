@@ -44,14 +44,59 @@ const CACHED_CHUNKS: usize = 4;
 /// instead (finding SM1).
 pub const TAG_READ_BUDGET: u64 = 16 * 1024 * 1024;
 
-type FolderKey = (String, String, Vec<String>);
+/// The most bytes of folder listings a [`PhoneFs`] keeps. Past it the
+/// cache starts again (a phone can list folders without end; finding SL1).
+pub const LISTING_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// The most directory entries one scan of phone folders looks at (a
+/// drive's scan allows more: listing a phone is slower, and every entry
+/// comes from the phone).
+pub const PHONE_MAX_ENTRIES: usize = 300_000;
+/// The most bytes of paths one scan of phone folders keeps: found files,
+/// folders still to visit and issues. A phone's folders can nest 64 deep
+/// with names of 2,000 bytes; without this a scan of such a tree could
+/// fill the computer's memory (finding SL1).
+pub const PHONE_SCAN_BYTES: usize = 64 * 1024 * 1024;
+
+/// A folder on a phone: device, storage and its object id (`None`: the
+/// storage's top folder). Never a whole path, which can be long.
+type FolderKey = (String, String, Option<ObjectId>);
+
+#[derive(Default)]
+struct Cache {
+    /// Folder listings, by folder.
+    lists: HashMap<FolderKey, Vec<ObjectInfo>>,
+    /// The id of each subfolder looked up, by folder and name.
+    folders: HashMap<(FolderKey, String), ObjectId>,
+    /// About how many bytes `lists` and `folders` hold.
+    bytes: usize,
+}
+
+impl Cache {
+    fn clear(&mut self) {
+        *self = Cache::default();
+    }
+
+    /// Makes room for `n` more bytes, starting again if they would not fit.
+    fn room(&mut self, n: usize) {
+        self.bytes += n;
+        if self.bytes > LISTING_CACHE_BYTES {
+            self.clear();
+            self.bytes = n;
+        }
+    }
+}
+
+fn info_bytes(o: &ObjectInfo) -> usize {
+    std::mem::size_of::<ObjectInfo>() + o.id.len() + o.name.len()
+}
+
+fn list_bytes(l: &[ObjectInfo]) -> usize {
+    l.iter().map(info_bytes).sum::<usize>() + 64
+}
 
 struct Inner {
     backend: Arc<dyn PhoneBackend>,
-    /// Folder listings, by folder.
-    cache: Mutex<HashMap<FolderKey, Vec<ObjectInfo>>>,
-    /// Object ids of folders, by folder.
-    folders: Mutex<HashMap<FolderKey, Option<ObjectId>>>,
+    cache: Mutex<Cache>,
     caps: Option<PhoneCaps>,
 }
 
@@ -69,8 +114,8 @@ fn not_found() -> io::Error {
     io::Error::from(io::ErrorKind::NotFound)
 }
 
-fn key_of(p: &PhonePath) -> FolderKey {
-    (p.device.clone(), p.storage.clone(), p.parts.clone())
+fn key_of(p: &PhonePath, id: Option<ObjectId>) -> FolderKey {
+    (p.device.clone(), p.storage.clone(), id)
 }
 
 /// The entry named `name` in a listing: an exact match, else one that
@@ -123,7 +168,6 @@ impl PhoneFs {
             inner: Arc::new(Inner {
                 backend,
                 cache: Mutex::default(),
-                folders: Mutex::default(),
                 caps: None,
             }),
         }
@@ -136,7 +180,6 @@ impl PhoneFs {
             inner: Arc::new(Inner {
                 backend,
                 cache: Mutex::default(),
-                folders: Mutex::default(),
                 caps: Some(caps),
             }),
         })
@@ -151,65 +194,99 @@ impl PhoneFs {
         if let Ok(mut c) = self.inner.cache.lock() {
             c.clear();
         }
-        if let Ok(mut f) = self.inner.folders.lock() {
-            f.clear();
-        }
     }
 
-    /// The object id of a folder (`None`: the storage's top folder).
-    fn folder_id(&self, p: &PhonePath) -> io::Result<Option<ObjectId>> {
-        if p.parts.is_empty() {
-            return Ok(None);
-        }
-        if let Some(id) = self
-            .inner
-            .folders
-            .lock()
-            .ok()
-            .and_then(|f| f.get(&key_of(p)).cloned())
-        {
-            return Ok(id);
-        }
-        let parent = p.parent().ok_or_else(not_found)?;
-        let list = self.listing(&parent)?;
-        let name = p.name().ok_or_else(not_found)?;
-        let o = find(&list, name).ok_or_else(not_found)?;
-        if !o.is_folder {
-            return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
-        }
-        let id = Some(o.id.clone());
-        if let Ok(mut f) = self.inner.folders.lock() {
-            f.insert(key_of(p), id.clone());
+    /// About how many bytes of listings are cached (at most
+    /// [`LISTING_CACHE_BYTES`]).
+    pub fn cached_bytes(&self) -> usize {
+        self.inner.cache.lock().map(|c| c.bytes).unwrap_or(0)
+    }
+
+    /// The object id of a folder (`None`: the storage's top folder),
+    /// found from the top folder down.
+    pub fn folder_id(&self, p: &PhonePath) -> io::Result<Option<ObjectId>> {
+        let mut id: Option<ObjectId> = None;
+        for name in &p.parts {
+            let key = (key_of(p, id.clone()), name.clone());
+            let known = self
+                .inner
+                .cache
+                .lock()
+                .ok()
+                .and_then(|c| c.folders.get(&key).cloned());
+            if let Some(child) = known {
+                id = Some(child);
+                continue;
+            }
+            let list = self.listing_of(p, id.clone())?;
+            let o = find(&list, name).ok_or_else(not_found)?;
+            if !o.is_folder {
+                return Err(io::Error::new(io::ErrorKind::NotADirectory, "not a folder"));
+            }
+            if let Ok(mut c) = self.inner.cache.lock() {
+                c.room(name.len() + o.id.len() + 128);
+                c.folders.insert(key, o.id.clone());
+            }
+            id = Some(o.id.clone());
         }
         Ok(id)
     }
 
-    /// What is directly inside a folder (cached).
-    pub fn listing(&self, folder: &PhonePath) -> io::Result<Vec<ObjectInfo>> {
+    /// The object id of a folder, from what is cached only.
+    fn cached_folder_id(&self, p: &PhonePath) -> Option<Option<ObjectId>> {
+        let c = self.inner.cache.lock().ok()?;
+        let mut id: Option<ObjectId> = None;
+        for name in &p.parts {
+            id = Some(c.folders.get(&(key_of(p, id), name.clone()))?.clone());
+        }
+        Some(id)
+    }
+
+    /// What is directly inside the folder `id` of `p`'s storage (cached).
+    fn listing_of(&self, p: &PhonePath, id: Option<ObjectId>) -> io::Result<Vec<ObjectInfo>> {
+        let key = key_of(p, id);
         if let Some(l) = self
             .inner
             .cache
             .lock()
             .ok()
-            .and_then(|c| c.get(&key_of(folder)).cloned())
+            .and_then(|c| c.lists.get(&key).cloned())
         {
             return Ok(l);
         }
-        let id = self.folder_id(folder)?;
         let list = self
             .inner
             .backend
-            .list(&folder.device, &folder.storage, id.as_deref())?;
+            .list(&p.device, &p.storage, key.2.as_deref())?;
         if let Ok(mut c) = self.inner.cache.lock() {
-            c.insert(key_of(folder), list.clone());
+            c.room(list_bytes(&list));
+            c.lists.insert(key, list.clone());
         }
         Ok(list)
     }
 
+    /// What is directly inside a folder (cached).
+    pub fn listing(&self, folder: &PhonePath) -> io::Result<Vec<ObjectInfo>> {
+        let id = self.folder_id(folder)?;
+        self.listing_of(folder, id)
+    }
+
+    /// What is directly inside the folder with object id `id` (`None`: the
+    /// storage's top folder) on `p`'s device and storage (cached).
+    pub fn listing_by_id(&self, p: &PhonePath, id: Option<&str>) -> io::Result<Vec<ObjectInfo>> {
+        self.listing_of(p, id.map(str::to_string))
+    }
+
     fn update_listing(&self, folder: &PhonePath, f: impl FnOnce(&mut Vec<ObjectInfo>)) {
+        let Some(id) = self.cached_folder_id(folder) else {
+            return;
+        };
         if let Ok(mut c) = self.inner.cache.lock() {
-            if let Some(l) = c.get_mut(&key_of(folder)) {
+            let c = &mut *c;
+            if let Some(l) = c.lists.get_mut(&key_of(folder, id)) {
+                let before = list_bytes(l);
                 f(l);
+                c.bytes = (c.bytes + list_bytes(l)).saturating_sub(before);
             }
         }
     }
@@ -812,13 +889,21 @@ struct Scan<'a> {
     cancel: Arc<AtomicBool>,
     progress: &'a dyn Fn(usize),
     report: ScanReport,
-    seen: HashSet<PhonePath>,
+    /// Files added, by device, storage and object id.
+    seen: HashSet<FolderKey>,
+    /// Folders entered, by device, storage and object id: a phone can
+    /// list a folder inside itself.
+    visited: HashSet<FolderKey>,
     entries: usize,
+    /// Bytes of paths kept so far ([`PHONE_SCAN_BYTES`]).
+    bytes: usize,
+    max_entries: usize,
     stopped: bool,
 }
 
 impl Scan<'_> {
     fn issue(&mut self, kind: ScanIssueKind, path: PathBuf, detail: Option<String>) {
+        self.bytes += path.as_os_str().len() + detail.as_ref().map_or(0, String::len);
         self.sink.emit(Event::ScanIssue {
             kind,
             path: path.to_string_lossy().into_owned(),
@@ -833,22 +918,32 @@ impl Scan<'_> {
         self.stopped
     }
 
+    /// Stops the scan at its limits: files, entries or bytes of paths.
+    fn full(&mut self, path: &Path) -> bool {
+        if self.stopped {
+            return true;
+        }
+        if self.report.files.len() >= self.opts.max_files
+            || self.entries > self.max_entries
+            || self.bytes > PHONE_SCAN_BYTES
+        {
+            self.stopped = true;
+            self.issue(ScanIssueKind::TooManyFiles, path.to_path_buf(), None);
+            return true;
+        }
+        false
+    }
+
     fn file(&mut self, p: PhonePath, info: ObjectInfo) {
         let path = p.to_path();
-        if !has_audio_extension(&path) || self.cancelled() {
+        if !has_audio_extension(&path) || self.cancelled() || self.full(&path) {
             return;
         }
-        if self.report.files.len() >= self.opts.max_files {
-            if !self.stopped {
-                self.stopped = true;
-                self.issue(ScanIssueKind::TooManyFiles, path, None);
-            }
-            return;
-        }
-        if !self.seen.insert(p.clone()) {
+        if !self.seen.insert(key_of(&p, Some(info.id.clone()))) {
             self.issue(ScanIssueKind::Duplicate, path, None);
             return;
         }
+        self.bytes += path.as_os_str().len();
         if let Err(e) = check_size(&info) {
             return self.issue(ScanIssueKind::Unreadable, path, Some(e.to_string()));
         }
@@ -880,14 +975,22 @@ impl Scan<'_> {
         (self.progress)(self.report.files.len());
     }
 
-    fn folder(&mut self, p: &PhonePath, depth: usize) {
-        if self.cancelled() {
+    fn folder(&mut self, p: &PhonePath, id: Option<ObjectId>, depth: usize) {
+        if self.cancelled() || self.full(&p.to_path()) {
             return;
         }
         if depth > self.opts.max_depth {
             return self.issue(ScanIssueKind::TooDeep, p.to_path(), None);
         }
-        let mut list = match self.fs.listing(p) {
+        if !self.visited.insert(key_of(p, id.clone())) {
+            // Already entered: through a loop, or picked twice.
+            return self.issue(
+                ScanIssueKind::LinkLoop,
+                p.to_path(),
+                Some("the phone lists this folder twice".into()),
+            );
+        }
+        let mut list = match self.fs.listing_by_id(p, id.as_deref()) {
             Ok(l) => l,
             Err(e) => {
                 return self.issue(ScanIssueKind::Unreadable, p.to_path(), Some(e.to_string()))
@@ -898,11 +1001,7 @@ impl Scan<'_> {
         let mut subfolders = Vec::new();
         for o in list {
             self.entries += 1;
-            if self.entries > self.opts.max_entries {
-                if !self.stopped {
-                    self.stopped = true;
-                    self.issue(ScanIssueKind::TooManyFiles, p.to_path(), None);
-                }
+            if self.full(&p.to_path()) {
                 return;
             }
             let Some(child) = p.join(&o.name).filter(|_| is_path_part(&o.name)) else {
@@ -917,13 +1016,14 @@ impl Scan<'_> {
                 continue;
             };
             if o.is_folder {
-                subfolders.push(child);
+                self.bytes += child.to_path().as_os_str().len();
+                subfolders.push((child, o.id));
             } else {
                 self.file(child, o);
             }
         }
-        for c in subfolders {
-            self.folder(&c, depth + 1);
+        for (c, id) in subfolders {
+            self.folder(&c, Some(id), depth + 1);
         }
     }
 }
@@ -960,7 +1060,10 @@ pub fn scan_phone_with(
         progress,
         report: ScanReport::default(),
         seen: HashSet::new(),
+        visited: HashSet::new(),
         entries: 0,
+        bytes: 0,
+        max_entries: opts.max_entries.min(PHONE_MAX_ENTRIES),
         stopped: false,
     };
     for r in roots {
@@ -976,11 +1079,11 @@ pub fn scan_phone_with(
             continue;
         };
         if p.parts.is_empty() {
-            s.folder(&p, 0);
+            s.folder(&p, None, 0);
             continue;
         }
         match fs.lookup(&p) {
-            Ok(o) if o.is_folder => s.folder(&p, 0),
+            Ok(o) if o.is_folder => s.folder(&p, Some(o.id), 0),
             Ok(o) => s.file(p, o),
             Err(e) => s.issue(ScanIssueKind::Missing, r.clone(), Some(e.to_string())),
         }

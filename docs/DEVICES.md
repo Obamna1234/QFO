@@ -67,7 +67,12 @@ Each phone appears in the Devices sidebar with a phone icon, for example
   QFO looks through the phone it shows how many tracks it found, and **Stop**
   ends the search without adding anything. To read a track's tags QFO fetches
   at most 16 MB of it (in 1 MB pieces, the last few kept); a file that needs
-  more is named from its file name instead.
+  more is named from its file name instead. A phone decides what its
+  folders contain, so the search has limits of its own: at most 300,000
+  entries and 64 MB of paths, each folder entered once (a folder a phone
+  lists inside itself is skipped), and at most 64 MB of folder listings
+  kept, keyed by object id rather than by path. Past a limit QFO says the
+  search stopped and adds what it found.
 - **Send here** opens the same browser as a folder picker, with **New folder**.
   The music goes into the folder you are in.
 
