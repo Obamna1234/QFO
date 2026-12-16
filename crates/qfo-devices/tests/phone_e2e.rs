@@ -972,3 +972,133 @@ fn copying_from_a_phone_to_the_same_phone_is_refused() {
         .unwrap();
     assert_eq!(rep.copied, 1);
 }
+
+/// Replaces "Music/a.mp3" on a phone (whose copy holds `USER-ORIGINAL`)
+/// with a bigger local file, with `faults` set after planning; returns
+/// the result and what "Music" holds then (name, whether it is the
+/// original, whether it is the new file).
+type Replaced = (
+    Result<qfo_core::transfer::TransferReport, qfo_core::error::QfoError>,
+    Vec<(String, bool, bool)>,
+    Vec<String>,
+);
+
+fn replace_on_phone(faults: MockFaults) -> Replaced {
+    let t = tempfile::tempdir().unwrap();
+    let (m, key) = phone();
+    let mut orig = TINY_MP3.to_vec();
+    orig.extend_from_slice(b"USER-ORIGINAL");
+    m.put(&key, STORAGE, "Music", "a.mp3", &orig);
+    let src = t.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut new = TINY_MP3.to_vec();
+    new.extend(std::iter::repeat_n(7u8, 100_000));
+    std::fs::write(src.join("a.mp3"), &new).unwrap();
+    let r = scan(&[src], &ScanOptions::default(), &NullSink);
+    let mut q = Queue::new();
+    q.push(r.files.into_iter().map(NewTrack::from).collect());
+    let no_rename = faults.no_rename;
+    m.set_faults(
+        &key,
+        MockFaults {
+            no_rename,
+            ..MockFaults::default()
+        },
+    );
+    let fs = dest_fs(&m, &key);
+    let j = t.path().join("j");
+    let p = plan_from(
+        &tracks(&q),
+        &folder(&key, &["Music"]),
+        &plan_opts(OrderMethod::SequentialTimestamps, &j),
+        &LocalSource,
+        &fs,
+    )
+    .unwrap();
+    let fixes = p.issues.iter().map(|i| i.fix().to_string()).collect();
+    m.set_faults(&key, faults);
+    let mut o = TransferOptions::new(&j);
+    o.conflict = ConflictPolicy::Replace;
+    let res = TransferEngine::new().run_from(
+        &p,
+        &LocalSource,
+        &fs,
+        &o,
+        &TransferControl::default(),
+        &NullSink,
+    );
+    m.reconnect(&key);
+    let mut files: Vec<(String, bool, bool)> = m
+        .files(&key, STORAGE, "Music")
+        .into_iter()
+        .map(|f| (f.name, f.data == orig, f.data == new))
+        .collect();
+    files.sort();
+    (res, files, fixes)
+}
+
+/// R-M4 / S-M2: Replace on a phone used to delete the old file before
+/// sending the new one, so a full phone, a pulled cable or a cancel lost
+/// it. The new file is now sent under a temporary name, verified, and
+/// only then takes the old one's name.
+#[test]
+fn replacing_a_file_on_a_phone_never_loses_the_old_one() {
+    // It works.
+    let (res, files, _) = replace_on_phone(MockFaults::default());
+    assert_eq!(res.unwrap().copied, 1);
+    assert_eq!(files, [("a.mp3".to_string(), false, true)]);
+
+    // The phone fills up while the new file is sent.
+    let (res, files, _) = replace_on_phone(MockFaults {
+        full_after_bytes: Some(1000),
+        ..MockFaults::default()
+    });
+    assert_eq!(res.unwrap_err().code, ErrorCode::E104);
+    assert_eq!(files, [("a.mp3".to_string(), true, false)]);
+
+    // The cable is pulled while the new file is sent.
+    let (res, files, _) = replace_on_phone(MockFaults {
+        disconnect_after_bytes: Some(5000),
+        ..MockFaults::default()
+    });
+    assert!(res.is_err());
+    assert_eq!(files, [("a.mp3".to_string(), true, false)]);
+
+    // The phone refuses to give the new file the name: the old file gets
+    // its name back.
+    let (res, files, _) = replace_on_phone(MockFaults {
+        failing_rename: Some(1),
+        ..MockFaults::default()
+    });
+    assert!(res.is_err());
+    assert!(
+        files.contains(&("a.mp3".to_string(), true, false)),
+        "{files:?}"
+    );
+    assert!(
+        !files.iter().any(|f| f.0.ends_with(".qfo-old")),
+        "{files:?}"
+    );
+}
+
+/// R-M4: a phone that cannot rename files never has one replaced: Replace
+/// keeps both, and the check says so beforehand.
+#[test]
+fn replace_keeps_both_on_a_phone_that_cannot_rename() {
+    let (res, files, fixes) = replace_on_phone(MockFaults {
+        no_rename: true,
+        ..MockFaults::default()
+    });
+    assert_eq!(res.unwrap().copied, 1);
+    assert_eq!(
+        files,
+        [
+            ("a (2).mp3".to_string(), false, true),
+            ("a.mp3".to_string(), true, false)
+        ]
+    );
+    assert!(
+        fixes.iter().any(|f| f.contains("Replace keeps both")),
+        "{fixes:?}"
+    );
+}

@@ -221,7 +221,7 @@ fn format_guid(name: &str) -> GUID {
 }
 
 fn is_audio_name(name: &str) -> bool {
-    let ext = name
+    let ext = super::kind_name(name)
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
@@ -273,6 +273,9 @@ const CAPS: PhoneCaps = PhoneCaps {
     can_set_mtime: false,
     arrival_order: true,
     max_file_size: Some(u32::MAX as u64 - 1),
+    // WPD maps the original file name to MTP's ObjectFileName, which
+    // Android lets a computer change.
+    can_rename: true,
 };
 
 const OBJECT_KEYS: [PROPERTYKEY; 6] = [
@@ -890,6 +893,25 @@ impl Worker {
         r.map_err(|e| self.fail(key, e))
     }
 
+    fn rename(&mut self, key: &str, id: &str, name: &str) -> io::Result<()> {
+        let d = self.dev(key)?;
+        let v = values()?;
+        // SAFETY: COM calls on live objects with a valid key and string.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let results = unsafe {
+            v.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, &HSTRING::from(name))
+                .w()?;
+            d.props.SetValues(&HSTRING::from(id), &v).w()?
+        };
+        // SAFETY: reading a result from a live values object.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let hr = unsafe { results.GetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME) };
+        match hr {
+            Ok(h) if h.is_err() => Err(io::Error::other("the phone refused the new name")),
+            _ => Ok(()),
+        }
+    }
+
     fn set_modified(&mut self, key: &str, id: &str, t: SystemTime) -> io::Result<()> {
         let d = self.dev(key)?;
         let v = values()?;
@@ -1130,6 +1152,11 @@ impl PhoneBackend for WpdBackend {
     fn set_modified(&self, dev: &str, id: &str, modified: SystemTime) -> io::Result<()> {
         let (dev, id) = (dev.to_string(), id.to_string());
         self.call(move |w| w.set_modified(&dev, &id, modified))
+    }
+
+    fn rename(&self, dev: &str, id: &str, name: &str) -> io::Result<()> {
+        let (dev, id, name) = (dev.to_string(), id.to_string(), name.to_string());
+        self.call(move |w| w.rename(&dev, &id, &name))
     }
 }
 

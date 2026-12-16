@@ -29,6 +29,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// What a file being replaced on a phone is called while the new file
+/// takes its name.
+pub const OLD_SUFFIX: &str = ".qfo-old";
+
 /// The size of one read request to a phone.
 pub const READ_CHUNK: usize = 1024 * 1024;
 /// Pieces of a file a [`PhoneReader`] keeps, so that a tag reader seeking
@@ -275,6 +279,7 @@ impl PhoneFs {
             can_set_mtime: false,
             arrival_order: true,
             max_file_size: Some(u64::from(u32::MAX) - 1),
+            can_rename: false,
         })
     }
 }
@@ -463,7 +468,8 @@ impl DestFs for PhoneFs {
         let c = self.dest_caps();
         DestCaps {
             local: false,
-            rename: false,
+            rename: c.can_rename,
+            write_in_place: true,
             set_times: c.mtime_on_create || c.can_set_mtime,
             arrival_order: c.arrival_order,
             max_file_size: c.max_file_size,
@@ -542,11 +548,66 @@ impl DestFs for PhoneFs {
         })
     }
 
-    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "files on a phone are not renamed",
-        ))
+    /// Renames a file within its folder. If a file of the new name is
+    /// there (Replace), it is first renamed out of the way and deleted
+    /// only once the new file holds the name; if that fails it gets its
+    /// name back (R-M4: the old file is never deleted before the new one,
+    /// fully sent and verified, takes its place).
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if !self.dest_caps().can_rename {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the phone does not rename files",
+            ));
+        }
+        let (from, to) = (Self::parse(from)?, Self::parse(to)?);
+        let folder = from.parent().ok_or_else(bad_path)?;
+        if to.parent().as_ref() != Some(&folder) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "files on a phone are renamed only within their folder",
+            ));
+        }
+        let name = to.name().ok_or_else(bad_path)?.to_string();
+        let new = self.lookup(&from)?;
+        let list = self.listing(&folder)?;
+        let old = find(&list, &name).filter(|o| o.id != new.id).cloned();
+        let backend = &self.inner.backend;
+        let dev = &folder.device;
+        let set_name = |id: &str, n: &str| -> io::Result<()> {
+            backend.rename(dev, id, n)?;
+            let (id, n) = (id.to_string(), n.to_string());
+            self.update_listing(&folder, |l| {
+                if let Some(o) = l.iter_mut().find(|o| o.id == id) {
+                    o.name = n;
+                }
+            });
+            Ok(())
+        };
+        let Some(old) = old else {
+            return set_name(&new.id, &name);
+        };
+        if old.is_folder {
+            return Err(io::Error::new(io::ErrorKind::IsADirectory, "a folder"));
+        }
+        let aside = format!("{name}{OLD_SUFFIX}");
+        if find(&list, &aside).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("a file '{aside}' is in the way"),
+            ));
+        }
+        set_name(&old.id, &aside)?;
+        if let Err(e) = set_name(&new.id, &name) {
+            let _ = set_name(&old.id, &old.name);
+            return Err(e);
+        }
+        // The new file has the name: the old one can go. If the phone
+        // will not delete it, it stays (under the aside name).
+        if backend.delete(dev, &old.id).is_ok() {
+            self.update_listing(&folder, |l| l.retain(|o| o.id != old.id));
+        }
+        Ok(())
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {

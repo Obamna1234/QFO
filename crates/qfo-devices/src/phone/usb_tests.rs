@@ -158,3 +158,32 @@ fn folders_are_created_and_files_dated_and_deleted() {
         io::ErrorKind::NotFound
     );
 }
+
+#[test]
+fn files_are_renamed_through_the_object_file_name() {
+    let phone = FakePhone::new();
+    let h = phone.file(0, "a.mp3.qfo-part", b"x");
+    let b = connect(&phone);
+    assert!(b.caps(KEY).unwrap().can_rename);
+    b.rename(KEY, &format!("{h:08x}"), "a.mp3").unwrap();
+    assert_eq!(phone.lock().objects[&h].name, "a.mp3");
+    assert!(phone
+        .lock()
+        .log
+        .iter()
+        .any(|(op, p)| *op == ptp::OP_SET_OBJECT_PROP_VALUE
+            && p.get(1) == Some(&u32::from(ptp::OPC_OBJECT_FILE_NAME))));
+
+    // A phone whose file names cannot be set says so up front.
+    let phone = FakePhone::new();
+    phone.lock().can_rename = false;
+    let h = phone.file(0, "a.mp3", b"x");
+    let b = connect(&phone);
+    assert!(!b.caps(KEY).unwrap().can_rename);
+    assert_eq!(
+        b.rename(KEY, &format!("{h:08x}"), "b.mp3")
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+}

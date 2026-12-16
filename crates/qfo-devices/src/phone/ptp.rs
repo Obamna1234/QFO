@@ -76,6 +76,7 @@ pub const AT_GENERIC_FOLDER: u16 = 0x0001;
 
 /// Properties.
 pub const OPC_DATE_MODIFIED: u16 = 0xDC09;
+pub const OPC_OBJECT_FILE_NAME: u16 = 0xDC07;
 pub const DPC_DEVICE_FRIENDLY_NAME: u16 = 0xD402;
 /// Data type "string" in property descriptions.
 pub const DT_STR: u16 = 0xFFFF;
@@ -471,7 +472,7 @@ pub fn put_string(out: &mut Vec<u8>, s: &str) {
 /// The object format for a file name (by extension); unknown kinds are
 /// "undefined", which phones accept.
 pub fn format_for(name: &str) -> u16 {
-    let ext = name
+    let ext = super::kind_name(name)
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
@@ -800,5 +801,6 @@ mod tests {
         assert_eq!(format_for("a.opus"), OF_OGG);
         assert_eq!(format_for("a.m4a"), OF_UNDEFINED);
         assert_eq!(format_for("noext"), OF_UNDEFINED);
+        assert_eq!(format_for("a.flac.qfo-part"), OF_FLAC);
     }
 }

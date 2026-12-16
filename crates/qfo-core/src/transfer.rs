@@ -835,7 +835,10 @@ impl Run<'_> {
         let pf = &plan.files[i];
         let dest = &plan.dest_dir;
         let limit = plan.name_limit();
-        let in_place = !self.caps.rename;
+        // Phones write new files under their final name; a file that
+        // replaces another is written under a temporary name, verified,
+        // then renamed over it (R-M4).
+        let writes_in_place = self.caps.write_in_place || !self.caps.rename;
         if crate::plan::same_phone(
             &pf.source,
             crate::phonepath::PhonePath::parse(dest)
@@ -951,6 +954,13 @@ impl Run<'_> {
             } else {
                 self.opts.conflict
             };
+            // A device that cannot rename could only replace a file by
+            // deleting it before the new one is safely there: it keeps
+            // both instead (the plan says so).
+            let policy = match policy {
+                ConflictPolicy::Replace if !self.caps.rename => ConflictPolicy::KeepBoth,
+                p => p,
+            };
             match policy {
                 ConflictPolicy::Skip => {
                     // The existing file takes this position in the order, so
@@ -1000,13 +1010,9 @@ impl Run<'_> {
                 "the destination file is the source file",
             ));
         }
-        // A phone writes files in place: one being replaced goes first.
-        // (On drives the verified new file is renamed over it instead.)
-        if in_place && replacing {
-            self.fs
-                .remove_file(&target)
-                .map_err(|e| self.dest_err(&e, "replacing a file"))?;
-        }
+        // The file being replaced is only ever renamed over, once the new
+        // one is complete and verified.
+        let in_place = writes_in_place && !replacing;
         // Phones: files written too close together would share a date.
         self.wait_for_spacing()?;
 
@@ -1395,8 +1401,8 @@ impl Run<'_> {
         let text = m3u8(&entries);
         let err = |e: io::Error| self.dest_err(&e, "writing the playlist");
         if !self.caps.rename {
-            // Phones: written in place, replacing an earlier playlist of
-            // that name (as the rename below does on drives).
+            // A device that cannot rename: written in place, replacing an
+            // earlier playlist of that name (as the rename below does).
             let target = dest.join(name);
             if self.fs.exists(&target).unwrap_or(false) {
                 self.fs.remove_file(&target).map_err(err)?;
@@ -1438,7 +1444,10 @@ impl Run<'_> {
                 format!("a temporary file '{name}{PART_SUFFIX}' is in the way"),
             ));
         }
-        let mut f = self.fs.create_new(&part).map_err(err)?;
+        let mut f = self
+            .fs
+            .create_sized(&part, text.len() as u64, None)
+            .map_err(err)?;
         let res = f
             .write_all(text.as_bytes())
             .and_then(|_| f.flush())

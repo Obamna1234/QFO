@@ -608,10 +608,12 @@ pub fn plan_from(
                 "{existing} file(s) with the same name already exist in the destination folder"
             ),
         );
-        i.fix = Some(
+        i.fix = Some(if caps.rename {
             "Choose below whether to keep both, skip or replace them, or pick an empty folder."
-                .into(),
-        );
+                .into()
+        } else {
+            "This device cannot rename files, so QFO never replaces one there: Replace keeps both (the new file gets a number). Choose keep both or skip, or pick an empty folder.".into()
+        });
         issues.push(i);
     }
 

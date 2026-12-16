@@ -75,6 +75,10 @@ pub struct MockFaults {
     /// Dropping an unfinished upload keeps the phone busy this long before
     /// the partial file is gone.
     pub slow_abandon: Option<Duration>,
+    /// The phone cannot rename files.
+    pub no_rename: bool,
+    /// The rename with this number (counting from 0) fails.
+    pub failing_rename: Option<u32>,
 }
 
 /// The size a 32-bit MTP size field holds for "4 GB or more".
@@ -119,6 +123,8 @@ struct Device {
     faults: MockFaults,
     /// The file being sent, which holds the phone's only session.
     sending: Option<u32>,
+    /// Renames so far.
+    renames: u32,
 }
 
 fn busy() -> io::Error {
@@ -309,6 +315,7 @@ impl MockPhone {
             uploaded: 0,
             faults: MockFaults::default(),
             sending: None,
+            renames: 0,
         });
         key
     }
@@ -662,6 +669,7 @@ impl PhoneBackend for MockPhone {
                 can_set_mtime: !d.faults.ignore_mtime,
                 arrival_order: false,
                 max_file_size: Some(u64::from(u32::MAX) - 1),
+                can_rename: !d.faults.no_rename,
             })
         })
     }
@@ -828,6 +836,36 @@ impl PhoneBackend for MockPhone {
                 ));
             }
             d.objects.remove(&h);
+            Ok(())
+        })
+    }
+
+    fn rename(&self, dev: &str, id: &str, name: &str) -> io::Result<()> {
+        self.with(dev, |d| {
+            d.check()?;
+            if d.faults.no_rename {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "the phone does not rename files",
+                ));
+            }
+            d.renames += 1;
+            if d.faults.failing_rename == Some(d.renames - 1) {
+                return Err(io::Error::other("the phone refused the new name"));
+            }
+            let (h, o) = d.obj(id)?;
+            let (storage, parent) = (o.storage.clone(), o.parent);
+            if d.objects.iter().any(|(k, c)| {
+                *k != h
+                    && c.storage == storage
+                    && c.parent == parent
+                    && c.name.eq_ignore_ascii_case(name)
+            }) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            if let Some(o) = d.objects.get_mut(&h) {
+                o.name = name.to_string();
+            }
             Ok(())
         })
     }

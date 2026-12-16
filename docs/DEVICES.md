@@ -147,12 +147,20 @@ listings.
 The same engine and checks as for drives (`crates/qfo-core/src/transfer.rs`,
 "Phones" section), with these differences:
 
-- **One file at a time, in order, written in place.** MTP can't reliably rename
-  a file, so QFO doesn't write `*.part` files on a phone. It checks space,
-  names and conflicts before starting, then writes each file under its final
-  name. A file that fails or is cancelled part way is deleted. A partial file
-  left by a pulled cable is found and replaced on resume, because the journal
-  marks it as in progress.
+- **One file at a time, in order, written in place.** A rename costs an extra
+  request, so QFO doesn't write `*.qfo-part` files on a phone for new files.
+  It checks space, names and conflicts before starting, then writes each file
+  under its final name. A file that fails or is cancelled part way is deleted.
+  A partial file left by a pulled cable is found and replaced on resume,
+  because the journal marks it as in progress.
+- **Replace never deletes first.** A file that replaces one already on the
+  phone is sent as `name.qfo-part`, read back and verified. Only then is the
+  old file renamed to `name.qfo-old`, the new one renamed to `name`, and the
+  old one deleted. If the phone refuses the new name, the old file gets its
+  name back. A full phone, a pulled cable or a cancel leaves the old file as
+  it was. Renaming uses MTP's ObjectFileName property (WPD: the original file
+  name). A phone that can't rename files never has one replaced: the check
+  says so, and Replace keeps both (the new file gets a number).
 - **Verify.** Each file is read back from the phone and its BLAKE3 hash is
   compared. The order check reads the folder again at the end.
 - **Resume.** The journal is keyed by the phone's device key and storage id.

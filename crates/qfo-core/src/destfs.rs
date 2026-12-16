@@ -92,8 +92,13 @@ pub struct DestCaps {
     pub local: bool,
     /// Files can be written under a temporary name and renamed into place.
     /// Without it, files are written under their final name (after every
-    /// check), and a partial file is deleted if writing fails.
+    /// check), and a partial file is deleted if writing fails; an existing
+    /// file is then never replaced (Replace keeps both).
     pub rename: bool,
+    /// New files are written under their final name even though files
+    /// can be renamed (phones: a rename costs a request); only a file that
+    /// replaces another is written under a temporary name first.
+    pub write_in_place: bool,
     /// Modification times can be set (and are kept).
     pub set_times: bool,
     /// The device records when each file arrived (a phone's media index,
@@ -109,6 +114,7 @@ impl DestCaps {
     pub const LOCAL: DestCaps = DestCaps {
         local: true,
         rename: true,
+        write_in_place: false,
         set_times: true,
         arrival_order: false,
         max_file_size: None,

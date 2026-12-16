@@ -75,6 +75,7 @@ impl PhoneBackend for Evil {
             can_set_mtime: true,
             arrival_order: true,
             max_file_size: Some(u64::from(u32::MAX) - 1),
+            can_rename: false,
         })
     }
     fn storage(&self, _: &str, _: &str) -> io::Result<StorageInfo> {
@@ -134,6 +135,9 @@ impl PhoneBackend for Evil {
     }
     fn set_modified(&self, _: &str, _: &str, _: SystemTime) -> io::Result<()> {
         Ok(())
+    }
+    fn rename(&self, _: &str, _: &str, _: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 

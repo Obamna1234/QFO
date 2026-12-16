@@ -477,6 +477,20 @@ impl Conn {
             .ok()
             .and_then(|(_, d)| ptp::prop_desc_settable(&d, ptp::OPC_DATE_MODIFIED).ok())
             .unwrap_or(false);
+        let can_rename = di.supports(ptp::OP_SET_OBJECT_PROP_VALUE)
+            && di.supports(ptp::OP_GET_OBJECT_PROP_DESC)
+            && s.ok(
+                ptp::OP_GET_OBJECT_PROP_DESC,
+                &[
+                    u32::from(ptp::OPC_OBJECT_FILE_NAME),
+                    u32::from(ptp::OF_UNDEFINED),
+                ],
+                None,
+                4096,
+            )
+            .ok()
+            .and_then(|(_, d)| ptp::prop_desc_settable(&d, ptp::OPC_OBJECT_FILE_NAME).ok())
+            .unwrap_or(false);
         let partial64 = di.supports(0x95C1);
         let caps = PhoneCaps {
             // Android sets a new file's date from the one sent with it;
@@ -485,6 +499,7 @@ impl Conn {
             can_set_mtime: can_set,
             arrival_order: true,
             max_file_size: Some(u64::from(u32::MAX) - 1),
+            can_rename,
         };
         let info = PhoneInfo {
             key: key.to_string(),
@@ -982,6 +997,22 @@ impl PhoneBackend for UsbBackend {
             .with(|s| s.ok(ptp::OP_DELETE_OBJECT, &[h, 0], None, 0).map(|_| ()))
     }
 
+    fn rename(&self, dev: &str, id: &str, name: &str) -> io::Result<()> {
+        if !self.conn(dev)?.caps.can_rename {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the phone does not rename files",
+            ));
+        }
+        if name.encode_utf16().count() > 254 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the name is too long for the phone",
+            ));
+        }
+        self.set_string_prop(dev, id, ptp::OPC_OBJECT_FILE_NAME, name)
+    }
+
     fn set_modified(&self, dev: &str, id: &str, modified: SystemTime) -> io::Result<()> {
         let h = handle(id)?;
         let conn = self.conn(dev)?;
@@ -1004,6 +1035,24 @@ impl PhoneBackend for UsbBackend {
             s.ok(
                 ptp::OP_SET_OBJECT_PROP_VALUE,
                 &[h, u32::from(ptp::OPC_DATE_MODIFIED)],
+                Some(&data),
+                0,
+            )
+            .map(|_| ())
+        })
+    }
+}
+
+impl UsbBackend {
+    /// Sets a string property of an object.
+    fn set_string_prop(&self, dev: &str, id: &str, code: u16, text: &str) -> io::Result<()> {
+        let h = handle(id)?;
+        let mut data = Vec::new();
+        ptp::put_string(&mut data, text);
+        self.conn(dev)?.with(|s| {
+            s.ok(
+                ptp::OP_SET_OBJECT_PROP_VALUE,
+                &[h, u32::from(code)],
                 Some(&data),
                 0,
             )

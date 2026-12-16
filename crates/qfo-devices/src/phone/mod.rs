@@ -169,6 +169,10 @@ pub struct PhoneCaps {
     pub arrival_order: bool,
     /// The largest file that can be sent, if limited.
     pub max_file_size: Option<u64>,
+    /// A file can be renamed (MTP's ObjectFileName property; WPD's
+    /// original file name). Without it a file on the phone is never
+    /// replaced: Replace keeps both.
+    pub can_rename: bool,
 }
 
 /// A file being sent. Dropping it without [`Upload::finish`] abandons the
@@ -217,6 +221,15 @@ pub trait PhoneBackend: Send + Sync {
     fn delete(&self, dev: &str, id: &str) -> io::Result<()>;
     /// Changes a file's modification date (if [`PhoneCaps::can_set_mtime`]).
     fn set_modified(&self, dev: &str, id: &str, modified: SystemTime) -> io::Result<()>;
+    /// Renames a file in its folder (if [`PhoneCaps::can_rename`]).
+    fn rename(&self, dev: &str, id: &str, name: &str) -> io::Result<()>;
+}
+
+/// The name that says what kind of file a new file is: a temporary
+/// `x.mp3.qfo-part` is an MP3, so the phone files it as music.
+pub fn kind_name(name: &str) -> &str {
+    name.strip_suffix(qfo_core::plan::PART_SUFFIX)
+        .unwrap_or(name)
 }
 
 /// The offset of local time from UTC (seconds east) at the instant

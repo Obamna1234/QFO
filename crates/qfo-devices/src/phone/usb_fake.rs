@@ -68,6 +68,8 @@ pub struct Phone {
     /// The operations the phone says it supports.
     pub ops: Vec<u16>,
     pub framing: Framing,
+    /// The phone lets files be renamed.
+    pub can_rename: bool,
     /// Every command received: operation and parameters.
     pub log: Vec<(u16, Vec<u32>)>,
     /// Bytes of file data received (SendObject), zeros among them.
@@ -287,9 +289,12 @@ impl Phone {
                 self.pending = Some((op, tid, params));
             }
             ptp::OP_GET_OBJECT_PROP_DESC => {
-                if p(0) == u32::from(ptp::OPC_DATE_MODIFIED) {
+                let code = p(0) as u16;
+                if code == ptp::OPC_DATE_MODIFIED
+                    || (code == OPC_OBJECT_FILE_NAME && self.can_rename)
+                {
                     let mut d = Vec::new();
-                    u16le(&mut d, ptp::OPC_DATE_MODIFIED);
+                    u16le(&mut d, code);
                     u16le(&mut d, ptp::DT_STR);
                     d.push(1);
                     d.push(0);
@@ -354,7 +359,7 @@ impl Phone {
                         o.modified = text;
                         self.respond(ptp::RC_OK, ctid, &[]);
                     }
-                    Some(o) if code == OPC_OBJECT_FILE_NAME => {
+                    Some(o) if code == OPC_OBJECT_FILE_NAME && self.can_rename => {
                         o.name = text;
                         self.respond(ptp::RC_OK, ctid, &[]);
                     }
@@ -443,6 +448,7 @@ impl FakePhone {
     pub fn new() -> FakePhone {
         let p = Phone {
             ops: DEFAULT_OPS.to_vec(),
+            can_rename: true,
             ..Phone::default()
         };
         FakePhone(Arc::new((Mutex::new(p), Condvar::new())))
