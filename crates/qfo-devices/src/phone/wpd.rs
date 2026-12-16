@@ -22,7 +22,8 @@ use super::{
 };
 use std::collections::HashMap;
 use std::io;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, GUID, HSTRING, PWSTR};
 use windows::Win32::Devices::PortableDevices::*;
@@ -935,9 +936,60 @@ impl Worker {
 
 // ------------------------------------------------------------- backend
 
+/// How long QFO waits for one WPD call before it treats the phone as
+/// hung (R-M5).
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The way to the worker thread.
+#[derive(Clone)]
+struct Link {
+    jobs: mpsc::Sender<Job>,
+    /// Set while the worker is stuck in a call that timed out: calls fail
+    /// at once instead of queueing behind it.
+    hung: Arc<AtomicBool>,
+}
+
+impl Link {
+    /// Runs `f` on the worker thread and waits for its answer, at most
+    /// [`CALL_TIMEOUT`].
+    fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        if self.hung.load(Ordering::SeqCst) {
+            return Err(stopped_answering());
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.jobs
+            .send(Box::new(move |w| {
+                let _ = tx.send(f(w));
+            }))
+            .map_err(|_| not_connected())?;
+        match rx.recv_timeout(CALL_TIMEOUT) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Once the stuck call returns, the worker reaches this
+                // job and calls go through again.
+                if !self.hung.swap(true, Ordering::SeqCst) {
+                    let hung = Arc::clone(&self.hung);
+                    let _ = self.jobs.send(Box::new(move |_| {
+                        hung.store(false, Ordering::SeqCst);
+                    }));
+                }
+                Err(stopped_answering())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(not_connected()),
+        }
+    }
+}
+
+fn stopped_answering() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "the phone stopped answering")
+}
+
 /// The WPD backend for Windows.
 pub struct WpdBackend {
-    jobs: mpsc::Sender<Job>,
+    link: Link,
 }
 
 impl Default for WpdBackend {
@@ -963,26 +1015,24 @@ impl WpdBackend {
                     job(&mut w);
                 }
             });
-        WpdBackend { jobs: tx }
+        WpdBackend {
+            link: Link {
+                jobs: tx,
+                hung: Arc::default(),
+            },
+        }
     }
 
-    /// Runs `f` on the worker thread and waits for its answer.
     fn call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.jobs
-            .send(Box::new(move |w| {
-                let _ = tx.send(f(w));
-            }))
-            .map_err(|_| not_connected())?;
-        rx.recv().map_err(|_| not_connected())?
+        self.link.call(f)
     }
 }
 
 struct WpdUpload {
-    jobs: mpsc::Sender<Job>,
+    link: Link,
     n: u64,
     done: bool,
 }
@@ -992,13 +1042,7 @@ impl WpdUpload {
         &self,
         f: impl FnOnce(&mut Worker) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.jobs
-            .send(Box::new(move |w| {
-                let _ = tx.send(f(w));
-            }))
-            .map_err(|_| not_connected())?;
-        rx.recv().map_err(|_| not_connected())?
+        self.link.call(f)
     }
 }
 
@@ -1129,7 +1173,7 @@ impl PhoneBackend for WpdBackend {
                 .map_err(|e| w.fail(&dev, e))
         })?;
         Ok(Box::new(WpdUpload {
-            jobs: self.jobs.clone(),
+            link: self.link.clone(),
             n,
             done: false,
         }))

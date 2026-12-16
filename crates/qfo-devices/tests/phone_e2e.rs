@@ -1102,3 +1102,70 @@ fn replace_keeps_both_on_a_phone_that_cannot_rename() {
         "{fixes:?}"
     );
 }
+
+/// R-M5: a pause in the middle of a file used to hold the phone (its only
+/// connection) for as long as the pause lasted, so browsing it waited ten
+/// minutes. The file is now let go for the pause (nothing partial stays)
+/// and sent again from the start on resume.
+#[test]
+fn pausing_mid_file_lets_go_of_the_phone() {
+    let t = tempfile::tempdir().unwrap();
+    let (m, key) = phone();
+    m.mkdirs(&key, STORAGE, "Music");
+    m.set_faults(
+        &key,
+        MockFaults {
+            write_delay: Some(Duration::from_millis(5)),
+            ..MockFaults::default()
+        },
+    );
+    let q = local_queue(&t.path().join("src"), 2, 200_000);
+    let fs = dest_fs(&m, &key);
+    let p = plan_from(
+        &tracks(&q),
+        &folder(&key, &["Music"]),
+        &plan_opts(OrderMethod::NumberedPrefix, &t.path().join("j")),
+        &LocalSource,
+        &fs,
+    )
+    .unwrap();
+    let control = Arc::new(TransferControl::default());
+    let c = Arc::clone(&control);
+    let mk = Arc::clone(&m);
+    let k = key.clone();
+    let checker = std::thread::spawn(move || {
+        while mk.uploaded(&k) < 20_000 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        c.pause();
+        // While paused, the phone answers other requests, and nothing
+        // partial is on it.
+        let until = Instant::now() + Duration::from_secs(10);
+        let free = loop {
+            if mk.list(&k, STORAGE, None).is_ok() {
+                break true;
+            }
+            if Instant::now() > until {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let partial = mk.files(&k, STORAGE, "Music").len();
+        c.resume();
+        (free, partial)
+    });
+    let mut o = TransferOptions::new(t.path().join("j"));
+    o.chunk_size = 4096;
+    let rep = TransferEngine::new()
+        .run_from(&p, &LocalSource, &fs, &o, &control, &NullSink)
+        .unwrap();
+    let (free, partial) = checker.join().unwrap();
+    assert!(free, "the phone stayed busy while paused");
+    assert_eq!(partial, 0);
+    assert_eq!(rep.copied, 2);
+    let on_phone = m.files(&key, STORAGE, "Music");
+    assert_eq!(on_phone.len(), 2);
+    for (f, pf) in on_phone.iter().zip(&p.files) {
+        assert_eq!(f.data, std::fs::read(&pf.source).unwrap());
+    }
+}

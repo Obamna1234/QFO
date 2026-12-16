@@ -84,7 +84,7 @@ fn a_file_being_sent_holds_the_session() {
     let b2 = Arc::clone(&b);
     let t = std::thread::spawn(move || b2.list(KEY, STORAGE_KEY, None));
     let r = t.join().unwrap();
-    assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(r.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
     // Commands never interleave with the file's data.
     let n = phone.ops().len();
     up.write(b"56789").unwrap();

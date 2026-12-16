@@ -1069,6 +1069,21 @@ impl Run<'_> {
         let mut hasher = blake3::Hasher::new();
         let mut copied: u64 = 0;
         loop {
+            if self.control.is_paused() && !self.caps.local {
+                // A phone: the file being sent holds its only connection,
+                // so a pause would hold the phone for as long as it lasts.
+                // The file is abandoned (cancelled and deleted) and sent
+                // again from the start on resume (R-M5).
+                drop(out);
+                drop(src);
+                *done_bytes -= copied;
+                if !self.control.wait_while_paused(self.sink) {
+                    return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+                }
+                return self.copy_one(
+                    i, journal, manifest, planned, times, buf, done_bytes, started,
+                );
+            }
             if !self.control.wait_while_paused(self.sink) {
                 return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
             }

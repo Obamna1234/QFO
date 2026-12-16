@@ -36,8 +36,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How long one USB transfer may take before the phone counts as gone.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a request waits for a file being sent to finish.
-const WAIT_FOR_SESSION: Duration = Duration::from_secs(600);
+/// How long a request waits for a file being sent to finish (a paused
+/// transfer lets go of the phone, so only a file actually being sent
+/// makes others wait).
+const WAIT_FOR_SESSION: Duration = Duration::from_secs(15);
 /// The most objects QFO lists in one folder.
 const MAX_OBJECTS: usize = 500_000;
 /// The largest piece read at once.
@@ -529,7 +531,10 @@ impl Conn {
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "the phone is busy"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "the phone is busy sending a file",
+                ));
             }
             g = self
                 .cv

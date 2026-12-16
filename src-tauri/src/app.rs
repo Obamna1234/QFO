@@ -1606,6 +1606,11 @@ fn phone_error(e: &std::io::Error) -> CmdError {
             "the phone does not allow this here",
             "Choose another folder, such as Music.",
         ),
+        K::ResourceBusy if e.to_string().contains("sending a file") => CmdError::new(
+            "QFO-E120",
+            "QFO is sending a file to the phone",
+            "Wait for the file to finish, or pause the transfer, then try again.",
+        ),
         K::ResourceBusy => CmdError::new(
             PhoneState::Busy.code().unwrap_or("QFO-E120"),
             PhoneState::Busy.message(),

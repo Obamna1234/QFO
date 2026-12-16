@@ -171,6 +171,13 @@ The same engine and checks as for drives (`crates/qfo-core/src/transfer.rs`,
   USB pipes); it no longer sends the rest of the file as zeros first. A
   request that times out is cancelled the same way, so a phone that was only
   slow can go on; one that can't cancel is let go and opened again.
+- **Pause lets go of the phone.** MTP has one connection per phone, and a
+  file being sent holds it. Pausing in the middle of a file abandons that
+  file (cancelled and deleted) and sends it again from the start on resume,
+  so the phone can be browsed while the transfer is paused. Other requests
+  wait at most 15 seconds for a file being sent ("QFO is sending a file to
+  the phone"). On Windows, a WPD call that gets no answer within 60 seconds
+  fails, and later calls fail at once until the phone answers again.
   A partial file left by a pulled cable is found and replaced on resume,
   because the journal marks it as in progress.
 - **Replace never deletes first.** A file that replaces one already on the
