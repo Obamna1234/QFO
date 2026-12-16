@@ -413,7 +413,9 @@ pub fn plan(
         for f in &listing {
             let key = fold_key(&f.name);
             match recorded.get(&key) {
-                Some(e) if e.size == f.size => earlier_files.push(f.name.clone()),
+                Some(e) if e.size == f.size && crate::transfer::is_qfo_written_kind(&f.name) => {
+                    earlier_files.push(f.name.clone())
+                }
                 _ => {
                     if !used.contains(&f.name) && looks_numbered(&f.name) {
                         foreign_numbered += 1;

@@ -835,6 +835,76 @@ fn run_transfer(p: &qfo_core::plan::Plan, journal: &Path) -> Result<(), qfo_core
         .map(|_| ())
 }
 
+/// N1: `--replace-earlier` only ever deletes kinds of file QFO writes
+/// (audio, `.m3u8`), only regular files reached without following a link,
+/// and only with the recorded size and hash. A planted manifest entry for
+/// the user's `notes.txt` (or for a link to a file elsewhere) deletes
+/// nothing.
+#[test]
+fn planted_manifest_entries_delete_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dest = t.path().join("dest");
+    let jdir = t.path().join("j");
+    fs::create_dir_all(&dest).unwrap();
+    write_plain(&src, "a.wav");
+    let (_, p) = scanned_plan(&src, &dest);
+
+    let hash = |b: &[u8]| blake3::hash(b).to_hex().to_string();
+    let notes = b"my private notes";
+    fs::write(dest.join("notes.txt"), notes).unwrap();
+    let mut m = qfo_core::manifest::Manifest::new(&p.dest_dir);
+    m.record("notes.txt", notes.len() as u64, &hash(notes));
+    // An audio-named file whose size differs from the record is left alone
+    // even if the hash were right.
+    fs::write(dest.join("077 - z.wav"), b"zz").unwrap();
+    m.record("077 - z.wav", 3, &hash(b"zz"));
+    #[cfg(unix)]
+    {
+        let victim = t.path().join("victim.wav");
+        fs::write(&victim, b"elsewhere").unwrap();
+        std::os::unix::fs::symlink(&victim, dest.join("099 - link.wav")).unwrap();
+        m.record("099 - link.wav", 9, &hash(b"elsewhere"));
+        // The planned name itself is a link to the victim.
+        std::os::unix::fs::symlink(&victim, dest.join("001 - a.wav")).unwrap();
+        m.record("001 - a.wav", 9, &hash(b"elsewhere"));
+    }
+    m.save(&jdir).unwrap();
+
+    let mut o = TransferOptions::new(&jdir);
+    o.replace_earlier = true;
+    let r = TransferEngine::new()
+        .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert!(r.removed_earlier.is_empty(), "{:?}", r.removed_earlier);
+    assert_eq!(fs::read(dest.join("notes.txt")).unwrap(), notes);
+    assert_eq!(fs::read(dest.join("077 - z.wav")).unwrap(), b"zz");
+    #[cfg(unix)]
+    {
+        assert_eq!(fs::read(t.path().join("victim.wav")).unwrap(), b"elsewhere");
+        for n in ["099 - link.wav", "001 - a.wav"] {
+            assert!(fs::symlink_metadata(dest.join(n))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+    }
+    // The plan does not count the planted file as QFO's either.
+    let again = plan(
+        &[],
+        &dest,
+        &{
+            let mut po = PlanOptions::new(OrderMethod::NumberedPrefix);
+            po.journal_dir = Some(jdir.clone());
+            po
+        },
+        &StdFs,
+    );
+    if let Ok(again) = again {
+        assert!(!again.earlier_files.iter().any(|n| n == "notes.txt"));
+    }
+}
+
 /// M2: a file renamed over a scanned source (here a hard link to a private
 /// file) is a different file; planning and copying refuse it.
 #[test]

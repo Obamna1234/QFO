@@ -13,12 +13,13 @@
 //! removes its partial file, keeps the journal, and resumes from the first
 //! unfinished file next time.
 
+use crate::audio::has_audio_extension;
 use crate::destfs::{DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
 use crate::fsinfo::FsKind;
 use crate::journal::{EntryStatus, Journal, JournalLock};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, ManifestEntry};
 use crate::naming::{fold_key, with_counter, NameSet};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
 use crate::srcfile::{open_source, SourceError};
@@ -907,12 +908,35 @@ impl Run<'_> {
         else {
             return false;
         };
-        let path = self.plan.dest_dir.join(name);
-        self.fs
-            .open_verify(&path)
-            .and_then(|mut v| hash_reader(&mut v.reader, buf))
-            .map(|h| h.to_hex().as_str() == entry.hash)
-            .unwrap_or(false)
+        matches!(
+            self.earlier_unchanged(&entry, &self.plan.dest_dir.join(name), buf),
+            Ok(true)
+        )
+    }
+
+    /// Whether the destination file at `path` is still exactly the earlier
+    /// QFO file `entry` describes, so it may be deleted (finding N1). Only
+    /// kinds of file QFO writes are ever considered: an audio file or an
+    /// `.m3u8` playlist. The file must be a regular file (never a link,
+    /// folder, FIFO or device), opened without following links, of the
+    /// recorded size and with the recorded BLAKE3. `Ok(false)` means "not
+    /// QFO's (any more)"; an error means "could not tell".
+    fn earlier_unchanged(
+        &self,
+        entry: &ManifestEntry,
+        path: &Path,
+        buf: &mut [u8],
+    ) -> io::Result<bool> {
+        if !is_qfo_written_kind(&entry.name) {
+            return Ok(false);
+        }
+        let (_, len) = self.fs.file_info(path)?;
+        if len != entry.size {
+            return Ok(false);
+        }
+        let mut v = self.fs.open_verify(path)?;
+        let h = hash_reader(&mut v.reader, buf)?;
+        Ok(h.to_hex().as_str() == entry.hash)
     }
 
     /// Removes the earlier QFO files that are not part of this transfer and
@@ -945,12 +969,7 @@ impl Run<'_> {
                 manifest.forget(&entry.name);
                 continue;
             }
-            let same = self
-                .fs
-                .open_verify(&path)
-                .and_then(|mut v| hash_reader(&mut v.reader, buf))
-                .map(|h| h.to_hex().as_str() == entry.hash);
-            match same {
+            match self.earlier_unchanged(&entry, &path, buf) {
                 Ok(true) => {
                     if self.fs.remove_file(&path).is_ok() {
                         manifest.forget(&entry.name);
@@ -1022,6 +1041,17 @@ impl Run<'_> {
             blake3::hash(text.as_bytes()).to_hex().to_string(),
         ))
     }
+}
+
+/// Whether `name` is a kind of file QFO writes into a destination: an audio
+/// file or an `.m3u8` playlist. Only such files are ever replaced or removed
+/// as "earlier QFO files", whatever a manifest says (finding N1).
+pub fn is_qfo_written_kind(name: &str) -> bool {
+    let p = Path::new(name);
+    has_audio_extension(p)
+        || p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
 }
 
 /// BLAKE3 of everything `r` yields.
