@@ -193,7 +193,11 @@ function handle(cmd: string, a: Args): unknown {
     case "retry_transfer":
       return startInfo();
     case "pause_transfer":
+      void emit("qfo://transfer", { event: "paused" });
+      return null;
     case "resume_transfer":
+      void emit("qfo://transfer", { event: "resumed" });
+      return null;
     case "cancel_transfer":
       return null;
     case "restore_session":

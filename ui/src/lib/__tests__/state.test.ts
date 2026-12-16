@@ -98,13 +98,35 @@ describe("search and selection (R1)", () => {
   });
 });
 
-describe("transfer progress (Q8)", () => {
+describe("transfer phase (R8, Q8)", () => {
   async function running() {
     const app = new AppState();
     replies.startTransfer = () => info(3);
     expect(await app.startTransfer(REQ)).toBe(true);
     return app;
   }
+
+  it("changes phase only on the backend's events, never after a failed call", async () => {
+    const app = await running();
+    replies.pauseTransfer = () => {
+      throw { code: "QFO-E199", message: "no", fix: "" };
+    };
+    await app.pause();
+    expect(app.progress.phase).toBe("running");
+    expect(app.error?.code).toBe("QFO-E199");
+
+    replies.pauseTransfer = () => null;
+    await app.pause();
+    expect(app.progress.phase).toBe("running"); // not until the engine says so
+    app.onTransferEvent({ event: "paused" });
+    expect(app.progress.phase).toBe("paused");
+
+    // The transfer ends while paused; a late "resumed" does not revive it.
+    app.onTransferEnd({ outcome: "cancelled", copied: 1, skipped: 0, bytes: 10, error: null, verify: null });
+    await app.resume();
+    app.onTransferEvent({ event: "resumed" });
+    expect(app.progress.phase).toBe("cancelled");
+  });
 
   it("continues the overall progress after a resume instead of starting at 0", async () => {
     const app = await running();

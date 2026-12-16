@@ -317,16 +317,15 @@ export class AppState {
     this.announce(`Transfer started: ${plural(info.files.length, "track")}`);
   }
 
+  // The phase changes only when the backend reports it ("paused",
+  // "resumed", the end event): a call that failed, or came after the
+  // transfer ended, must not overwrite the real state (finding R8).
   async pause(): Promise<void> {
     await this.run(api.pauseTransfer);
-    this.progress.phase = "paused";
-    this.announce("Paused");
   }
 
   async resume(): Promise<void> {
     await this.run(api.resumeTransfer);
-    this.progress.phase = "running";
-    this.announce("Resumed");
   }
 
   async cancel(): Promise<void> {
@@ -369,10 +368,16 @@ export class AppState {
         p.copied = Math.max(p.copied, e.index + 1);
         break;
       case "paused":
-        p.phase = "paused";
+        if (p.phase === "running") {
+          p.phase = "paused";
+          this.announce("Paused");
+        }
         break;
       case "resumed":
-        p.phase = "running";
+        if (p.phase === "paused") {
+          p.phase = "running";
+          this.announce("Resumed");
+        }
         break;
       case "playlist_written":
         p.playlistDone = true;
