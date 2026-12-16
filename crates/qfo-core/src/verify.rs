@@ -1,7 +1,7 @@
 //! Reading the destination back after a transfer: are all files there with
 //! the right contents, and will players see them in the chosen order?
 
-use crate::destfs::DestFs;
+use crate::destfs::{DestFs, ReadBack};
 use crate::journal::{EntryStatus, Journal};
 use crate::naming::{fold_key, natural_key};
 use crate::transfer::hash_reader;
@@ -51,6 +51,9 @@ pub enum VerifyProblem {
 pub struct VerifyReport {
     pub checked: usize,
     pub hashes_matched: usize,
+    /// Matched hashes whose bytes were read from the device rather than the
+    /// OS cache (see [`crate::destfs::ReadBack`]).
+    pub read_from_device: usize,
     pub problems: Vec<VerifyProblem>,
 }
 
@@ -113,10 +116,15 @@ pub fn verify_destination(journal: &Journal, fs: &dyn DestFs) -> VerifyReport {
             continue;
         }
         match fs
-            .open_read(&journal.dest_dir.join(&listed.name))
-            .and_then(|mut r| hash_reader(&mut r, &mut buf))
+            .open_verify(&journal.dest_dir.join(&listed.name))
+            .and_then(|mut v| hash_reader(&mut v.reader, &mut buf).map(|h| (h, v.read_back)))
         {
-            Ok(h) if h.to_hex().as_str() == expected => report.hashes_matched += 1,
+            Ok((h, rb)) if h.to_hex().as_str() == expected => {
+                report.hashes_matched += 1;
+                if rb == ReadBack::Device {
+                    report.read_from_device += 1;
+                }
+            }
             Ok(_) => report.problems.push(VerifyProblem::HashMismatch {
                 index: e.index,
                 name: name.to_string(),

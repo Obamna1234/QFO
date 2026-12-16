@@ -2,6 +2,7 @@
 //! an [`EventSink`], so the activity log (and its privacy scrubber) can
 //! subscribe later and decide what to show.
 
+use crate::destfs::ReadBack;
 use crate::error::ErrorCode;
 use serde::Serialize;
 use std::sync::Mutex;
@@ -72,6 +73,8 @@ pub enum Event {
         index: usize,
         name: String,
         verified: bool,
+        /// Where the verifying read-back came from.
+        read_back: Option<ReadBack>,
     },
     FileSkipped {
         index: usize,

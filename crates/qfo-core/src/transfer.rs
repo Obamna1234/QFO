@@ -13,7 +13,7 @@
 //! removes its partial file, keeps the journal, and resumes from the first
 //! unfinished file next time.
 
-use crate::destfs::{DestFs, Times};
+use crate::destfs::{DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
 use crate::journal::{EntryStatus, Journal};
@@ -147,6 +147,8 @@ pub struct FileOutcome {
     pub name: String,
     pub status: EntryStatus,
     pub hash: Option<String>,
+    /// Where the verifying read-back came from (see [`ReadBack`]).
+    pub read_back: Option<ReadBack>,
 }
 
 /// The result of a finished transfer.
@@ -438,6 +440,7 @@ impl Run<'_> {
                     .unwrap_or_else(|| e.planned_name.clone()),
                 status: e.status,
                 hash: e.hash.clone(),
+                read_back: e.read_back,
             })
             .collect();
         let copied = files
@@ -503,13 +506,10 @@ impl Run<'_> {
                     .map_err(|e| source_error(&e, "reading the source failed"))?;
                 src.seek(SeekFrom::Start(0))
                     .map_err(|e| source_error(&e, "reading the source failed"))?;
-                let same = self
-                    .fs
-                    .open_read(&dest.join(&prev))
-                    .and_then(|mut r| hash_reader(&mut r, buf))
-                    .map(|h| h == src_hash)
-                    .unwrap_or(false);
-                if same {
+                let back = self.fs.open_verify(&dest.join(&prev)).and_then(|mut v| {
+                    hash_reader(&mut v.reader, buf).map(|h| (h == src_hash, v.read_back))
+                });
+                if let Ok((true, read_back)) = back {
                     if let Some(t) = &times {
                         self.fs
                             .set_times(&dest.join(&prev), t)
@@ -519,11 +519,13 @@ impl Run<'_> {
                     e.status = EntryStatus::Done;
                     e.part_name = None;
                     e.hash = Some(src_hash.to_hex().to_string());
+                    e.read_back = Some(read_back);
                     self.save(journal)?;
                     self.sink.emit(Event::FileDone {
                         index: i,
                         name: prev,
                         verified: true,
+                        read_back: Some(read_back),
                     });
                     return Ok(());
                 }
@@ -649,12 +651,14 @@ impl Run<'_> {
         }
         let hash = hasher.finalize();
 
+        // Read back from the device, not the OS cache, where possible (R-H2).
+        let mut read_back = None;
         if self.opts.verify {
-            let mut r = self
+            let mut v = self
                 .fs
-                .open_read(&part)
+                .open_verify(&part)
                 .map_err(|e| dest_error(&e, self.fs, dest, "reading back"))?;
-            let back = hash_reader(&mut r, buf)
+            let back = hash_reader(&mut v.reader, buf)
                 .map_err(|e| dest_error(&e, self.fs, dest, "reading back"))?;
             if back != hash {
                 return Err(QfoError::new(
@@ -662,6 +666,7 @@ impl Run<'_> {
                     "the copy does not match the original",
                 ));
             }
+            read_back = Some(v.read_back);
         }
         if let Some(t) = &times {
             self.fs
@@ -680,11 +685,13 @@ impl Run<'_> {
         e.part_name = None;
         e.hash = Some(hash.to_hex().to_string());
         e.size = copied;
+        e.read_back = read_back;
         self.save(journal)?;
         self.sink.emit(Event::FileDone {
             index: i,
             name,
             verified: self.opts.verify,
+            read_back,
         });
         Ok(())
     }

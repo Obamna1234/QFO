@@ -1,7 +1,40 @@
 //! Every write to a destination goes through the small [`DestFs`] trait, so
 //! tests can simulate a full disk, a pulled-out drive, slow writes and
 //! corrupted read-back ([`FaultyFs`]). The real implementation is [`StdFs`].
+//!
+//! # Reading back from the device, not from memory
+//!
+//! Verification is only worth something if the bytes compared come from the
+//! drive, not from the operating system's cache of what QFO just wrote
+//! (finding R-H2). [`DestFs::open_verify`] does what each platform allows
+//! and reports what it achieved as a [`ReadBack`]:
+//!
+//! - **Linux** (and Android): the file has been flushed (`fsync`) before;
+//!   `posix_fadvise(POSIX_FADV_DONTNEED)` then drops its clean pages from
+//!   the page cache. QFO then *checks* with `mmap` + `mincore` that no page
+//!   of the file is still cached. Only if none is does it report
+//!   [`ReadBack::Device`]; otherwise (tmpfs, pages pinned by another
+//!   program) [`ReadBack::MaybeCached`].
+//! - **macOS**: files are written with `F_NOCACHE` (so their pages are not
+//!   kept) and flushed with `F_FULLFSYNC` (Rust's `sync_all`); before the
+//!   read-back the file's cached pages are invalidated with
+//!   `msync(MS_INVALIDATE)` and the read handle gets `F_NOCACHE`. The same
+//!   `mincore` check decides between `Device` and `MaybeCached`.
+//! - **Windows**: the read-back handle is opened with
+//!   `FILE_FLAG_NO_BUFFERING`, which bypasses the system cache for every
+//!   read (the file was flushed with `FlushFileBuffers` first); reads use a
+//!   buffer, offset and length aligned to the volume's sector size (from
+//!   `GetDiskFreeSpaceW`, at least 4096 bytes). If the volume refuses
+//!   unbuffered reads, QFO falls back to normal reads: `MaybeCached`.
+//! - **Other Unix**: no cache control; the `mincore` check still runs.
+//!
+//! What no platform can promise: the drive's own internal cache. `sync_all`
+//! asks the drive to flush it (`FlushFileBuffers`, `F_FULLFSYNC`, `fsync`),
+//! but a drive that ignores flushes, or a USB bridge that lies, can still
+//! return bytes from its RAM. File systems in user space (FUSE: exfat-fuse,
+//! ntfs-3g) may keep their own cache below the kernel's.
 
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -31,12 +64,37 @@ pub struct ListedFile {
     pub modified: Option<SystemTime>,
 }
 
+/// Where read-back bytes came from (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadBack {
+    /// From the device: the OS cache was bypassed (Windows) or was checked
+    /// to hold none of the file (Linux, macOS).
+    Device,
+    /// Possibly from the OS cache: it could not be bypassed or emptied.
+    MaybeCached,
+}
+
+/// A file opened for verification.
+pub struct VerifyRead {
+    pub reader: Box<dyn Read + Send>,
+    pub read_back: ReadBack,
+}
+
 /// The destination operations QFO needs.
 pub trait DestFs: Send + Sync {
     /// Creates a new file; fails if it already exists.
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn DestFile>>;
     /// Opens a file for reading back.
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
+    /// Opens a flushed file for verification, bypassing or emptying the OS
+    /// cache where the platform allows (see the module documentation).
+    fn open_verify(&self, path: &Path) -> io::Result<VerifyRead> {
+        Ok(VerifyRead {
+            reader: self.open_read(path)?,
+            read_back: ReadBack::MaybeCached,
+        })
+    }
     /// Renames `from` to `to`, replacing `to` if it exists.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
@@ -77,11 +135,17 @@ impl DestFile for StdFile {
 impl DestFs for StdFs {
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn DestFile>> {
         let f = OpenOptions::new().write(true).create_new(true).open(path)?;
+        #[cfg(target_os = "macos")]
+        uncached::no_cache(&f);
         Ok(Box::new(StdFile(f)))
     }
 
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
         Ok(Box::new(File::open(path)?))
+    }
+
+    fn open_verify(&self, path: &Path) -> io::Result<VerifyRead> {
+        uncached::open(path)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -175,6 +239,396 @@ impl DestFs for StdFs {
     }
 }
 
+// ------------------------------------------------------- uncached reading
+
+#[cfg(unix)]
+mod uncached {
+    use super::{ReadBack, VerifyRead};
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    /// macOS: stop the kernel from keeping this file's pages in its cache.
+    #[cfg(target_os = "macos")]
+    pub fn no_cache(f: &File) {
+        // SAFETY: valid descriptor; F_NOCACHE takes an int argument.
+        unsafe {
+            libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
+    }
+
+    /// A read-only shared mapping of a whole file, unmapped on drop.
+    struct Mapping {
+        addr: *mut libc::c_void,
+        len: usize,
+    }
+
+    impl Mapping {
+        fn new(f: &File, len: usize) -> io::Result<Mapping> {
+            // SAFETY: mapping a valid descriptor read-only; the result is
+            // checked and only used for msync/mincore (never dereferenced).
+            let addr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if addr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Mapping { addr, len })
+        }
+
+        /// How many of the file's pages are in the page cache.
+        fn resident_pages(&self) -> io::Result<usize> {
+            // SAFETY: sysconf has no memory effects.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page = usize::try_from(page).unwrap_or(4096).max(1);
+            let mut vec = vec![0u8; self.len.div_ceil(page)];
+            // SAFETY: `addr..addr+len` is our mapping; `vec` has one byte
+            // per page of it, as mincore requires.
+            let rc = unsafe { libc::mincore(self.addr as _, self.len, vec.as_mut_ptr() as _) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(vec.iter().filter(|&&b| b & 1 != 0).count())
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: unmapping exactly the mapping made in `new`.
+            unsafe {
+                libc::munmap(self.addr, self.len);
+            }
+        }
+    }
+
+    /// Drops the (clean) cached pages of a flushed file.
+    fn drop_cache(f: &File, _map: &Mapping) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: valid descriptor; offset 0 and length 0 mean the
+            // whole file.
+            unsafe {
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            no_cache(f);
+            // SAFETY: `_map` is a live mapping of the whole file.
+            unsafe {
+                libc::msync(_map.addr, _map.len, libc::MS_INVALIDATE);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        let _ = f;
+    }
+
+    pub fn open(path: &Path) -> io::Result<VerifyRead> {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        let read_back = if len == 0 {
+            ReadBack::Device
+        } else {
+            match usize::try_from(len).map(|len| Mapping::new(&f, len)) {
+                Ok(Ok(map)) => {
+                    drop_cache(&f, &map);
+                    match map.resident_pages() {
+                        Ok(0) => ReadBack::Device,
+                        _ => ReadBack::MaybeCached,
+                    }
+                }
+                _ => ReadBack::MaybeCached,
+            }
+        };
+        Ok(VerifyRead {
+            reader: Box::new(f),
+            read_back,
+        })
+    }
+
+    /// R-H2: after writing and flushing, the file's pages are in the page
+    /// cache; `open` empties it, proves that with mincore, and the bytes
+    /// read are right.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::destfs::{DestFs, StdFs};
+        use std::io::Read;
+
+        #[test]
+        fn read_back_comes_from_the_device() {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path().join("x.bin");
+            let data: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i * 7) as u8).collect();
+            let mut f = StdFs.create_new(&p).unwrap();
+            f.write_all(&data).unwrap();
+            f.sync_all().unwrap();
+            drop(f);
+            let fs_name = crate::fsinfo::detect(t.path()).unwrap().name;
+            if fs_name == "0x1021994" || fs_name == "0x1021997" {
+                // tmpfs / 9p keep no separate device copy: nothing to prove.
+                return;
+            }
+            let file = File::open(&p).unwrap();
+            let map = Mapping::new(&file, data.len()).unwrap();
+            assert!(
+                map.resident_pages().unwrap() > 0,
+                "written pages are cached"
+            );
+            drop(map);
+            let mut v = StdFs.open_verify(&p).unwrap();
+            assert_eq!(v.read_back, ReadBack::Device);
+            let mut back = Vec::new();
+            v.reader.read_to_end(&mut back).unwrap();
+            assert_eq!(back, data);
+            // Empty files are trivially read from the device.
+            std::fs::write(t.path().join("e"), b"").unwrap();
+            assert_eq!(
+                StdFs.open_verify(&t.path().join("e")).unwrap().read_back,
+                ReadBack::Device
+            );
+        }
+    }
+}
+
+/// Sector-aligned reading for Windows unbuffered I/O. Platform-neutral so
+/// its rules are tested everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod aligned {
+    use std::io::{self, Read};
+
+    /// Bytes read per request (a multiple of every sector size used).
+    const CHUNK: usize = 1024 * 1024;
+
+    /// Alignment that satisfies both the logical sector size and 4 KiB
+    /// physical sectors behind 512-byte emulation.
+    pub fn alignment(bps: usize) -> Option<usize> {
+        if bps == 0 || !bps.is_power_of_two() || bps > CHUNK {
+            return None;
+        }
+        Some(bps.max(4096))
+    }
+
+    /// Unbuffered, sector-aligned sequential reader.
+    pub struct Unbuffered<R> {
+        file: R,
+        buf: Vec<u8>,
+        /// Start of the aligned region inside `buf`.
+        start: usize,
+        /// Valid bytes after `start`, and how many have been handed out.
+        filled: usize,
+        taken: usize,
+        eof: bool,
+        align: usize,
+    }
+
+    impl<R: Read> Unbuffered<R> {
+        pub fn new(file: R, align: usize) -> Unbuffered<R> {
+            let buf = vec![0u8; CHUNK + align];
+            let addr = buf.as_ptr() as usize;
+            let start = (align - addr % align) % align;
+            Unbuffered {
+                file,
+                buf,
+                start,
+                filled: 0,
+                taken: 0,
+                eof: false,
+                align,
+            }
+        }
+    }
+
+    impl<R: Read> Read for Unbuffered<R> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.taken == self.filled {
+                if self.eof || out.is_empty() {
+                    return Ok(0);
+                }
+                // Aligned buffer address, length CHUNK (a multiple of the
+                // alignment) and file offset (every earlier read returned a
+                // multiple of the alignment, or ended the file).
+                let region = &mut self.buf[self.start..self.start + CHUNK];
+                let n = loop {
+                    match self.file.read(region) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        r => break r?,
+                    }
+                };
+                if n == 0 || !n.is_multiple_of(self.align) {
+                    // A short, unaligned read only happens at the end of
+                    // the file; reading on would use an unaligned offset.
+                    self.eof = true;
+                }
+                self.filled = n;
+                self.taken = 0;
+                if n == 0 {
+                    return Ok(0);
+                }
+            }
+            let avail = &self.buf[self.start + self.taken..self.start + self.filled];
+            let k = avail.len().min(out.len());
+            out[..k].copy_from_slice(&avail[..k]);
+            self.taken += k;
+            Ok(k)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn alignment_rules() {
+            assert_eq!(alignment(512), Some(4096));
+            assert_eq!(alignment(4096), Some(4096));
+            assert_eq!(alignment(8192), Some(8192));
+            assert_eq!(alignment(0), None);
+            assert_eq!(alignment(520), None);
+        }
+
+        /// A file that, like Windows with FILE_FLAG_NO_BUFFERING, refuses
+        /// reads whose buffer address, length or file offset is not
+        /// sector-aligned, and returns a short read at the end.
+        struct Strict {
+            data: Vec<u8>,
+            pos: usize,
+            align: usize,
+        }
+
+        impl Read for Strict {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let bad = !(buf.as_ptr() as usize).is_multiple_of(self.align)
+                    || !buf.len().is_multiple_of(self.align)
+                    || !self.pos.is_multiple_of(self.align);
+                if bad {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+                let n = buf.len().min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        #[test]
+        fn reads_whole_files_with_aligned_requests() {
+            for len in [
+                0,
+                1,
+                4095,
+                4096,
+                4097,
+                CHUNK - 1,
+                CHUNK,
+                CHUNK + 1,
+                3 * CHUNK + 777,
+            ] {
+                let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let mut r = Unbuffered::new(
+                    Strict {
+                        data: data.clone(),
+                        pos: 0,
+                        align: 4096,
+                    },
+                    4096,
+                );
+                let mut out = Vec::new();
+                // Odd-sized reads from the caller must not matter.
+                let mut small = [0u8; 1000];
+                loop {
+                    let n = r.read(&mut small).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&small[..n]);
+                }
+                assert_eq!(out, data, "length {len}");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod uncached {
+    use super::aligned::{alignment, Unbuffered};
+    use super::{ReadBack, VerifyRead};
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceW, GetVolumePathNameW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN,
+    };
+
+    fn wide(p: &Path) -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// The volume's sector size: unbuffered reads must use buffers, offsets
+    /// and lengths that are multiples of it.
+    fn sector_size(path: &Path) -> io::Result<usize> {
+        let w = wide(path);
+        let mut root = [0u16; 1024];
+        // SAFETY: `w` is NUL-terminated; `root` holds `root.len()` u16s.
+        if unsafe { GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (mut spc, mut bps, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
+        // SAFETY: `root` is NUL-terminated by the call above; the out
+        // pointers are valid u32s.
+        let ok =
+            unsafe { GetDiskFreeSpaceW(root.as_ptr(), &mut spc, &mut bps, &mut free, &mut total) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(bps as usize)
+    }
+
+    pub fn open(path: &Path) -> io::Result<VerifyRead> {
+        if let Some(align) = sector_size(path).ok().and_then(alignment) {
+            if let Ok(f) = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN)
+                .open(path)
+            {
+                return Ok(VerifyRead {
+                    reader: Box::new(Unbuffered::new(f, align)),
+                    read_back: ReadBack::Device,
+                });
+            }
+        }
+        Ok(VerifyRead {
+            reader: Box::new(File::open(path)?),
+            read_back: ReadBack::MaybeCached,
+        })
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod uncached {
+    use super::{ReadBack, VerifyRead};
+    use std::io;
+    use std::path::Path;
+
+    pub fn open(path: &Path) -> io::Result<VerifyRead> {
+        Ok(VerifyRead {
+            reader: Box::new(std::fs::File::open(path)?),
+            read_back: ReadBack::MaybeCached,
+        })
+    }
+}
+
 // ------------------------------------------------------------ fault injection
 
 /// Faults for [`FaultyFs`] to simulate.
@@ -236,6 +690,16 @@ impl FaultyFs {
     /// Total bytes written so far.
     pub fn bytes_written(&self) -> u64 {
         self.state.lock().map(|s| s.bytes_written).unwrap_or(0)
+    }
+
+    fn corrupts(&self, path: &Path) -> bool {
+        match &self.faults.corrupt_reads_of {
+            Some(pat) => path
+                .file_name()
+                .map(|n| n.to_string_lossy().contains(pat.as_str()))
+                .unwrap_or(false),
+            None => false,
+        }
     }
 
     fn check(&self) -> io::Result<()> {
@@ -340,20 +804,29 @@ impl DestFs for FaultyFs {
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
         self.check()?;
         let r = StdFs.open_read(path)?;
-        let corrupt = match &self.faults.corrupt_reads_of {
-            Some(pat) => path
-                .file_name()
-                .map(|n| n.to_string_lossy().contains(pat.as_str()))
-                .unwrap_or(false),
-            None => false,
-        };
-        if corrupt {
+        if self.corrupts(path) {
             Ok(Box::new(CorruptReader {
                 inner: r,
                 flipped: false,
             }))
         } else {
             Ok(r)
+        }
+    }
+
+    fn open_verify(&self, path: &Path) -> io::Result<VerifyRead> {
+        self.check()?;
+        let v = StdFs.open_verify(path)?;
+        if self.corrupts(path) {
+            Ok(VerifyRead {
+                reader: Box::new(CorruptReader {
+                    inner: v.reader,
+                    flipped: false,
+                }),
+                read_back: v.read_back,
+            })
+        } else {
+            Ok(v)
         }
     }
 

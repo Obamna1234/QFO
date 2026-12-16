@@ -5,7 +5,7 @@
 mod common;
 
 use common::*;
-use qfo_core::destfs::{Faults, FaultyFs, StdFs};
+use qfo_core::destfs::{Faults, FaultyFs, ReadBack, StdFs};
 use qfo_core::error::ErrorCode;
 use qfo_core::events::{Event, NullSink, ScanIssueKind, VecSink};
 use qfo_core::fsinfo::{FsInfo, FsKind};
@@ -181,6 +181,22 @@ fn transfer_with(method: OrderMethod) {
     let v = verify_destination(&report.journal, &StdFs);
     assert!(v.ok(), "{method:?}: {:?}", v.problems);
     assert_eq!(v.hashes_matched, SORTED.len());
+    // R-H2: every file was verified, and on Linux disks the bytes came from
+    // the device, not the page cache.
+    for f in &report.files {
+        assert!(f.read_back.is_some(), "{}", f.name);
+    }
+    if cfg!(target_os = "linux") && FsKind::from_name(&p.fs.name) == FsKind::Ext4 {
+        assert!(
+            report
+                .files
+                .iter()
+                .all(|f| f.read_back == Some(ReadBack::Device)),
+            "{:?}",
+            report.files
+        );
+        assert_eq!(v.read_from_device, SORTED.len());
+    }
 
     // Names.
     let names: Vec<String> = report.files.iter().map(|f| f.name.clone()).collect();

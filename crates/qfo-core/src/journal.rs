@@ -3,6 +3,7 @@
 //! the destination. It is rewritten (temporary file + rename) after every
 //! file, so a crash, a pulled-out drive or a full disk never loses it.
 
+use crate::destfs::ReadBack;
 use crate::error::{ErrorCode, QfoError};
 use crate::plan::{OrderMethod, Plan};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,9 @@ pub struct JournalEntry {
     pub size: u64,
     /// BLAKE3 of the source, hex, once copied.
     pub hash: Option<String>,
+    /// Where the verifying read-back came from (absent if not verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_back: Option<ReadBack>,
 }
 
 /// The resume journal of one transfer.
@@ -83,6 +87,7 @@ impl Journal {
                     status: EntryStatus::Pending,
                     size: f.size,
                     hash: None,
+                    read_back: None,
                 })
                 .collect(),
         }
