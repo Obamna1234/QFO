@@ -51,20 +51,48 @@ multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-  # No networking in QFO (see crates/qfo-core/tests/privacy_guard.rs).
-  # reqwest is wrapped by tauri only on Android/iOS, which cargo-deny's
-  # per-target graph below excludes.
+  # No networking in QFO. Mirrors the pattern-based ban in
+  # crates/qfo-core/tests/privacy_guard.rs (cargo-deny needs exact names).
+  # reqwest and its HTTP/TLS stack are pulled in by tauri only on Android/iOS,
+  # which the desktop-only `targets` above exclude, so this is the target-aware
+  # check behind the guard test's name-only tauri -> reqwest exemption.
   { name = "reqwest" },
   { name = "hyper" },
+  { name = "hyper-util" },
+  { name = "hyper-rustls" },
+  { name = "hyper-tls" },
+  { name = "hyper-timeout" },
+  { name = "h2" },
+  { name = "h3" },
+  { name = "h3-quinn" },
+  { name = "quinn" },
+  { name = "quinn-proto" },
+  { name = "quinn-udp" },
+  { name = "rustls" },
+  { name = "rustls-native-certs" },
+  { name = "rustls-pemfile" },
+  { name = "rustls-platform-verifier" },
+  { name = "tokio-rustls" },
+  { name = "native-tls" },
+  { name = "tokio-native-tls" },
+  { name = "async-native-tls" },
+  { name = "async-tls" },
+  { name = "openssl" },
+  { name = "openssl-sys" },
+  { name = "openssl-probe" },
+  { name = "ws" },
+  { name = "websocket" },
+  { name = "tungstenite" },
+  { name = "tokio-tungstenite" },
+  { name = "async-tungstenite" },
   { name = "ureq" },
   { name = "curl" },
+  { name = "curl-sys" },
   { name = "isahc" },
   { name = "surf" },
   { name = "attohttpc" },
-  { name = "tokio-tungstenite" },
-  { name = "tungstenite" },
-  { name = "native-tls" },
-  { name = "rustls" },
+  # socket2 may only come in through tokio, never as a direct dependency.
+  { name = "socket2", wrappers = ["tokio"] },
 ]
 
 [sources]

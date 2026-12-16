@@ -30,24 +30,63 @@ const ALLOWED_PLUGIN_CRATES: &[&str] = &["tauri-plugin-dialog", "tauri-plugin-fs
 /// `@tauri-apps/plugin-*` npm packages allowed in `package.json`.
 const ALLOWED_PLUGIN_PACKAGES: &[&str] = &["@tauri-apps/plugin-dialog"];
 
-/// Networking crates that must never be part of the desktop app.
-const BANNED_CRATES: &[&str] = &[
-    "reqwest",
-    "hyper",
+/// Networking crates that must never be part of the desktop app, matched by
+/// exact name, prefix, suffix or substring (see `is_banned_crate`). Mirrored as
+/// explicit names in `deny.toml` `[bans]`.
+const BANNED_CRATES_EXACT: &[&str] = &[
+    "native-tls",
+    "h2",
+    "h3",
+    "ws",
     "ureq",
-    "curl",
     "isahc",
     "surf",
     "attohttpc",
-    "tokio-tungstenite",
-    "tungstenite",
-    "native-tls",
-    "rustls",
 ];
+const BANNED_CRATE_PREFIXES: &[&str] = &[
+    "hyper",
+    "rustls",
+    "openssl",
+    "websocket",
+    "quinn",
+    "reqwest",
+    "curl",
+    "h3-",
+    "ureq-",
+    "isahc-",
+    "surf-",
+];
+const BANNED_CRATE_SUFFIXES: &[&str] = &["-tls"];
+const BANNED_CRATE_SUBSTRINGS: &[&str] = &["tungstenite"];
+
+/// Crates that may only appear as *transitive* dependencies (e.g. `socket2`
+/// under tokio), never as a direct dependency of a workspace crate.
+const BANNED_DIRECT_CRATES: &[&str] = &["socket2"];
+
+/// Networking APIs that must not appear in QFO's own Rust source.
+const BANNED_SOURCE_PATTERNS: &[&str] = &[
+    "std::net",
+    "core::net",
+    "tokio::net",
+    "async_std::net",
+    "TcpStream",
+    "TcpListener",
+    "UdpSocket",
+    "UnixStream",
+    "UnixListener",
+    "UnixDatagram",
+];
+
+/// tokio features that pull in networking.
+const BANNED_TOKIO_FEATURES: &[&str] = &["net", "full"];
 
 /// Dependency edges that are skipped when looking for banned crates, because
 /// the dependency only exists on mobile targets (Android/iOS), which QFO does
 /// not build. `Cargo.lock` records every target, so these show up there.
+/// The skip is by name only; `tauri_features_enable_no_tls` makes sure QFO does
+/// not switch on tauri's TLS features, and `cargo deny check bans` (which
+/// resolves the graph for the desktop targets in `deny.toml`) is the
+/// target-aware backstop that would catch reqwest on a desktop target.
 /// Each entry was checked by hand against the parent crate's `Cargo.toml`:
 /// - tauri 2.x: `reqwest` is under
 ///   `[target.'cfg(any(target_os = "android", all(target_vendor = "apple", not(target_os = "macos"))))']`.
@@ -182,7 +221,7 @@ fn banned_crates_reachable(lock: &str) -> Vec<String> {
     let mut seen: BTreeSet<String> = roots.into_iter().collect();
     let mut found = Vec::new();
     while let Some(pkg) = queue.pop_front() {
-        if BANNED_CRATES.contains(&pkg.as_str()) {
+        if is_banned_crate(&pkg) {
             let mut path = vec![pkg.clone()];
             let mut cur = &pkg;
             while let Some(p) = parent.get(cur) {
@@ -203,6 +242,220 @@ fn banned_crates_reachable(lock: &str) -> Vec<String> {
         }
     }
     found
+}
+
+fn is_banned_crate(name: &str) -> bool {
+    BANNED_CRATES_EXACT.contains(&name)
+        || BANNED_CRATE_PREFIXES.iter().any(|p| name.starts_with(p))
+        || BANNED_CRATE_SUFFIXES.iter().any(|s| name.ends_with(s))
+        || BANNED_CRATE_SUBSTRINGS.iter().any(|s| name.contains(s))
+}
+
+/// Direct dependencies of workspace crates that may only be transitive.
+fn banned_direct_deps(lock: &str) -> Vec<String> {
+    let (graph, roots) = lock_graph(lock);
+    let mut found = Vec::new();
+    for root in &roots {
+        for dep in graph.get(root).into_iter().flatten() {
+            if BANNED_DIRECT_CRATES.contains(&dep.as_str()) || is_banned_crate(dep) {
+                found.push(format!("{root} -> {dep}"));
+            }
+        }
+    }
+    found
+}
+
+/// `file:line: pattern` for every banned networking API in `text`.
+fn network_api_hits(label: &str, text: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        for pat in BANNED_SOURCE_PATTERNS {
+            if line.contains(pat) {
+                hits.push(format!("{label}:{}: {pat}", i + 1));
+            }
+        }
+    }
+    hits
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name != "target" && name != "node_modules" {
+                collect_rs_files(&path, out);
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// QFO's own Rust source: `crates/**/*.rs` and `src-tauri/src/**/*.rs`,
+/// without this guard file (which names the banned APIs on purpose).
+fn own_rust_sources() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_rs_files(&repo_root().join("crates"), &mut files);
+    collect_rs_files(&repo_root().join("src-tauri/src"), &mut files);
+    let me = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/privacy_guard.rs")
+        .canonicalize()
+        .expect("guard file path");
+    files.retain(|f| f.canonicalize().map(|c| c != me).unwrap_or(true));
+    files.sort();
+    files
+}
+
+/// The root `Cargo.toml` and every workspace member's `Cargo.toml`.
+fn workspace_manifests() -> Vec<(String, String)> {
+    let root = read("Cargo.toml");
+    let mut out = Vec::new();
+    let mut in_members = false;
+    for line in root.lines().map(str::trim) {
+        if line.starts_with("members") {
+            in_members = true;
+        }
+        if in_members {
+            for m in quoted_strings(line) {
+                let rel = format!("{m}/Cargo.toml");
+                out.push((rel.clone(), read(&rel)));
+            }
+            if line.contains(']') {
+                in_members = false;
+            }
+        }
+    }
+    assert!(!out.is_empty(), "no workspace members found in Cargo.toml");
+    out.insert(0, ("Cargo.toml".to_string(), root));
+    out
+}
+
+/// Every "..." or '...' string on a TOML line.
+fn quoted_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<(char, String)> = None;
+    for c in text.chars() {
+        match &mut cur {
+            Some((q, buf)) if c == *q => {
+                out.push(std::mem::take(buf));
+                cur = None;
+            }
+            Some((_, buf)) => buf.push(c),
+            None if c == '"' || c == '\'' => cur = Some((c, String::new())),
+            None => {}
+        }
+    }
+    out
+}
+
+/// TOML split into logical statements (multi-line arrays and inline tables
+/// joined), with `#` comments removed.
+fn toml_statements(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if depth == 0 && line.starts_with('[') {
+            out.push(line.to_string());
+            continue;
+        }
+        depth += line.matches(['[', '{']).count() as i32;
+        depth -= line.matches([']', '}']).count() as i32;
+        cur.push_str(line);
+        cur.push(' ');
+        if depth <= 0 {
+            out.push(std::mem::take(&mut cur));
+            depth = 0;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Places where a manifest turns on a networking tokio feature.
+fn tokio_feature_problems(label: &str, manifest: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut section = String::new();
+    for stmt in toml_statements(manifest) {
+        if stmt.starts_with('[') {
+            section = stmt
+                .trim_matches(|c| c == '[' || c == ']')
+                .replace(['"', '\''], "");
+            continue;
+        }
+        let key = stmt
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        let strings = quoted_strings(&stmt);
+        let is_tokio = section.ends_with("dependencies.tokio")
+            || (section.ends_with("dependencies")
+                && (key == "tokio"
+                    || key.starts_with("tokio.")
+                    || stmt.replace(' ', "").contains("package=\"tokio\"")));
+        for s in &strings {
+            let bad_feature = is_tokio && BANNED_TOKIO_FEATURES.contains(&s.as_str());
+            let bad_ref = BANNED_TOKIO_FEATURES
+                .iter()
+                .any(|f| *s == format!("tokio/{f}") || *s == format!("tokio?/{f}"));
+            if bad_feature || bad_ref {
+                problems.push(format!("{label} [{section}] enables tokio feature {s:?}"));
+            }
+        }
+    }
+    problems
+}
+
+/// tauri's TLS features (`native-tls*`, `rustls-tls*`) switched on in a manifest.
+fn tls_feature_problems(label: &str, manifest: &str) -> Vec<String> {
+    toml_statements(manifest)
+        .iter()
+        .flat_map(|stmt| quoted_strings(stmt))
+        .filter(|s| {
+            let f = s.rsplit('/').next().unwrap_or(s);
+            f.starts_with("native-tls") || f.starts_with("rustls-tls")
+        })
+        .map(|s| format!("{label} enables TLS feature {s:?}"))
+        .collect()
+}
+
+/// Paths of every `remote` key in a JSON document.
+fn remote_keys(v: &Value, path: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(o) => {
+            for (k, child) in o {
+                let p = format!("{path}/{k}");
+                if k == "remote" {
+                    out.push(p.clone());
+                }
+                remote_keys(child, &p, out);
+            }
+        }
+        Value::Array(a) => {
+            for (i, child) in a.iter().enumerate() {
+                remote_keys(child, &format!("{path}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn csp_unsafe_problems(csp: &str) -> Vec<String> {
+    csp.split_whitespace()
+        .filter(|t| t.to_ascii_lowercase().contains("unsafe"))
+        .map(|t| format!("CSP allows {t}"))
+        .collect()
 }
 
 fn capability_files() -> Vec<PathBuf> {
@@ -385,6 +638,97 @@ fn package_lock_has_no_tracking_or_http_libraries() {
     );
 }
 
+#[test]
+fn no_banned_direct_dependencies() {
+    let found = banned_direct_deps(&read("Cargo.lock"));
+    assert!(found.is_empty(), "banned direct dependencies: {found:?}");
+}
+
+#[test]
+fn no_networking_apis_in_own_source() {
+    let files = own_rust_sources();
+    assert!(!files.is_empty(), "no Rust sources found");
+    let root = repo_root().canonicalize().expect("repo root");
+    let mut hits = Vec::new();
+    for f in files {
+        let text = fs::read_to_string(&f).expect("read source");
+        let label = f
+            .canonicalize()
+            .ok()
+            .and_then(|c| c.strip_prefix(&root).ok().map(|p| p.display().to_string()))
+            .unwrap_or_else(|| f.display().to_string());
+        hits.extend(network_api_hits(&label, &text));
+    }
+    assert!(hits.is_empty(), "networking APIs in source: {hits:#?}");
+}
+
+#[test]
+fn workspace_never_enables_tokio_networking() {
+    let problems: Vec<_> = workspace_manifests()
+        .iter()
+        .flat_map(|(label, text)| tokio_feature_problems(label, text))
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn tauri_features_enable_no_tls() {
+    // Keeps the name-only tauri -> reqwest exemption honest: QFO must not turn
+    // on tauri's TLS (and so HTTP client) features. cargo-deny, run against the
+    // desktop targets in deny.toml, is the target-aware backstop.
+    let problems: Vec<_> = workspace_manifests()
+        .iter()
+        .flat_map(|(label, text)| tls_feature_problems(label, text))
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn capabilities_are_never_remote() {
+    let mut found = Vec::new();
+    for f in capability_files() {
+        let text = fs::read_to_string(&f).expect("read capability");
+        let cap: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{} is not valid JSON: {e}", f.display()));
+        let mut keys = Vec::new();
+        remote_keys(&cap, "", &mut keys);
+        found.extend(keys.into_iter().map(|k| format!("{}: {k}", f.display())));
+    }
+    assert!(
+        found.is_empty(),
+        "capabilities must not grant remote URLs: {found:?}"
+    );
+}
+
+#[test]
+fn build_script_uses_default_capabilities() {
+    // A custom tauri_build::try_build(Attributes...) could load capabilities
+    // from somewhere this guard does not look.
+    let code: String = read("src-tauri/build.rs")
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<String>()
+        .split_whitespace()
+        .collect();
+    assert_eq!(
+        code, "fnmain(){tauri_build::build()}",
+        "src-tauri/build.rs must only call tauri_build::build()"
+    );
+}
+
+#[test]
+fn csp_has_no_unsafe_sources() {
+    // 'unsafe-inline' / 'unsafe-eval' need the owner's approval.
+    let conf = read_json("src-tauri/tauri.conf.json");
+    let security = conf.pointer("/app/security").expect("app.security missing");
+    for key in ["csp", "devCsp"] {
+        if let Some(csp) = security.get(key).and_then(Value::as_str) {
+            let problems = csp_unsafe_problems(csp);
+            assert!(problems.is_empty(), "{key}: {problems:?}");
+        }
+    }
+}
+
 // ------------------------------------- self-tests: the guards catch violations
 
 #[test]
@@ -475,4 +819,126 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
     // tauri -> reqwest is a known mobile-only edge; foo -> ureq is not.
     assert_eq!(banned_crates_reachable(lock), vec!["qfo -> foo -> ureq"]);
+}
+
+#[test]
+fn guard_detects_banned_crate_patterns() {
+    for n in [
+        "reqwest",
+        "reqwest-middleware",
+        "hyper",
+        "hyper-util",
+        "hyper-rustls",
+        "rustls",
+        "rustls-webpki",
+        "native-tls",
+        "tokio-native-tls",
+        "async-tls",
+        "openssl",
+        "openssl-sys",
+        "h2",
+        "h3",
+        "h3-quinn",
+        "quinn",
+        "ws",
+        "websocket",
+        "tungstenite",
+        "tokio-tungstenite",
+        "async-tungstenite",
+        "ureq",
+        "curl",
+        "curl-sys",
+        "isahc",
+        "surf",
+        "attohttpc",
+    ] {
+        assert!(is_banned_crate(n), "{n} should be banned");
+    }
+    for n in ["tauri", "tokio", "serde", "socket2", "wry", "http", "url"] {
+        assert!(!is_banned_crate(n), "{n} should be allowed transitively");
+    }
+    let lock = r#"
+[[package]]
+name = "qfo"
+version = "0.1.0"
+dependencies = [
+ "socket2",
+ "tokio",
+]
+
+[[package]]
+name = "tokio"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "socket2",
+]
+
+[[package]]
+name = "socket2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+    assert_eq!(banned_direct_deps(lock), vec!["qfo -> socket2"]);
+}
+
+#[test]
+fn guard_detects_networking_apis_in_source() {
+    // Built at runtime so this file holds no literal banned API path.
+    let planted = format!("fn main() {{}}\nuse std::{}::{};\n", "net", "TcpStream");
+    let hits = network_api_hits("planted.rs", &planted);
+    assert_eq!(
+        hits,
+        vec!["planted.rs:2: std::net", "planted.rs:2: TcpStream"]
+    );
+    assert!(network_api_hits("ok.rs", "use std::fs;\n").is_empty());
+}
+
+#[test]
+fn guard_detects_tokio_networking_features() {
+    let ok = r#"
+[dependencies]
+tokio = { version = "1", features = ["rt", "fs"] }
+"#;
+    assert!(tokio_feature_problems("ok", ok).is_empty());
+    for bad in [
+        "[dependencies]\ntokio = { version = \"1\", features = [\"rt\", \"net\"] }\n",
+        "[dev-dependencies]\ntokio = { version = \"1\", features = [\n  \"full\",\n] }\n",
+        "[dependencies.tokio]\nversion = \"1\"\nfeatures = [\"net\"]\n",
+        "[workspace.dependencies]\ntokio = { version = \"1\", features = [\"full\"] }\n",
+        "[dependencies]\nrt = { package = \"tokio\", version = \"1\", features = [\"net\"] }\n",
+        "[features]\nnetwork = [\"tokio/net\"]\n",
+    ] {
+        assert_eq!(tokio_feature_problems("bad", bad).len(), 1, "{bad}");
+    }
+}
+
+#[test]
+fn guard_detects_tls_features_and_remote_capabilities() {
+    assert!(tls_feature_problems(
+        "ok",
+        "[dependencies]\ntauri = { version = \"2\", features = [] }\n"
+    )
+    .is_empty());
+    assert_eq!(
+        tls_feature_problems(
+            "bad",
+            "[dependencies]\ntauri = { version = \"2\", features = [\"native-tls-vendored\"] }\n"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        tls_feature_problems("bad", "[features]\nx = [\"tauri/rustls-tls\"]\n").len(),
+        1
+    );
+    let cap = serde_json::json!({"identifier": "x", "remote": {"urls": ["https://example.com"]}});
+    let mut keys = Vec::new();
+    remote_keys(&cap, "", &mut keys);
+    assert_eq!(keys, vec!["/remote"]);
+    assert_eq!(
+        csp_unsafe_problems("style-src 'self' 'unsafe-inline'").len(),
+        1
+    );
+    assert!(csp_unsafe_problems("style-src 'self'").is_empty());
 }

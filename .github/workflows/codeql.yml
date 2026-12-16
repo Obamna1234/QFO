@@ -12,7 +12,9 @@ permissions: {}
 
 concurrency:
   group: codeql-${{ github.ref }}
-  cancel-in-progress: true
+  # Only superseded pull request runs are cancelled; pushes never cancel a
+  # scheduled scan.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:

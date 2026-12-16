@@ -13,15 +13,26 @@ transfer them so the destination keeps that order.
 
 ## Privacy promises
 
+QFO is in development; these are design rules, enforced as each feature lands.
+
 - **No tracking, no analytics, no ads, no accounts.**
-- **Works offline and sends no data anywhere.** The app contains no networking
-  code; automated tests fail the build if a networking or analytics library, a
-  network-capable permission, or a loosened Content Security Policy is added.
-- **Reads and writes only the files and devices you select.**
-- **Clipboard:** QFO only writes to the clipboard when you press a Copy button,
-  and never reads from it.
-- **Logs stay on your device**, are held in memory, are size-limited, and are
-  scrubbed of personal details before you copy them.
+- **Works offline and sends no data anywhere.** Automated tests
+  (`crates/qfo-core/tests/privacy_guard.rs`) fail the build if:
+  - a networking crate (HTTP clients, TLS, WebSocket, QUIC, e.g. `reqwest`,
+    `hyper*`, `rustls*`, `*-tls`, `openssl*`, `*tungstenite*`) is in the
+    desktop app's dependencies, or `socket2` is a direct dependency;
+  - QFO's own Rust code uses network APIs (`std::net`, `tokio::net`,
+    `TcpStream`, `TcpListener`, `UdpSocket`, Unix sockets), or turns on
+    tokio's `net`/`full` features or tauri's TLS features;
+  - an analytics, telemetry or HTTP-client npm package is added;
+  - the app gets a permission or plugin outside a short allow-list, a remote
+    capability, or a Content Security Policy that connects anywhere but Tauri's
+    own IPC or allows `unsafe-*` sources.
+- **Reads and writes only the files and devices you select** (planned).
+- **Clipboard** (planned): QFO will only write to the clipboard when you press a
+  Copy button, and never read from it. No clipboard permission is granted yet.
+- **Logs** (planned): kept on your device, in memory, size-limited, and scrubbed
+  of personal details before you copy them.
 
 ## Building from source
 
