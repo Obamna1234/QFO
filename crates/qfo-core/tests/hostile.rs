@@ -1255,16 +1255,11 @@ fn tampered_queue_cannot_send_private_files() {
     write_plain(&music, "song.wav");
     let private = t.path().join("private");
     fs::create_dir_all(&private).unwrap();
-    fs::write(
-        private.join("id_rsa"),
-        b"-----BEGIN OPENSSH PRIVATE KEY-----",
-    )
-    .unwrap();
-    fs::write(
-        private.join("key.mp3"),
-        b"-----BEGIN OPENSSH PRIVATE KEY-----",
-    )
-    .unwrap();
+    // A fake key header, built at run time so no secret scanner mistakes
+    // this test for a leaked key.
+    let fake_key = ["-----BEGIN OPENSSH ", "PRIVATE ", "KEY-----"].concat();
+    fs::write(private.join("id_rsa"), &fake_key).unwrap();
+    fs::write(private.join("key.mp3"), &fake_key).unwrap();
     let qpath = t.path().join("q.json");
     let queue_with = |p: &Path| {
         let json = serde_json::json!({
