@@ -9,7 +9,9 @@
 //! - compressed ID3v2 frames are never inflated (lofty's
 //!   `id3v2_compression_support` feature is off; finding H1);
 //! - every text field is cleaned of control characters and capped at
-//!   [`MAX_TEXT_CHARS`] characters;
+//!   [`MAX_TEXT_BYTES`] bytes of UTF-8, and all text fields of one track
+//!   together at [`MAX_TRACK_TEXT_BYTES`] (finding N2: bytes, not
+//!   characters, so 4-byte emoji cannot make tags four times larger);
 //! - a file that cannot be parsed (or that makes the parser panic) falls back
 //!   to information taken from its file name.
 
@@ -23,8 +25,14 @@ use std::io::{Cursor, Read, Seek};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
-/// The longest text field QFO keeps, in characters.
-pub const MAX_TEXT_CHARS: usize = 1024;
+/// The longest text field QFO keeps, in bytes of UTF-8 (cut at a character
+/// boundary).
+pub const MAX_TEXT_BYTES: usize = 512;
+
+/// The most bytes of text (title, artist, album artist, album together)
+/// QFO keeps for one track. With [`MAX_TEXT_BYTES`] this bounds the memory
+/// a scan and the size a saved queue need per track (finding N2).
+pub const MAX_TRACK_TEXT_BYTES: usize = 2048;
 
 /// The most memory lofty may allocate for any one tag item.
 pub const TAG_ALLOCATION_LIMIT: usize = 8 * 1024 * 1024;
@@ -73,18 +81,54 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Cleans a text field: drops control characters, trims, caps the length.
+/// The longest prefix of `s` of at most `max` bytes that ends at a
+/// character boundary.
+fn prefix_within(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Cleans a text field: drops control characters, caps it at
+/// [`MAX_TEXT_BYTES`] bytes (at a character boundary) and trims it.
 pub fn clean_text(s: &str) -> Option<String> {
-    let cleaned: String = s
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_TEXT_CHARS)
-        .collect();
+    let mut cleaned = String::with_capacity(s.len().min(MAX_TEXT_BYTES));
+    for c in s.chars().filter(|c| !c.is_control()) {
+        if cleaned.len() + c.len_utf8() > MAX_TEXT_BYTES {
+            break;
+        }
+        cleaned.push(c);
+    }
     let t = cleaned.trim();
     if t.is_empty() {
         None
     } else {
         Some(t.to_string())
+    }
+}
+
+/// Cleans every text field of `t` (see [`clean_text`]) and caps them
+/// together at [`MAX_TRACK_TEXT_BYTES`]: fields are kept in the order
+/// title, artist, album artist, album; one that does not fit in what is
+/// left is shortened (at a character boundary) or dropped.
+pub fn clean_tags(t: &mut TrackTags) {
+    let mut left = MAX_TRACK_TEXT_BYTES;
+    for slot in [
+        &mut t.title,
+        &mut t.artist,
+        &mut t.album_artist,
+        &mut t.album,
+    ] {
+        *slot = slot
+            .as_deref()
+            .and_then(clean_text)
+            .and_then(|s| clean_text(prefix_within(&s, left)));
+        left -= slot.as_ref().map_or(0, String::len);
     }
 }
 
@@ -303,6 +347,7 @@ fn read_with<R: Read + Seek>(mut reader: R) -> Result<TrackTags, String> {
     if ms > 0 {
         out.duration_ms = u64::try_from(ms).ok();
     }
+    clean_tags(&mut out);
     Ok(out)
 }
 
@@ -349,6 +394,7 @@ fn finish(result: Result<TrackTags, String>, file_name: &str) -> (TrackTags, Opt
         Ok(mut t) => {
             if t.title.is_none() {
                 t.title = tags_from_file_name(file_name).title;
+                clean_tags(&mut t);
             }
             (t, None)
         }
@@ -368,7 +414,49 @@ mod tests {
         assert_eq!(clean_text("  a\u{0}b\r\n "), Some("ab".to_string()));
         assert_eq!(clean_text(" \u{0} "), None);
         let long = "x".repeat(5000);
-        assert_eq!(clean_text(&long).unwrap().chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(clean_text(&long).unwrap().len(), MAX_TEXT_BYTES);
+        // N2: the cap is in bytes and never splits a character.
+        let emoji = "\u{1F600}".repeat(1024);
+        let c = clean_text(&emoji).unwrap();
+        assert_eq!(c.len(), MAX_TEXT_BYTES);
+        assert_eq!(c.chars().count(), MAX_TEXT_BYTES / 4);
+        let mixed = format!("a{emoji}");
+        let c = clean_text(&mixed).unwrap();
+        assert!(c.len() <= MAX_TEXT_BYTES && c.len() > MAX_TEXT_BYTES - 4);
+    }
+
+    #[test]
+    fn all_text_of_a_track_is_capped_together() {
+        let big = "\u{1F600}".repeat(1024);
+        let mut t = TrackTags {
+            title: Some(big.clone()),
+            artist: Some(big.clone()),
+            album_artist: Some(big.clone()),
+            album: Some(big.clone()),
+            ..TrackTags::default()
+        };
+        clean_tags(&mut t);
+        let total: usize = [&t.title, &t.artist, &t.album_artist, &t.album]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum();
+        assert!(total <= MAX_TRACK_TEXT_BYTES, "{total}");
+        assert_eq!(t.title.as_ref().unwrap().len(), MAX_TEXT_BYTES);
+        // Five fields of 512 bytes do not fit in 2 KiB: the fourth is the
+        // first to be cut (here exactly to nothing left).
+        let mut t = TrackTags {
+            title: Some("t".repeat(600)),
+            artist: Some("a".repeat(600)),
+            album_artist: Some("b".repeat(600)),
+            album: Some("c".repeat(600)),
+            ..TrackTags::default()
+        };
+        clean_tags(&mut t);
+        assert_eq!(
+            t.album.as_ref().unwrap().len(),
+            MAX_TRACK_TEXT_BYTES - 3 * MAX_TEXT_BYTES
+        );
     }
 
     #[test]

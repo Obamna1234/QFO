@@ -18,7 +18,7 @@ use qfo_core::naming::{
 use qfo_core::plan::{m3u8, plan, OrderMethod, PlanOptions, PlaylistEntry};
 use qfo_core::queue::Queue;
 use qfo_core::scan::{scan, ScanOptions};
-use qfo_core::tags::{read_tags, read_tags_from_bytes, tags_from_file_name, MAX_TEXT_CHARS};
+use qfo_core::tags::{read_tags, read_tags_from_bytes, tags_from_file_name, MAX_TEXT_BYTES};
 use qfo_core::transfer::{TransferControl, TransferEngine, TransferOptions};
 use qfo_core::verify::verify_destination;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -613,7 +613,7 @@ fn malformed_audio_never_panics_or_balloons() {
             .into_iter()
             .flatten()
         {
-            assert!(s.chars().count() <= MAX_TEXT_CHARS, "{name}");
+            assert!(s.len() <= MAX_TEXT_BYTES, "{name}");
             assert!(!s.chars().any(char::is_control), "{name}");
         }
         if let Some(t) = tags.track {
@@ -778,6 +778,50 @@ fn oversized_tags_are_not_read() {
         assert!(err.is_none(), "{ext}: {err:?}");
         assert_eq!(tags.title.as_deref(), Some("T"), "{ext}");
     }
+}
+
+/// N2: tags full of 4-byte characters are capped in bytes, per field and
+/// per track, so 9000 such tracks fit easily in a queue file QFO can load
+/// (in the pen test 6 x 1024 emoji per track gave a 149 MB queue).
+#[test]
+fn emoji_tags_are_capped_in_bytes() {
+    use qfo_core::tags::MAX_TRACK_TEXT_BYTES;
+    let emoji = "\u{1F600}".repeat(1024);
+    let text = |s: &str| {
+        let mut b = vec![3u8];
+        b.extend_from_slice(s.as_bytes());
+        b
+    };
+    let frames: Vec<Vec<u8>> = [b"TIT2", b"TPE1", b"TPE2", b"TALB"]
+        .iter()
+        .map(|id| id3_frame(id, &text(&emoji)))
+        .collect();
+    let mut bytes = id3_tag(&frames, None);
+    bytes.extend_from_slice(fixture("mp3"));
+    let (tags, err) = read_tags_from_bytes(&bytes, "x.mp3");
+    assert!(err.is_none(), "{err:?}");
+    let fields = [&tags.title, &tags.artist, &tags.album_artist, &tags.album];
+    let mut total = 0;
+    for s in fields.into_iter().flatten() {
+        assert!(s.len() <= MAX_TEXT_BYTES, "{}", s.len());
+        total += s.len();
+    }
+    assert!(tags.title.as_deref().unwrap().starts_with('\u{1F600}'));
+    assert!(total <= MAX_TRACK_TEXT_BYTES, "{total}");
+
+    // On disk, through a scan, into a saved queue.
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("x.mp3"), &bytes).unwrap();
+    let q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+    assert_eq!(q.len(), 1);
+    let per_track = q.to_json().len();
+    assert!(per_track < 4096, "{per_track} bytes for one track");
+    assert!(
+        (per_track * 9000) as u64 <= qfo_core::queue::MAX_QUEUE_FILE_BYTES,
+        "{per_track}"
+    );
 }
 
 #[test]

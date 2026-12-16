@@ -9,7 +9,7 @@ use crate::error::{ErrorCode, QfoError};
 use crate::scan::ScannedFile;
 use crate::sort::{sort_tracks, SortOptions};
 use crate::srcfile::SourceId;
-use crate::tags::{clean_text, TrackTags};
+use crate::tags::{clean_tags, TrackTags};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
@@ -416,9 +416,14 @@ impl Queue {
         })
     }
 
-    /// Saves to `path` (written to a temporary file, then renamed).
+    /// Saves to `path` (written to a temporary file, then renamed). A queue
+    /// whose file would be larger than [`Queue::load`] accepts
+    /// ([`MAX_QUEUE_FILE_BYTES`]) is not written: QFO never writes a file it
+    /// would refuse to read back (finding N2).
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        crate::journal::write_atomic(path, self.to_json().as_bytes())
+        let json = self.to_json();
+        check_saveable(json.len())?;
+        crate::journal::write_atomic(path, json.as_bytes())
     }
 
     /// Loads from `path`, refusing files over [`MAX_QUEUE_FILE_BYTES`].
@@ -506,15 +511,19 @@ fn validate_path(p: &Path) -> Result<(), QfoError> {
     Ok(())
 }
 
-fn clean_tags(t: &mut TrackTags) {
-    for s in [
-        &mut t.title,
-        &mut t.artist,
-        &mut t.album_artist,
-        &mut t.album,
-    ] {
-        *s = s.as_deref().and_then(clean_text);
+/// Refuses to save a queue file of `len` bytes that [`Queue::load`] would
+/// refuse.
+fn check_saveable(len: usize) -> std::io::Result<()> {
+    if len as u64 > MAX_QUEUE_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the queue is too large to save ({len} bytes; the most QFO can load is \
+                 {MAX_QUEUE_FILE_BYTES} bytes). Remove some tracks and save again."
+            ),
+        ));
     }
+    Ok(())
 }
 
 /// Removes tracks at ascending `positions`; returns them with their positions.
@@ -778,5 +787,13 @@ mod tests {
         assert_eq!(q.len(), 1);
         let big = vec![b' '; MAX_QUEUE_FILE_BYTES as usize + 1];
         assert!(Queue::from_json(&big).is_err());
+    }
+
+    /// N2: a queue file larger than `load` accepts is never written.
+    #[test]
+    fn queues_too_large_to_load_are_not_saved() {
+        assert!(check_saveable(MAX_QUEUE_FILE_BYTES as usize).is_ok());
+        let e = check_saveable(MAX_QUEUE_FILE_BYTES as usize + 1).unwrap_err();
+        assert!(e.to_string().contains("too large to save"), "{e}");
     }
 }
