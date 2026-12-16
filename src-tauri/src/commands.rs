@@ -210,13 +210,16 @@ pub async fn plan_transfer(
 }
 
 #[tauri::command]
-pub async fn start_transfer(state: Shared<'_>, request: TransferRequest) -> Result<(), CmdError> {
+pub async fn start_transfer(
+    state: Shared<'_>,
+    request: TransferRequest,
+) -> Result<StartInfo, CmdError> {
     let me = Arc::clone(&state);
     blocking(move || me.start(request)).await?
 }
 
 #[tauri::command]
-pub async fn retry_transfer(state: Shared<'_>) -> Result<(), CmdError> {
+pub async fn retry_transfer(state: Shared<'_>) -> Result<StartInfo, CmdError> {
     let me = Arc::clone(&state);
     blocking(move || me.resume_after_stop()).await?
 }

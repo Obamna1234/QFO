@@ -207,3 +207,22 @@ pub struct TransferStatus {
     pub running: bool,
     pub paused: bool,
 }
+
+/// One file of a started transfer, for "Up next".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedRow {
+    pub name: String,
+    pub size: u64,
+    pub source: Option<String>,
+}
+
+/// What a started transfer will do, for the progress screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StartInfo {
+    pub files: Vec<PlannedRow>,
+    pub total_bytes: u64,
+    pub destination: DestinationDto,
+    pub method: OrderMethod,
+    pub verify: bool,
+    pub playlist_name: Option<String>,
+}

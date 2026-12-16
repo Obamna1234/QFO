@@ -490,7 +490,7 @@ impl App {
     /// Starts (or resumes, if a journal matches) a transfer in a background
     /// thread. Progress goes out as [`EV_TRANSFER`] events and the end as
     /// one [`EV_TRANSFER_END`] event.
-    pub fn start(self: &Arc<Self>, req: TransferRequest) -> Result<(), CmdError> {
+    pub fn start(self: &Arc<Self>, req: TransferRequest) -> Result<StartInfo, CmdError> {
         // Two quick clicks must not start two runs (the engine would refuse
         // the second, but the interface would see it fail).
         if self
@@ -501,7 +501,7 @@ impl App {
             return Err(already_running());
         }
         let guard = Busy(&self.busy);
-        let (p, _) = self.make_plan(&req)?;
+        let (p, destination) = self.make_plan(&req)?;
         if p.is_blocked() {
             let first = p
                 .errors()
@@ -514,7 +514,26 @@ impl App {
                 ErrorCode::E115.suggested_fix(),
             ));
         }
-        self.lock().last_request = Some(req);
+        let info = {
+            let mut inner = self.lock();
+            inner.last_request = Some(req);
+            StartInfo {
+                files: p
+                    .files
+                    .iter()
+                    .map(|f| PlannedRow {
+                        name: f.dest_name.clone(),
+                        size: f.size,
+                        source: volume_for(&f.source, &inner.volumes).map(|v| v.name.clone()),
+                    })
+                    .collect(),
+                total_bytes: p.total_bytes,
+                destination,
+                method: p.method,
+                verify: req.verify,
+                playlist_name: p.playlist_name.clone(),
+            }
+        };
         let control = TransferControl::new();
         *self.control.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&control));
         let me = Arc::clone(self);
@@ -533,12 +552,12 @@ impl App {
             })?;
         // The thread owns the flag now.
         std::mem::forget(guard);
-        Ok(())
+        Ok(info)
     }
 
     /// Starts again with the last request (after a disconnect, a full disk
     /// or a cancel). The journal makes it continue where it stopped.
-    pub fn resume_after_stop(self: &Arc<Self>) -> Result<(), CmdError> {
+    pub fn resume_after_stop(self: &Arc<Self>) -> Result<StartInfo, CmdError> {
         let req = self.lock().last_request.ok_or_else(|| {
             CmdError::new(
                 "QFO-E111",

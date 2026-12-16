@@ -248,7 +248,9 @@ fn a_transfer_runs_end_to_end_and_verifies() {
     assert_eq!(plan.examples.len(), 2);
     assert!(plan.examples[0].ends_with("one.mp3"), "{:?}", plan.examples);
 
-    app.start(request()).unwrap();
+    let info = app.start(request()).unwrap();
+    assert_eq!(info.files.len(), 3);
+    assert_eq!(info.files[0].name, plan.examples[0]);
     let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(end["outcome"], "finished", "{end}");
     assert_eq!(end["copied"], 3);
