@@ -200,10 +200,23 @@ pub fn read_tags(path: &Path) -> (TrackTags, Option<String>) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let result = std::fs::File::open(path)
+    let result = crate::srcfile::open_source(path, None)
         .map_err(|e| e.to_string())
-        .and_then(|f| guarded(std::io::BufReader::new(f)));
+        .and_then(|(f, _)| guarded(std::io::BufReader::new(f)));
     finish(result, &file_name)
+}
+
+/// Reads tags from a file that is already open (at any position; it is
+/// rewound first). Never fails, like [`read_tags`].
+pub fn read_tags_from_file(
+    mut file: std::fs::File,
+    file_name: &str,
+) -> (TrackTags, Option<String>) {
+    let result = file
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| e.to_string())
+        .and_then(|_| guarded(std::io::BufReader::new(file)));
+    finish(result, file_name)
 }
 
 /// Reads tags from bytes already in memory (used by tests and fuzzing).

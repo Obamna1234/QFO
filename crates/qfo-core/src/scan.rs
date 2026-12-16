@@ -11,10 +11,11 @@
 //! Shortcut files (`.lnk`, `.url`, macOS aliases) are not audio, so they are
 //! ignored, never resolved.
 
-use crate::audio::{has_audio_extension, sniff_file};
+use crate::audio::{has_audio_extension, sniff_reader};
 use crate::events::{Event, EventSink, ScanIssueKind};
 use crate::naming::{fold_key, natural_key};
-use crate::tags::{read_tags, TrackTags};
+use crate::srcfile::{open_source, SourceError, SourceId};
+use crate::tags::{read_tags_from_file, TrackTags};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -51,6 +52,8 @@ pub struct ScannedFile {
     pub path: PathBuf,
     pub size: u64,
     pub tags: TrackTags,
+    /// Which file this was (checked again before it is copied).
+    pub source_id: Option<SourceId>,
 }
 
 /// Something the scan skipped or noticed.
@@ -99,7 +102,7 @@ impl Walker<'_> {
         self.roots.iter().any(|r| canonical.starts_with(r))
     }
 
-    fn add_file(&mut self, shown: &Path, canonical: PathBuf, size: u64) {
+    fn add_file(&mut self, shown: &Path, canonical: PathBuf) {
         if !has_audio_extension(shown) {
             return;
         }
@@ -114,7 +117,27 @@ impl Walker<'_> {
             self.issue(ScanIssueKind::Duplicate, shown, None);
             return;
         }
-        match sniff_file(&canonical) {
+        // One handle for everything: opened without following links or
+        // blocking on FIFOs, and checked to be a regular file (finding M2).
+        let (mut file, id) = match open_source(&canonical, None) {
+            Ok(x) => x,
+            Err(SourceError::Link) => {
+                self.issue(ScanIssueKind::LinkOutsideRoots, shown, None);
+                return;
+            }
+            Err(e) => {
+                self.issue(ScanIssueKind::Unreadable, shown, Some(e.to_string()));
+                return;
+            }
+        };
+        let size = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => {
+                self.issue(ScanIssueKind::Unreadable, shown, Some(e.to_string()));
+                return;
+            }
+        };
+        match sniff_reader(&mut file) {
             Ok(Some(_)) => {}
             Ok(None) => {
                 self.issue(ScanIssueKind::NotAudio, shown, None);
@@ -126,7 +149,11 @@ impl Walker<'_> {
             }
         }
         let tags = if self.opts.read_tags {
-            let (tags, problem) = read_tags(&canonical);
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (tags, problem) = read_tags_from_file(file, &name);
             if let Some(p) = problem {
                 self.issue(ScanIssueKind::TagsUnreadable, shown, Some(p));
             }
@@ -142,6 +169,7 @@ impl Walker<'_> {
             path: canonical,
             size,
             tags,
+            source_id: Some(id),
         });
     }
 
@@ -205,7 +233,7 @@ impl Walker<'_> {
             self.visited_dirs.insert(canonical.clone());
             stack.push((canonical, depth));
         } else if meta.is_file() {
-            self.add_file(path, canonical, meta.len());
+            self.add_file(path, canonical);
         }
     }
 

@@ -19,10 +19,10 @@ use crate::events::{Event, EventSink};
 use crate::journal::{EntryStatus, Journal};
 use crate::naming::{fold_key, with_counter};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
+use crate::srcfile::{open_source, SourceError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -201,6 +201,13 @@ fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoErr
         _ => format!("{what}: {e}"),
     };
     QfoError::new(code, msg)
+}
+
+fn source_open_error(e: SourceError, what: &str) -> QfoError {
+    match e {
+        SourceError::Io(e) => source_error(&e, what),
+        other => QfoError::new(ErrorCode::E101, other.to_string()),
+    }
 }
 
 fn source_error(e: &io::Error, what: &str) -> QfoError {
@@ -473,12 +480,13 @@ impl Run<'_> {
         let dest = &plan.dest_dir;
         let limit = plan.name_limit();
 
-        // The source must exist and is never opened for writing.
-        let meta0 = std::fs::metadata(&pf.source)
-            .map_err(|e| source_error(&e, "the source file is missing"))?;
-        if !meta0.is_file() {
-            return Err(QfoError::new(ErrorCode::E101, "the source is not a file"));
-        }
+        // The source is opened once, read-only, without following links or
+        // blocking on FIFOs, and must be the file that was scanned (M2).
+        let (mut src, _) = open_source(&pf.source, pf.source_id.as_ref())
+            .map_err(|e| source_open_error(e, "the source file is missing"))?;
+        let meta0 = src
+            .metadata()
+            .map_err(|e| source_error(&e, "cannot examine the source"))?;
 
         // Conflicts.
         let mut name = pf.dest_name.clone();
@@ -491,9 +499,9 @@ impl Run<'_> {
             // An earlier run may have renamed this file into place just before
             // it stopped. If it matches the source, it is done.
             if crate::naming::is_safe_name(&prev) && exists(&prev)? {
-                let mut a = File::open(&pf.source)
-                    .map_err(|e| source_error(&e, "cannot open the source"))?;
-                let src_hash = hash_reader(&mut a, buf)
+                let src_hash = hash_reader(&mut src, buf)
+                    .map_err(|e| source_error(&e, "reading the source failed"))?;
+                src.seek(SeekFrom::Start(0))
                     .map_err(|e| source_error(&e, "reading the source failed"))?;
                 let same = self
                     .fs
@@ -595,8 +603,6 @@ impl Run<'_> {
                 return Err(dest_error(&e, self.fs, dest, "creating a file"));
             }
         };
-        let mut src =
-            File::open(&pf.source).map_err(|e| source_error(&e, "cannot open the source"))?;
         let mut hasher = blake3::Hasher::new();
         let mut copied: u64 = 0;
         loop {
@@ -629,8 +635,9 @@ impl Run<'_> {
             .map_err(|e| dest_error(&e, self.fs, dest, "saving"))?;
         drop(out);
 
-        // The source must not have changed while it was read.
-        let changed = match std::fs::metadata(&pf.source) {
+        // The source must not have changed while it was read (checked on
+        // the open handle, so a swapped path cannot fool it).
+        let changed = match src.metadata() {
             Ok(m) => m.len() != meta0.len() || m.modified().ok() != meta0.modified().ok(),
             Err(e) => return Err(source_error(&e, "the source file disappeared")),
         };

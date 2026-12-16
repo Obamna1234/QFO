@@ -1,6 +1,5 @@
 //! Recognising audio files by extension and by their first bytes.
 
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -65,9 +64,18 @@ pub fn sniff_bytes(b: &[u8]) -> Option<Sniffed> {
     None
 }
 
-/// Reads the first bytes of `path` and identifies its container.
+/// Reads the first bytes of `path` and identifies its container. The file
+/// is opened with [`crate::srcfile::open_source`] (no links, no FIFOs).
 pub fn sniff_file(path: &Path) -> io::Result<Option<Sniffed>> {
-    let mut f = File::open(path)?;
+    let (mut f, _) = crate::srcfile::open_source(path, None).map_err(|e| match e {
+        crate::srcfile::SourceError::Io(e) => e,
+        other => io::Error::new(io::ErrorKind::InvalidInput, other.to_string()),
+    })?;
+    sniff_reader(&mut f)
+}
+
+/// Reads the first bytes from `f` and identifies its container.
+pub fn sniff_reader(f: &mut dyn Read) -> io::Result<Option<Sniffed>> {
     let mut buf = [0u8; SNIFF_LEN];
     let mut n = 0;
     while n < buf.len() {

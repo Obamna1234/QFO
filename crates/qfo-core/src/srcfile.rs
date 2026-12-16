@@ -1,0 +1,260 @@
+//! Opening source files safely.
+//!
+//! A source path is checked when it is scanned and used again much later
+//! (when planning and copying). In between, someone with write access to the
+//! source folder could swap the file for a link to a private file (such as
+//! an SSH key) or for a named pipe that blocks `open()` forever. So every
+//! source file is opened through [`open_source`], which:
+//!
+//! - never follows a link in the last path component
+//!   (Unix `O_NOFOLLOW`; Windows `FILE_FLAG_OPEN_REPARSE_POINT`, then refuses
+//!   symbolic links and junctions);
+//! - never blocks on a FIFO or device (Unix `O_NONBLOCK`, cleared again once
+//!   the handle is known to be a regular file);
+//! - checks the *open handle* (`fstat` / `GetFileInformationByHandle`), not
+//!   the path, so nothing can change between the check and the read;
+//! - requires a regular file;
+//! - when the scan recorded the file's [`SourceId`] (device and inode, or
+//!   volume serial and file index on Windows), requires the same file. This
+//!   also catches a swapped parent folder: the file reached is a different one.
+//!
+//! The identity is the file itself, not its contents: a file edited in place
+//! (say, its tags changed) keeps its identity and is copied as it is now.
+//! Size and modification time are checked while copying instead (QFO-E102).
+
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+/// Which file a path pointed to when it was scanned: device and inode on
+/// Unix, volume serial number and file index on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Why a source file was refused.
+#[derive(Debug)]
+pub enum SourceError {
+    /// The file could not be opened or examined.
+    Io(io::Error),
+    /// The path is a link (or a Windows junction / reparse-point link).
+    Link,
+    /// The path is not a regular file (a folder, FIFO, device or socket).
+    NotRegular,
+    /// The path now leads to a different file than the one scanned.
+    Replaced,
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceError::Io(e) => write!(f, "{e}"),
+            SourceError::Link => f.write_str("the source is now a link"),
+            SourceError::NotRegular => f.write_str("the source is not a regular file"),
+            SourceError::Replaced => {
+                f.write_str("the source was replaced by a different file after it was added")
+            }
+        }
+    }
+}
+
+impl From<io::Error> for SourceError {
+    fn from(e: io::Error) -> Self {
+        SourceError::Io(e)
+    }
+}
+
+/// Opens `path` for reading as described in the module documentation and
+/// returns the open file with its identity. If `expected` is given, the file
+/// must be that one.
+pub fn open_source(
+    path: &Path,
+    expected: Option<&SourceId>,
+) -> Result<(File, SourceId), SourceError> {
+    let (file, id) = platform::open(path)?;
+    if let Some(want) = expected {
+        if *want != id {
+            return Err(SourceError::Replaced);
+        }
+    }
+    Ok((file, id))
+}
+
+#[cfg(unix)]
+mod platform {
+    use super::{SourceError, SourceId};
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    pub fn open(path: &Path) -> Result<(File, SourceId), SourceError> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+        {
+            Ok(f) => f,
+            // O_NOFOLLOW on a link: ELOOP (Linux, macOS), EMLINK (FreeBSD),
+            // EFTYPE (some BSDs).
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(SourceError::Link),
+            Err(e) => {
+                if std::fs::symlink_metadata(path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(SourceError::Link);
+                }
+                return Err(SourceError::Io(e));
+            }
+        };
+        // fstat: the handle, not the path.
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(SourceError::NotRegular);
+        }
+        // A regular file: blocking reads again.
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open descriptor owned by `file` for the
+        // duration of these calls; F_GETFL/F_SETFL take and return ints.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0 {
+                return Err(SourceError::Io(io::Error::last_os_error()));
+            }
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let id = SourceId {
+            dev: meta.dev() as u64,
+            ino: meta.ino() as u64,
+        };
+        Ok((file, id))
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::{SourceError, SourceId};
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_TYPE_DISK,
+    };
+
+    fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid; the handle
+        // is open for the duration of the call; the call fills `info`.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn id_of(i: &BY_HANDLE_FILE_INFORMATION) -> SourceId {
+        SourceId {
+            dev: u64::from(i.dwVolumeSerialNumber),
+            ino: (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow),
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<(File, SourceId), SourceError> {
+        // Open the reparse point itself, never what it points to.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        // SAFETY: the handle is open for the duration of the call.
+        if unsafe { GetFileType(file.as_raw_handle() as _) } != FILE_TYPE_DISK {
+            return Err(SourceError::NotRegular);
+        }
+        let first = info(&file)?;
+        if first.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(SourceError::NotRegular);
+        }
+        if first.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok((file, id_of(&first)));
+        }
+        // A reparse point. Links (symbolic links, junctions) are refused.
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(SourceError::Link);
+        }
+        // Other reparse points (OneDrive placeholders, deduplicated files)
+        // need their file system filter to read the data, so open the file
+        // normally and require that it is still the very same file.
+        drop(file);
+        let file = OpenOptions::new().read(true).open(path)?;
+        let second = info(&file)?;
+        if id_of(&second) != id_of(&first) {
+            return Err(SourceError::Replaced);
+        }
+        if second.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(SourceError::NotRegular);
+        }
+        Ok((file, id_of(&second)))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod platform {
+    use super::{SourceError, SourceId};
+    use std::fs::File;
+    use std::path::Path;
+
+    pub fn open(path: &Path) -> Result<(File, SourceId), SourceError> {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(SourceError::Link);
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(SourceError::NotRegular);
+        }
+        Ok((file, SourceId { dev: 0, ino: 0 }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_regular_files_and_checks_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a.mp3");
+        let b = t.path().join("b.mp3");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let (_, ida) = open_source(&a, None).unwrap();
+        let (_, idb) = open_source(&b, None).unwrap();
+        assert_ne!(ida, idb);
+        assert!(open_source(&a, Some(&ida)).is_ok());
+        assert!(matches!(
+            open_source(&a, Some(&idb)),
+            Err(SourceError::Replaced)
+        ));
+        // Replacing the file (rename over it) changes its identity.
+        std::fs::rename(&b, &a).unwrap();
+        assert!(matches!(
+            open_source(&a, Some(&ida)),
+            Err(SourceError::Replaced)
+        ));
+        // Editing in place keeps it.
+        std::fs::write(&a, b"edited").unwrap();
+        assert!(open_source(&a, Some(&idb)).is_ok());
+        assert!(matches!(
+            open_source(t.path(), None),
+            Err(SourceError::NotRegular | SourceError::Io(_))
+        ));
+    }
+}

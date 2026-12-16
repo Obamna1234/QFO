@@ -8,6 +8,7 @@
 use crate::error::{ErrorCode, QfoError};
 use crate::scan::ScannedFile;
 use crate::sort::{sort_tracks, SortOptions};
+use crate::srcfile::SourceId;
 use crate::tags::{clean_text, TrackTags};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,6 +41,10 @@ pub struct Track {
     pub size: u64,
     #[serde(default)]
     pub tags: TrackTags,
+    /// Which file the path pointed to when it was scanned. Copying refuses
+    /// a different file at the same path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<SourceId>,
 }
 
 impl Track {
@@ -58,6 +63,7 @@ pub struct NewTrack {
     pub path: PathBuf,
     pub size: u64,
     pub tags: TrackTags,
+    pub source_id: Option<SourceId>,
 }
 
 impl From<ScannedFile> for NewTrack {
@@ -66,6 +72,7 @@ impl From<ScannedFile> for NewTrack {
             path: f.path,
             size: f.size,
             tags: f.tags,
+            source_id: f.source_id,
         }
     }
 }
@@ -195,6 +202,7 @@ impl Queue {
                     path: n.path,
                     size: n.size,
                     tags: n.tags,
+                    source_id: n.source_id,
                 }
             })
             .collect();
@@ -515,6 +523,7 @@ mod tests {
             }),
             size: 1,
             tags: TrackTags::default(),
+            source_id: None,
         }
     }
 

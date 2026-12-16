@@ -44,6 +44,7 @@ fn big_queue() -> Queue {
                     disc: Some((i % 3) as u32 + 1),
                     ..TrackTags::default()
                 },
+                source_id: None,
             }
         })
         .rev()

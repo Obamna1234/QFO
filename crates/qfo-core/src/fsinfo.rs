@@ -5,9 +5,9 @@
 //! - Linux: `statfs` (`f_type` magic), `/proc/self/mountinfo` for FUSE mounts,
 //!   `statvfs` for free space.
 //!
-//! This is the only module in qfo-core with `unsafe` code: the calls above
-//! through `libc` / `windows-sys`, each with a fixed-size, zero-initialised
-//! output buffer.
+//! Like the other platform modules (`srcfile`, `destfs`), it uses `unsafe`
+//! only for the calls above through `libc` / `windows-sys`, each with a
+//! fixed-size, zero-initialised output buffer.
 
 use crate::naming::NameLimit;
 use serde::{Deserialize, Serialize};

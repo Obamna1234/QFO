@@ -5,6 +5,7 @@
 //! external drives, SD cards):
 //!
 //! - [`scan`]: find audio files in chosen files and folders, safely;
+//! - [`srcfile`]: open source files without following swapped-in links;
 //! - [`tags`]: read music tags with strict size limits;
 //! - [`queue`]: the ordered list with stable ids, undo/redo and a versioned file;
 //! - [`sort`]: one-click auto-sort (artist, album, disc, track);
@@ -27,6 +28,7 @@ pub mod plan;
 pub mod queue;
 pub mod scan;
 pub mod sort;
+pub mod srcfile;
 pub mod tags;
 pub mod transfer;
 pub mod verify;

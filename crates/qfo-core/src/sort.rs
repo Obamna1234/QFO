@@ -172,6 +172,7 @@ mod tests {
             path: PathBuf::from(format!("/music/{name}")),
             size: 1,
             tags,
+            source_id: None,
         }
     }
 

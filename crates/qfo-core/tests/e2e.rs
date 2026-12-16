@@ -951,6 +951,7 @@ fn fat32_limits_are_checked() {
         path: src.join(&long_name),
         size: 10,
         tags: Default::default(),
+        source_id: None,
     }]);
     let p = plan(q2.tracks(), &dest, &po, &StdFs).unwrap();
     let n = &p.files[1].dest_name;
@@ -1031,6 +1032,7 @@ fn queue_file_round_trip_and_v1_upgrade() {
         path: q.tracks()[0].path.clone(),
         size: 1,
         tags: Default::default(),
+        source_id: None,
     }]);
     assert!(new[0].0 > 9, "new ids must not reuse saved ones");
 }

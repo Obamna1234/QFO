@@ -719,6 +719,139 @@ fn random_bytes_into_the_tag_reader() {
     }
 }
 
+// ------------------------------------------- sources swapped after the scan
+
+/// Scans `src`, plans a transfer to `dest` and returns the plan (made before
+/// the attacker acts).
+fn scanned_plan(src: &Path, dest: &Path) -> (qfo_core::queue::Queue, qfo_core::plan::Plan) {
+    let report = scan(&[src.to_path_buf()], &ScanOptions::default(), &NullSink);
+    let q = queue_from(report.files);
+    let p = plan(
+        q.tracks(),
+        dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    assert!(!p.is_blocked(), "{:?}", p.issues);
+    (q, p)
+}
+
+fn run_transfer(p: &qfo_core::plan::Plan, journal: &Path) -> Result<(), qfo_core::QfoError> {
+    TransferEngine::new()
+        .run(
+            p,
+            &StdFs,
+            &TransferOptions::new(journal),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .map(|_| ())
+}
+
+/// M2: a file renamed over a scanned source (here a hard link to a private
+/// file) is a different file; planning and copying refuse it.
+#[test]
+fn source_replaced_after_scan_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dest = t.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    write_plain(&src, "a.wav");
+    let secret = t.path().join("secret.wav");
+    fs::write(&secret, b"PRIVATE KEY").unwrap();
+    let (q, p) = scanned_plan(&src, &dest);
+    assert!(q.tracks()[0].source_id.is_some());
+
+    fs::remove_file(src.join("a.wav")).unwrap();
+    fs::hard_link(&secret, src.join("a.wav")).unwrap();
+
+    let e = run_transfer(&p, &t.path().join("j")).unwrap_err();
+    assert_eq!(e.code, qfo_core::ErrorCode::E101, "{e}");
+    assert!(e.message.contains("replaced"), "{e}");
+    assert!(dir_names(&dest).is_empty(), "{:?}", dir_names(&dest));
+
+    let again = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    assert!(again.is_blocked());
+}
+
+/// M2: a link swapped in after the scan is never followed (the pen test
+/// copied ~/.ssh/id_rsa this way), even without a recorded identity.
+#[cfg(unix)]
+#[test]
+fn source_swapped_for_a_link_is_not_followed() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dest = t.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    write_plain(&src, "a.wav");
+    let secret = t.path().join("id_rsa");
+    fs::write(&secret, b"PRIVATE KEY").unwrap();
+    let (_, mut p) = scanned_plan(&src, &dest);
+
+    fs::remove_file(src.join("a.wav")).unwrap();
+    std::os::unix::fs::symlink(&secret, src.join("a.wav")).unwrap();
+
+    for with_id in [true, false] {
+        if !with_id {
+            p.files[0].source_id = None;
+        }
+        let e = run_transfer(&p, &t.path().join("j")).unwrap_err();
+        assert_eq!(e.code, qfo_core::ErrorCode::E101, "{e}");
+        assert!(dir_names(&dest).is_empty(), "{:?}", dir_names(&dest));
+    }
+    // Reading tags and sniffing refuse the link too.
+    let (_, problem) = read_tags(&src.join("a.wav"));
+    assert!(problem.is_some());
+}
+
+/// M2: a FIFO swapped in after the scan does not hang the transfer (open()
+/// on a FIFO blocks until a writer appears; QFO opens with O_NONBLOCK).
+#[cfg(unix)]
+#[test]
+fn source_swapped_for_a_fifo_does_not_hang() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let dest = t.path().join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    write_plain(&src, "a.wav");
+    let (_, mut p) = scanned_plan(&src, &dest);
+    p.files[0].source_id = None;
+
+    let a = src.join("a.wav");
+    fs::remove_file(&a).unwrap();
+    let c = std::ffi::CString::new(a.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+    let journal = t.path().join("j");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run_transfer(&p, &journal));
+    });
+    let res = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the transfer hung on a FIFO");
+    let e = res.unwrap_err();
+    assert_eq!(e.code, qfo_core::ErrorCode::E101, "{e}");
+
+    // The tag reader and the scan do not hang on it either.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let src2 = src.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_tags(&src2.join("a.wav")).1.is_some());
+    });
+    assert!(rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("read_tags hung on a FIFO"));
+}
+
 // ----------------------------------------------------------- links
 
 #[cfg(unix)]

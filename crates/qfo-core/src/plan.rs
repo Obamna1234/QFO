@@ -10,6 +10,7 @@ use crate::naming::{
     clean_line, fold_key, numbered_prefix, sanitize_name_with_limit, with_counter, NameLimit,
 };
 use crate::queue::{Track, TrackId};
+use crate::srcfile::{open_source, SourceError, SourceId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,9 @@ pub struct PlannedFile {
     pub index: usize,
     pub track_id: TrackId,
     pub source: PathBuf,
+    /// The source's identity from the scan, if known.
+    #[serde(default)]
+    pub source_id: Option<SourceId>,
     pub size: u64,
     /// The planned name in the destination folder.
     pub dest_name: String,
@@ -248,14 +252,27 @@ pub fn plan(
             name = with_counter(&sanitize_name_with_limit(&raw, limit), n, limit);
             n += 1;
         }
-        let size = match std::fs::metadata(&t.path) {
-            Ok(m) if m.is_file() => m.len(),
-            _ => {
+        // Opened the same safe way the transfer opens it: no links, no
+        // FIFOs, and the very file that was scanned.
+        let size = match open_source(&t.path, t.source_id.as_ref())
+            .and_then(|(f, _)| f.metadata().map_err(SourceError::Io))
+        {
+            Ok(m) => m.len(),
+            Err(SourceError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 issues.push(issue(
                     Severity::Error,
                     ErrorCode::E101,
                     Some(i),
                     format!("'{original}' cannot be found"),
+                ));
+                t.size
+            }
+            Err(e) => {
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E101,
+                    Some(i),
+                    format!("'{original}' cannot be used: {e}"),
                 ));
                 t.size
             }
@@ -317,6 +334,7 @@ pub fn plan(
             index: i,
             track_id: t.id,
             source: t.path.clone(),
+            source_id: t.source_id,
             size,
             dest_name: name,
             display: clean_line(&display, 300),
