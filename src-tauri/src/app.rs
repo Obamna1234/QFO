@@ -119,12 +119,20 @@ fn row(t: &qfo_core::queue::Track, volumes: &[Volume]) -> Row {
 /// The folder inside its volume, '/'-separated, for display.
 fn destination_dto(dest: &Path, volumes: &[Volume]) -> DestinationDto {
     let vol = volume_for(dest, volumes);
-    let rel = vol.and_then(|v| dest.strip_prefix(&v.mount).ok()).map(|r| {
-        r.components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/")
-    });
+    // Compared without the `\\?\` a canonical Windows path carries.
+    let plain = qfo_devices::comparable_path(dest);
+    let rel = vol
+        .and_then(|v| {
+            plain
+                .strip_prefix(qfo_devices::comparable_path(&v.mount))
+                .ok()
+        })
+        .map(|r| {
+            r.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        });
     match (vol, rel) {
         (Some(v), Some(rel)) => DestinationDto {
             volume_id: Some(v.id.clone()),

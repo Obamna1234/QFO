@@ -146,7 +146,8 @@ mod tests {
     #[test]
     fn the_app_binary_is_not_the_cli_binary() {
         let app = include_str!("../Cargo.toml");
-        let cli = include_str!("../../crates/qfo-cli/Cargo.toml");
+        // A Windows checkout may turn line endings into CRLF.
+        let cli = include_str!("../../crates/qfo-cli/Cargo.toml").replace("\r\n", "\n");
         assert!(app.contains("name = \"qfo-app\""));
         assert!(!app.contains("[[bin]]"));
         assert!(cli.contains("[[bin]]\nname = \"qfo\"\n"));

@@ -24,6 +24,17 @@ fn app(dir: &Path) -> (Arc<App>, Events) {
     (Arc::new(App::new(journal, emit)), events)
 }
 
+/// The temporary folder as the system's mount table and volume list name
+/// it: resolved, since QFO keeps canonical paths for queue entries. On
+/// macOS the temp folder is under `/var`, a link to `/private/var`; on
+/// Windows `TEMP` may hold an 8.3 short name (`C:\Users\RUNNER~1`) and
+/// canonicalising adds `\\?\`, which drive roots and mount points never
+/// have, so it is left off here (the app copes with both forms).
+fn real(dir: &Path) -> PathBuf {
+    let c = std::fs::canonicalize(dir).unwrap();
+    qfo_devices::comparable_path(&c).into_owned()
+}
+
 fn music(dir: &Path, sub: &str, names: &[&str]) -> PathBuf {
     let d = dir.join(sub);
     std::fs::create_dir_all(&d).unwrap();
@@ -126,9 +137,10 @@ fn an_opened_queue_grants_exactly_the_files_it_lists() {
 #[test]
 fn network_locations_are_refused() {
     let t = tempfile::tempdir().unwrap();
-    let local = music(t.path(), "local", &["a"]);
+    let root = real(t.path());
+    let local = music(&root, "local", &["a"]);
     let share = music(&local, "share", &["b"]);
-    let nas = music(t.path(), "nas", &["c"]);
+    let nas = music(&root, "nas", &["c"]);
     let nas_dest = nas.join("dest");
     std::fs::create_dir_all(&nas_dest).unwrap();
     let info = format!(
@@ -166,7 +178,7 @@ fn network_locations_are_refused() {
     assert!(app.destination().is_none());
 
     // A queue file on a share, or one that lists files on a share.
-    let listed = t.path().join("lists-nas.qfo.json");
+    let listed = root.join("lists-nas.qfo.json");
     let on_nas = nas.join("q.qfo.json");
     {
         let (plain, _) = super::app_tests::app(t.path());
@@ -212,7 +224,8 @@ fn only_one_dialog_at_a_time() {
 #[test]
 fn a_hostile_queue_file_is_refused_and_grants_nothing() {
     let t = tempfile::tempdir().unwrap();
-    let src = music(t.path(), "src", &["a"]);
+    // Queue files hold canonical paths (`/private/var/...` on macOS).
+    let src = music(&real(t.path()), "src", &["a"]);
     let good = src.join("a.mp3");
     let evil = src.join("evil.mp3");
     std::fs::write(&evil, b"#!/bin/sh\necho not music\n").unwrap();
@@ -332,9 +345,11 @@ fn the_interface_works_with_ids_only() {
 fn volumes_get_roles_from_the_queue_and_the_destination() {
     let t = tempfile::tempdir().unwrap();
     let (app, events) = app(t.path());
-    let usb = t.path().join("usb");
+    // Volumes are listed by their real mount points.
+    let root = real(t.path());
+    let usb = root.join("usb");
     let src = music(&usb, "Music", &["a"]);
-    let phone = t.path().join("drive");
+    let phone = root.join("drive");
     let dest = phone.join("Music/Road Trip");
     std::fs::create_dir_all(&dest).unwrap();
     let vol = |id: &str, mount: &Path, kind| Volume {
@@ -349,7 +364,7 @@ fn volumes_get_roles_from_the_queue_and_the_destination() {
     app.set_volumes(vec![
         vol("usb", &usb, VolumeKind::Removable),
         vol("drive", &phone, VolumeKind::Removable),
-        vol("spare", &t.path().join("spare"), VolumeKind::Internal),
+        vol("spare", &root.join("spare"), VolumeKind::Internal),
     ]);
     app.grant(&[src.clone(), dest.clone()]);
     app.add_paths(&[src]).unwrap();

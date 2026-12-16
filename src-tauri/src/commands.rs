@@ -47,6 +47,7 @@ fn release_dialogs<R: Runtime>(app: &AppHandle<R>) {
                 if w.is::<gtk::FileChooserDialog>() && !w.is_visible() {
                     // SAFETY: on the GTK main thread; the dialog is closed
                     // and nothing uses it again (rfd never reuses it).
+                    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                     unsafe { w.destroy() };
                 }
             }

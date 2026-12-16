@@ -204,6 +204,30 @@ pub fn windows_drive_letter(path: &str) -> Option<char> {
     }
 }
 
+/// The text of a verbatim Windows path to a drive letter without its
+/// `\\?\` prefix (`\\?\C:\Music` gives `C:\Music`); `None` for any other
+/// path. Canonicalising a path on Windows adds that prefix, while mount
+/// points, drive roots and the paths the user chose have none, and
+/// `Path::starts_with` treats the two forms as different prefixes.
+pub fn strip_verbatim_disk(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\'))
+        .then_some(rest)
+}
+
+/// `path` in the form used to compare it with mount points: on Windows
+/// without the `\\?\X:` verbatim prefix ([`strip_verbatim_disk`]); as is
+/// elsewhere.
+pub fn comparable_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if cfg!(windows) {
+        if let Some(rest) = path.to_str().and_then(strip_verbatim_disk) {
+            return std::borrow::Cow::Owned(rest.into());
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 /// The network file systems mounted on this computer, read once without
 /// touching any of them (a stalled share can make every call on it hang).
 /// On Windows each path's drive letter is asked instead
@@ -249,9 +273,12 @@ impl Places {
         if !is_local_path(path) {
             return true;
         }
+        // The scan passes canonical paths, which carry `\\?\` on Windows.
+        let plain = comparable_path(path);
         let mut best: Option<(usize, bool)> = None;
         for (mount, network) in &self.mounts {
-            if path.starts_with(mount) {
+            let mount = comparable_path(mount);
+            if plain.starts_with(&mount) {
                 let len = mount.as_os_str().len();
                 if best.map(|(l, _)| len >= l).unwrap_or(true) {
                     best = Some((len, *network));
@@ -584,6 +611,36 @@ mod local_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A canonical Windows path (`\\?\C:\...`) is compared with mount
+    /// points and drive roots written without the prefix.
+    #[test]
+    fn verbatim_disk_prefixes_are_stripped() {
+        assert_eq!(
+            strip_verbatim_disk(r"\\?\C:\Music\a.mp3"),
+            Some(r"C:\Music\a.mp3")
+        );
+        assert_eq!(strip_verbatim_disk(r"\\?\d:"), Some("d:"));
+        assert_eq!(strip_verbatim_disk(r"\\?\d:\"), Some(r"d:\"));
+        for other in [
+            r"C:\Music",
+            r"\\?\UNC\host\share",
+            r"\\?\CC:\x",
+            r"\\?\",
+            r"\\host\share",
+            "/tmp/x",
+        ] {
+            assert_eq!(strip_verbatim_disk(other), None, "{other}");
+        }
+        #[cfg(windows)]
+        {
+            let info = "40 22 0:40 / C:\\Users\\me\\nas rw - nfs4 host:/music rw\n";
+            let p = Places::from_mountinfo(info);
+            assert!(p.is_network(Path::new(r"\\?\C:\Users\me\nas\a.mp3")));
+            assert!(p.is_network(Path::new(r"C:\Users\me\nas\a.mp3")));
+            assert!(!p.is_network(Path::new(r"\\?\C:\Users\me\local\a.mp3")));
+        }
+    }
 
     /// R5: network file systems are found by type, longest mount wins, and
     /// paths are compared as written.

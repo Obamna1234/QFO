@@ -2020,6 +2020,9 @@ fn journal_log_replay_and_crash_points() {
         &StdFs,
     )
     .unwrap();
+    // Journals are keyed by the canonical destination, as the planner and
+    // the app give it (`/private/var/...` for a macOS temp folder).
+    let dest = p.dest_dir.clone();
     let jdir = t.path().join("j");
     let jpath = Journal::path_for(&jdir, &dest);
     let lpath = log_path(&jpath);

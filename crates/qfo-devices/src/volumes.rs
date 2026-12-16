@@ -11,6 +11,7 @@
 //!   folder's volume.
 
 use serde::Serialize;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// What kind of volume this is, for the icon and the default role.
@@ -61,11 +62,38 @@ pub fn volume_id(mount: &Path) -> String {
 }
 
 /// The volume whose mount point is the longest prefix of `path`.
+///
+/// Queue entries are canonical paths. On Windows those start with `\\?\`
+/// (`\\?\E:\Music\a.mp3`) while drive roots do not (`E:\`), and
+/// `Path::starts_with` treats the two prefixes as different, so both sides
+/// are compared without it ([`comparable_path`]).
 pub fn volume_for<'a>(path: &Path, volumes: &'a [Volume]) -> Option<&'a Volume> {
+    let path = comparable_path(path);
     volumes
         .iter()
-        .filter(|v| path.starts_with(&v.mount))
+        .filter(|v| path.starts_with(comparable_path(&v.mount)))
         .max_by_key(|v| v.mount.as_os_str().len())
+}
+
+/// `path` without the verbatim prefix of a Windows drive path
+/// (`\\?\C:\Music` gives `C:\Music`), so it compares with mount points and
+/// drive roots; unchanged on other platforms and for other paths.
+pub fn comparable_path(path: &Path) -> Cow<'_, Path> {
+    if cfg!(windows) {
+        if let Some(rest) = path.to_str().and_then(strip_verbatim_disk) {
+            return Cow::Owned(rest.into());
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+/// The text of `\\?\X:...` without `\\?\`; `None` for any other path
+/// (`\\?\UNC\...` is a network path and keeps its prefix).
+fn strip_verbatim_disk(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\'))
+        .then_some(rest)
 }
 
 /// The user's Music folder, where "Browse music" on "This computer" starts
@@ -802,6 +830,47 @@ garbage line without separator
         );
         // Component-wise: /home/alexander is not inside /home/alex.
         assert!(volume_for(Path::new("/home/alexander/x.mp3"), &vs).is_none());
+    }
+
+    /// Queue paths are canonical: on Windows `\\?\E:\...`, while the drive
+    /// is listed as `E:\`. The drive is still found.
+    #[test]
+    fn verbatim_windows_paths_find_their_drive() {
+        assert_eq!(
+            strip_verbatim_disk(r"\\?\E:\Music\a.mp3"),
+            Some(r"E:\Music\a.mp3")
+        );
+        assert_eq!(strip_verbatim_disk(r"\\?\e:"), Some("e:"));
+        for other in [r"E:\Music", r"\\?\UNC\host\x", r"\\?\", r"\\?\EE:\x", "/x"] {
+            assert_eq!(strip_verbatim_disk(other), None, "{other}");
+        }
+        #[cfg(windows)]
+        {
+            let vs = vec![
+                Volume {
+                    id: "c".into(),
+                    name: "C".into(),
+                    mount: PathBuf::from(r"C:\"),
+                    fs: String::new(),
+                    total_bytes: 0,
+                    free_bytes: 0,
+                    kind: VolumeKind::Internal,
+                },
+                Volume {
+                    id: "e".into(),
+                    name: "E".into(),
+                    mount: PathBuf::from(r"E:\"),
+                    fs: String::new(),
+                    total_bytes: 0,
+                    free_bytes: 0,
+                    kind: VolumeKind::Removable,
+                },
+            ];
+            let found = |p: &str| volume_for(Path::new(p), &vs).map(|v| v.id.clone());
+            assert_eq!(found(r"\\?\E:\Music\a.mp3").as_deref(), Some("e"));
+            assert_eq!(found(r"E:\Music\a.mp3").as_deref(), Some("e"));
+            assert_eq!(found(r"\\?\C:\Users\a.mp3").as_deref(), Some("c"));
+        }
     }
 
     #[test]
