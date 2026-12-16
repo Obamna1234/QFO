@@ -1055,6 +1055,64 @@ fn earlier_transfer_files_can_be_replaced() {
         .all(|f| !f.name.contains("mine") && f.name != "notes.txt"));
 }
 
+/// R-L7: clean-up of a recorded `.qfo-part` only removes QFO's own file:
+/// the one whose identity was recorded when it was created, or, if QFO
+/// stopped before recording it, an empty one. Someone else's file with the
+/// same name is never deleted.
+#[test]
+fn only_our_own_partial_files_are_cleaned_up() {
+    use qfo_core::destfs::DestFs;
+    let cases: [(&[u8], u8); 4] = [
+        (b"someone else's", 0), // name recorded, no identity: not empty, kept
+        (b"someone else's", 1), // identity of another file: kept
+        (b"", 0),               // stopped before recording identity: empty, ours
+        (b"half written", 2),   // its own recorded identity: ours
+    ];
+    for (i, (content, id)) in cases.into_iter().enumerate() {
+        let t = tempfile::tempdir().unwrap();
+        let q = simple_queue(t.path(), 2);
+        let dest = t.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let p = plan(
+            q.tracks(),
+            &dest,
+            &PlanOptions::new(OrderMethod::NumberedPrefix),
+            &StdFs,
+        )
+        .unwrap();
+        let part_name = format!("{}.qfo-part", p.files[0].dest_name);
+        let part = dest.join(&part_name);
+        fs::write(&part, content).unwrap();
+        let other = t.path().join("other");
+        fs::write(&other, b"x").unwrap();
+        let jdir = t.path().join("j");
+        let mut j = Journal::new(&p, 1_000_000_000);
+        j.entries[0].status = EntryStatus::InProgress;
+        j.entries[0].part_name = Some(part_name);
+        j.entries[0].part_id = match id {
+            1 => Some(StdFs.file_info(&other).unwrap().0),
+            2 => Some(StdFs.file_info(&part).unwrap().0),
+            _ => None,
+        };
+        j.save(&jdir).unwrap();
+        let r = TransferEngine::new().run(
+            &p,
+            &StdFs,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        );
+        let ours = i >= 2;
+        if ours {
+            assert_eq!(r.unwrap().copied, 2, "case {i}");
+            assert!(part_files(&dest).is_empty(), "case {i}");
+        } else {
+            assert_eq!(r.unwrap_err().code, ErrorCode::E112, "case {i}");
+            assert_eq!(fs::read(&part).unwrap(), content, "case {i}");
+        }
+    }
+}
+
 #[test]
 fn missing_source_stops_cleanly() {
     let t = tempfile::tempdir().unwrap();

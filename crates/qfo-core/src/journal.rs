@@ -6,6 +6,7 @@
 use crate::destfs::ReadBack;
 use crate::error::{ErrorCode, QfoError};
 use crate::plan::{OrderMethod, Plan};
+use crate::srcfile::SourceId;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -46,9 +47,15 @@ pub struct JournalEntry {
     /// The name actually written (differs with the keep-both policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_name: Option<String>,
-    /// The temporary file QFO created for this entry, if any.
+    /// The temporary file QFO is about to create, or created, for this
+    /// entry, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_name: Option<String>,
+    /// The identity of that file once QFO created it. Clean-up removes a
+    /// recorded part only if it is this very file (or, if QFO stopped
+    /// before recording it, only if the file is empty; finding R-L7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<SourceId>,
     pub status: EntryStatus,
     pub size: u64,
     /// BLAKE3 of the source, hex, once copied.
@@ -93,6 +100,7 @@ impl Journal {
                     planned_name: f.dest_name.clone(),
                     final_name: None,
                     part_name: None,
+                    part_id: None,
                     status: EntryStatus::Pending,
                     size: f.size,
                     hash: None,

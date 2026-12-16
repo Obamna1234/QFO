@@ -34,6 +34,7 @@
 //! return bytes from its RAM. File systems in user space (FUSE: exfat-fuse,
 //! ntfs-3g) may keep their own cache below the kernel's.
 
+use crate::srcfile::{open_source, SourceError, SourceId};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
@@ -109,6 +110,15 @@ pub trait DestFs: Send + Sync {
     fn list(&self, dir: &Path) -> io::Result<Vec<ListedFile>>;
     /// Free bytes on the file system holding `dir`.
     fn free_bytes(&self, dir: &Path) -> io::Result<u64>;
+    /// The identity and length of the regular file at `path` (links are
+    /// not followed), used to recognise QFO's own partial files.
+    fn file_info(&self, path: &Path) -> io::Result<(SourceId, u64)> {
+        let (f, id) = open_source(path, None).map_err(|e| match e {
+            SourceError::Io(e) => e,
+            other => io::Error::new(io::ErrorKind::InvalidInput, other.to_string()),
+        })?;
+        Ok((id, f.metadata()?.len()))
+    }
 }
 
 /// The real file system.
@@ -862,6 +872,11 @@ impl DestFs for FaultyFs {
     fn list(&self, dir: &Path) -> io::Result<Vec<ListedFile>> {
         self.check()?;
         StdFs.list(dir)
+    }
+
+    fn file_info(&self, path: &Path) -> io::Result<(SourceId, u64)> {
+        self.check()?;
+        StdFs.file_info(path)
     }
 
     fn free_bytes(&self, dir: &Path) -> io::Result<u64> {

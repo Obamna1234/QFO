@@ -324,6 +324,7 @@ impl Run<'_> {
             if e.status == EntryStatus::InProgress {
                 e.status = EntryStatus::Pending;
                 e.part_name = None;
+                e.part_id = None;
             }
         }
         Ok(journal)
@@ -342,7 +343,16 @@ impl Run<'_> {
                     continue;
                 }
                 let p = self.plan.dest_dir.join(part);
-                if self.fs.exists(&p).unwrap_or(false) && self.fs.remove_file(&p).is_ok() {
+                // Only QFO's own file: the one whose identity was recorded
+                // when it was created. If QFO stopped between recording the
+                // name and recording the identity, it had written nothing
+                // yet, so only an empty file can be its own.
+                let ours = match (self.fs.file_info(&p), e.part_id) {
+                    (Ok((id, _)), Some(want)) => id == want,
+                    (Ok((_, len)), None) => len == 0,
+                    (Err(_), _) => false,
+                };
+                if ours && self.fs.remove_file(&p).is_ok() {
                     self.sink.emit(Event::PartCleanedUp { name: part.clone() });
                 }
             }
@@ -447,6 +457,7 @@ impl Run<'_> {
                         let p = plan.dest_dir.join(&part);
                         if self.fs.remove_file(&p).is_ok() || !self.fs.exists(&p).unwrap_or(true) {
                             journal.entries[i].part_name = None;
+                            journal.entries[i].part_id = None;
                             journal.entries[i].status = EntryStatus::Pending;
                         }
                     }
@@ -581,6 +592,7 @@ impl Run<'_> {
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Done;
                     e.part_name = None;
+                    e.part_id = None;
                     e.hash = Some(src_hash.to_hex().to_string());
                     e.read_back = Some(read_back);
                     self.save(journal)?;
@@ -664,6 +676,7 @@ impl Run<'_> {
             let e = &mut journal.entries[i];
             e.status = EntryStatus::InProgress;
             e.part_name = Some(part_name.clone());
+            e.part_id = None;
             e.final_name = Some(name.clone());
         }
         self.save(journal)?;
@@ -677,6 +690,7 @@ impl Run<'_> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // Not ours: never delete it.
                 journal.entries[i].part_name = None;
+                journal.entries[i].part_id = None;
                 return Err(QfoError::new(
                     ErrorCode::E112,
                     format!("a temporary file '{part_name}' is in the way"),
@@ -684,9 +698,15 @@ impl Run<'_> {
             }
             Err(e) => {
                 journal.entries[i].part_name = None;
+                journal.entries[i].part_id = None;
                 return Err(dest_error(&e, self.fs, dest, "creating a file"));
             }
         };
+        // Record which file is ours before writing anything into it.
+        if let Ok((id, _)) = self.fs.file_info(&part) {
+            journal.entries[i].part_id = Some(id);
+            self.save(journal)?;
+        }
         let mut hasher = blake3::Hasher::new();
         let mut copied: u64 = 0;
         loop {
@@ -765,6 +785,7 @@ impl Run<'_> {
         let e = &mut journal.entries[i];
         e.status = EntryStatus::Done;
         e.part_name = None;
+        e.part_id = None;
         e.hash = Some(hash.to_hex().to_string());
         e.size = copied;
         e.read_back = read_back;
