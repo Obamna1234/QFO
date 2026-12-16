@@ -144,3 +144,37 @@ export function loadPreview(api: PreviewApi, includeNames: boolean, chips: Chips
 export function copyPreviewed(api: PreviewApi, preview: LogPreview, includeNames: boolean): Promise<SavedLog> {
   return api.copyLog(preview.id, includeNames);
 }
+
+/**
+ * Runs `task` one call at a time. A call made while one runs is run once
+ * after it, and a reset asked for meanwhile is kept (finding R10); the
+ * running task can see that a reset is waiting (`superseded`) and drop
+ * its now stale answer.
+ */
+export function oneAtATime(
+  task: (reset: boolean, superseded: () => boolean) => Promise<void>,
+): (reset?: boolean) => Promise<void> {
+  let busy = false;
+  let again = false;
+  let resetAgain = false;
+  const run = async (reset = false): Promise<void> => {
+    if (busy) {
+      again = true;
+      resetAgain ||= reset;
+      return;
+    }
+    busy = true;
+    try {
+      await task(reset, () => resetAgain);
+    } finally {
+      busy = false;
+      if (again) {
+        const r = resetAgain;
+        again = false;
+        resetAgain = false;
+        void run(r);
+      }
+    }
+  };
+  return run;
+}

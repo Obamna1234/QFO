@@ -8,13 +8,21 @@
   import { app } from "../lib/state.svelte";
   import { api, events, type LogView } from "../lib/api";
   import { bytes } from "../lib/format";
-  import { chipCounts, chipSeverities, filterLines, merge, nextSince, placeholders, type Chip, type Lines } from "../lib/logview";
+  import {
+    chipCounts,
+    chipSeverities,
+    filterLines,
+    merge,
+    nextSince,
+    oneAtATime,
+    placeholders,
+    type Chip,
+    type Lines,
+  } from "../lib/logview";
 
   let current = $state.raw<Lines | null>(null);
   let view = $state.raw<LogView | null>(null);
   let list: HTMLDivElement | undefined = $state();
-  let busy = false;
-  let again = false;
   let stick = true;
 
   const shown = $derived(filterLines(current?.lines ?? [], app.logChips));
@@ -25,28 +33,20 @@
     { id: "error", label: "Error", icon: "err" },
   ];
 
-  async function refresh(reset = false) {
-    if (busy) {
-      again = true;
-      return;
-    }
-    busy = true;
+  // One request at a time; a reset (names switch, Clear) asked for while
+  // one is on its way is never lost, and that answer is dropped.
+  const refresh = oneAtATime(async (reset, superseded) => {
     try {
       if (reset) current = null;
       const v = await api.logView(nextSince(current), app.logIncludeNames);
+      if (superseded()) return;
       view = v;
       current = merge(current, v);
       if (stick) queueMicrotask(() => list && (list.scrollTop = list.scrollHeight));
     } catch (e) {
       app.fail(e);
-    } finally {
-      busy = false;
-      if (again) {
-        again = false;
-        void refresh();
-      }
     }
-  }
+  });
 
   onMount(() => {
     void refresh(true);

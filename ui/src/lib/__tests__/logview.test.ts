@@ -11,6 +11,7 @@ import {
   loadPreview,
   merge,
   nextSince,
+  oneAtATime,
   placeholders,
   previewLines,
   severityLabel,
@@ -148,5 +149,30 @@ describe("copy preview", () => {
     await copyPreviewed(fake, p, false);
     expect(calls[1]).toEqual(["copyLog", 7, false]);
     expect(calls.length).toBe(2);
+  });
+});
+
+describe("oneAtATime", () => {
+  it("keeps a reset asked for while a refresh is on its way (R10)", async () => {
+    const runs: { reset: boolean; superseded: () => boolean; done: () => void }[] = [];
+    const refresh = oneAtATime(
+      (reset, superseded) => new Promise<void>((done) => runs.push({ reset, superseded, done })),
+    );
+    void refresh();
+    expect(runs.length).toBe(1);
+    // Two calls while the first runs: one reset, one plain.
+    void refresh(true);
+    void refresh();
+    expect(runs.length).toBe(1);
+    expect(runs[0].superseded()).toBe(true);
+    runs[0].done();
+    await new Promise((r) => setTimeout(r, 0));
+    // One more run, and it is the reset.
+    expect(runs.length).toBe(2);
+    expect(runs[1].reset).toBe(true);
+    expect(runs[1].superseded()).toBe(false);
+    runs[1].done();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(runs.length).toBe(2);
   });
 });
