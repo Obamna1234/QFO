@@ -128,7 +128,7 @@ export function previewLines(text: string): PreviewLine[] {
 /** The two backend calls the preview window makes. */
 export interface PreviewApi {
   logPreview(includeNames: boolean, severities: LogSeverity[]): Promise<LogPreview>;
-  copyLog(previewId: number): Promise<SavedLog>;
+  copyLog(previewId: number, includeNames: boolean): Promise<SavedLog>;
 }
 
 /** Asks for the text Copy would copy, for the chips that are on. */
@@ -136,7 +136,11 @@ export function loadPreview(api: PreviewApi, includeNames: boolean, chips: Chips
   return api.logPreview(includeNames, chipSeverities(chips));
 }
 
-/** Copies exactly the previewed text: the backend is given only its id. */
-export function copyPreviewed(api: PreviewApi, preview: LogPreview): Promise<SavedLog> {
-  return api.copyLog(preview.id);
+/**
+ * Copies exactly the previewed text: the backend is given only its id, and
+ * what the "Include full file names" switch shows now. The backend refuses
+ * a preview made with the switch the other way, or copied before.
+ */
+export function copyPreviewed(api: PreviewApi, preview: LogPreview, includeNames: boolean): Promise<SavedLog> {
+  return api.copyLog(preview.id, includeNames);
 }

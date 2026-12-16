@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The most entries kept.
 pub const MAX_ENTRIES: usize = 5_000;
@@ -41,8 +41,36 @@ struct Inner {
     generation: u64,
     counts: [usize; 4],
     /// The last preview: what Copy puts on the clipboard.
-    preview: Option<(u64, String)>,
+    preview: Option<Shown>,
     previews: u64,
+    /// When Copy last took a preview's text.
+    last_copy: Option<Instant>,
+}
+
+/// A preview the user was shown: its id, whether it has full file names,
+/// and its text.
+#[derive(Debug)]
+struct Shown {
+    id: u64,
+    include_names: bool,
+    text: String,
+}
+
+/// The shortest time between two copies (finding P-L4: a compromised
+/// webview could otherwise ask for previews and copy them in a loop,
+/// writing the clipboard without a press).
+pub const MIN_COPY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Why Copy was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyRefused {
+    /// Not the latest preview, or already copied once.
+    Stale,
+    /// The preview was made with "Include full file names" set the other
+    /// way (finding R6).
+    NamesChanged,
+    /// Less than [`MIN_COPY_INTERVAL`] since the last copy.
+    TooSoon,
 }
 
 /// What the scrubber has learnt, with a generation that changes when the
@@ -330,10 +358,12 @@ impl Log {
         let generation = inner.generation + 1;
         let next_seq = inner.next_seq;
         let previews = inner.previews;
+        let last_copy = inner.last_copy;
         *inner = Inner {
             generation,
             next_seq,
             previews,
+            last_copy,
             ..Inner::default()
         };
         drop(inner);
@@ -516,7 +546,11 @@ impl Log {
         let mut inner = self.lock();
         inner.previews += 1;
         let id = inner.previews;
-        inner.preview = Some((id, export.text.clone()));
+        inner.preview = Some(Shown {
+            id,
+            include_names: opts.include_names,
+            text: export.text.clone(),
+        });
         Preview {
             id,
             export,
@@ -527,12 +561,29 @@ impl Log {
         }
     }
 
-    /// Exactly the text of preview `id`, if it is the latest preview.
-    pub fn preview_text(&self, id: u64) -> Option<String> {
-        match &self.lock().preview {
-            Some((p, text)) if *p == id => Some(text.clone()),
-            _ => None,
+    /// Exactly the text of preview `id`, for Copy: only the latest
+    /// preview, only once, only if it was made with `include_names` (what
+    /// the switch shows now), and at most once per [`MIN_COPY_INTERVAL`].
+    pub fn preview_text(&self, id: u64, include_names: bool) -> Result<String, CopyRefused> {
+        let mut inner = self.lock();
+        match &inner.preview {
+            Some(p) if p.id == id => {
+                if p.include_names != include_names {
+                    inner.preview = None;
+                    return Err(CopyRefused::NamesChanged);
+                }
+            }
+            _ => return Err(CopyRefused::Stale),
         }
+        if inner
+            .last_copy
+            .is_some_and(|t| t.elapsed() < MIN_COPY_INTERVAL)
+        {
+            return Err(CopyRefused::TooSoon);
+        }
+        inner.last_copy = Some(Instant::now());
+        let shown = inner.preview.take().ok_or(CopyRefused::Stale)?;
+        Ok(shown.text)
     }
 }
 
@@ -603,14 +654,34 @@ mod tests {
         l.record(Entry::info().t("one"));
         let p = l.preview(ExportOptions::default());
         l.record(Entry::info().t("two"));
-        assert_eq!(
-            l.preview_text(p.id).as_deref(),
-            Some(p.export.text.as_str())
-        );
-        assert!(!p.export.text.contains("two"));
         let p2 = l.preview(ExportOptions::default());
-        assert!(l.preview_text(p.id).is_none());
+        assert_eq!(l.preview_text(p.id, false), Err(CopyRefused::Stale));
+        assert!(!p.export.text.contains("two"));
         assert!(p2.export.text.contains("two"));
+        assert_eq!(l.preview_text(p2.id, false), Ok(p2.export.text));
+    }
+
+    #[test]
+    fn a_preview_is_copied_once_as_shown_and_not_too_often() {
+        let l = log();
+        l.record(Entry::info().file("Secret.mp3"));
+        // R6: a preview without names, while the switch now says "with".
+        let p = l.preview(ExportOptions::default());
+        assert_eq!(l.preview_text(p.id, true), Err(CopyRefused::NamesChanged));
+        assert_eq!(l.preview_text(p.id, false), Err(CopyRefused::Stale));
+        // P-L4: once per preview...
+        let names = ExportOptions {
+            include_names: true,
+            ..ExportOptions::default()
+        };
+        let p = l.preview(names);
+        assert!(l.preview_text(p.id, true).unwrap().contains("Secret.mp3"));
+        assert_eq!(l.preview_text(p.id, true), Err(CopyRefused::Stale));
+        // ...and not again within a second, even with a new preview.
+        let p = l.preview(names);
+        assert_eq!(l.preview_text(p.id, true), Err(CopyRefused::TooSoon));
+        l.lock().last_copy = Instant::now().checked_sub(MIN_COPY_INTERVAL);
+        assert!(l.preview_text(p.id, true).is_ok());
     }
 
     #[test]

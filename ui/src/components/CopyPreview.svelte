@@ -13,9 +13,15 @@
   let box: HTMLDivElement | undefined = $state();
   let preview = $state.raw<LogPreview | null>(null);
   let copying = $state(false);
+  // Only the answer to the latest request is shown (the switch can be
+  // flipped while a preview is on its way).
+  let asked = 0;
 
   async function load() {
-    preview = (await app.run(() => loadPreview(api, app.logIncludeNames, app.logChips))) ?? null;
+    const n = ++asked;
+    preview = null;
+    const p = (await app.run(() => loadPreview(api, app.logIncludeNames, app.logChips))) ?? null;
+    if (n === asked) preview = p;
   }
 
   onMount(() => {
@@ -35,11 +41,14 @@
     if (!preview || copying) return;
     copying = true;
     const shown = preview;
-    const r = await app.run(() => copyPreviewed(api, shown));
+    const r = await app.run(() => copyPreviewed(api, shown, app.logIncludeNames));
     copying = false;
     if (r) {
       app.announce(`Log copied: ${plural(r.lines, "line")}`);
       onClose();
+    } else {
+      // Refused or failed: each preview is copied once, so show a new one.
+      void load();
     }
   }
 

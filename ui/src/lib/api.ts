@@ -284,7 +284,8 @@ export const api = {
   logPreview: (includeNames: boolean, severities: LogSeverity[]) =>
     invoke<LogPreview>("log_preview", { includeNames, severities }),
   /** The only clipboard access in QFO: the backend writes the previewed text. */
-  copyLog: (previewId: number) => invoke<SavedLog>("copy_log", { previewId }),
+  copyLog: (previewId: number, includeNames: boolean) =>
+    invoke<SavedLog>("copy_log", { previewId, includeNames }),
   saveLog: (includeNames: boolean, severities: LogSeverity[]) =>
     invoke<SavedLog | null>("save_log", { includeNames, severities }),
   logClear: () => invoke<void>("log_clear"),

@@ -425,10 +425,17 @@ pub fn log_preview(
 /// "Copy to clipboard" in the preview: puts exactly the previewed text on
 /// the clipboard. The only place QFO writes to the clipboard; nothing in
 /// QFO reads it, and the webview is granted no clipboard permission.
+/// Each preview is copied at most once, only as it was shown (with or
+/// without file names, as the switch says), and at most once a second.
 #[tauri::command]
-pub fn copy_log(app: AppHandle, state: Shared<'_>, preview_id: u64) -> Result<SavedLog, CmdError> {
+pub fn copy_log(
+    app: AppHandle,
+    state: Shared<'_>,
+    preview_id: u64,
+    include_names: bool,
+) -> Result<SavedLog, CmdError> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
-    let text = noted(&state, state.log_copy_text(preview_id))?;
+    let text = noted(&state, state.log_copy_text(preview_id, include_names))?;
     let done = SavedLog {
         lines: text.lines().count(),
         bytes: text.len(),

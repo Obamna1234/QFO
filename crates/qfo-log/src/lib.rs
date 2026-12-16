@@ -23,8 +23,8 @@ mod vocab;
 
 pub use entry::{valid_code, Entry, Field, Fix, Part, Severity};
 pub use log::{
-    Counts, Export, ExportOptions, Log, LogLine, LogView, Preview, MAX_BYTES, MAX_ENTRIES,
-    MAX_EXPORT_BYTES,
+    CopyRefused, Counts, Export, ExportOptions, Log, LogLine, LogView, Preview, MAX_BYTES,
+    MAX_ENTRIES, MAX_EXPORT_BYTES, MIN_COPY_INTERVAL,
 };
 pub use panic::{crash_entry, install_panic_hook, CRASH_CODE};
 pub use scrub::{format_bytes, ScrubContext, ScrubState, Scrubbed, Scrubber, MAX_LEARNT_BYTES};

@@ -734,8 +734,12 @@ fn the_clipboard_is_written_only_by_the_copy_log_command() {
             .any(|l| l.trim() == "#[tauri::command]"),
         "copy_log must be a command the Copy button invokes"
     );
-    // And it writes only the text of a preview the user was shown.
-    assert!(body.contains("log_copy_text(preview_id)"), "{body}");
+    // And it writes only the text of a preview the user was shown, made
+    // with the names switch as it is now.
+    assert!(
+        body.contains("log_copy_text(preview_id, include_names)"),
+        "{body}"
+    );
 }
 
 #[test]

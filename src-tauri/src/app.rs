@@ -384,15 +384,30 @@ impl App {
             .preview(Self::export_options(include_names, severities))
     }
 
-    /// The text of preview `id`, for the clipboard.
-    pub fn log_copy_text(&self, id: u64) -> Result<String, CmdError> {
-        self.log.preview_text(id).ok_or_else(|| {
-            CmdError::new(
-                "QFO-E199",
-                "the log changed since the preview was shown",
-                "Press Copy log again to see the new preview.",
-            )
-        })
+    /// The text of preview `id`, for the clipboard: only if the preview
+    /// was made with `include_names` (what the switch shows), once, and
+    /// not within a second of the last copy (findings R6, P-L4).
+    pub fn log_copy_text(&self, id: u64, include_names: bool) -> Result<String, CmdError> {
+        use qfo_log::CopyRefused;
+        self.log
+            .preview_text(id, include_names)
+            .map_err(|why| match why {
+                CopyRefused::Stale => CmdError::new(
+                    "QFO-E199",
+                    "the log changed since the preview was shown, or it was already copied",
+                    "Press Copy log again to see the new preview.",
+                ),
+                CopyRefused::NamesChanged => CmdError::new(
+                    "QFO-E199",
+                    "\"Include full file names\" changed since the preview was shown",
+                    "Look at the new preview, then press Copy to clipboard again.",
+                ),
+                CopyRefused::TooSoon => CmdError::new(
+                    "QFO-E199",
+                    "the log was copied a moment ago",
+                    "Wait a second, then press Copy to clipboard again.",
+                ),
+            })
     }
 
     /// Writes the scrubbed log to a file the user chose in a save dialog.

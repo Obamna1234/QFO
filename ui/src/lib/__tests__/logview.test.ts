@@ -145,8 +145,8 @@ describe("copy preview", () => {
     };
     const p = await loadPreview(fake, false, { info: false, warning: true, error: true });
     expect(calls).toEqual([["logPreview", false, ["warning", "error"]]]);
-    await copyPreviewed(fake, p);
-    expect(calls[1]).toEqual(["copyLog", 7]);
+    await copyPreviewed(fake, p, false);
+    expect(calls[1]).toEqual(["copyLog", 7, false]);
     expect(calls.length).toBe(2);
   });
 });

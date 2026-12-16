@@ -293,6 +293,8 @@ let logLines: LogLine[] = LOG.map(([time, severity, code, text, fix], seq) => ({
 let logGen = 0;
 let logDebug = false;
 let previewText = "";
+let previewId = 0;
+let previewNames = false;
 
 function named(text: string, on: boolean): string {
   return on ? text.replace(/<(folder-\d|file-1>\.mp3)>?/g, (m) => NAMES[m] ?? m) : text;
@@ -332,8 +334,9 @@ function logPreview(includeNames: boolean, severities: LogSeverity[]) {
     if (l.fix) body.push(`${" ".repeat(15)}Fix: ${l.fix}`);
   }
   previewText = head.concat(body).join("\n") + "\n";
+  previewNames = includeNames;
   return {
-    id: 1,
+    id: ++previewId,
     text: previewText,
     lines: head.length + body.length,
     bytes: new TextEncoder().encode(previewText).length,
@@ -460,6 +463,10 @@ function handle(cmd: string, a: Args): unknown {
     case "log_preview":
       return logPreview(a.includeNames as boolean, a.severities as LogSeverity[]);
     case "copy_log":
+      // Like the backend: only the latest preview, as the switch shows it.
+      if (a.previewId !== previewId || a.includeNames !== previewNames)
+        throw { code: "QFO-E199", message: "the log changed since the preview was shown", fix: "" };
+      return { lines: previewText.split("\n").length - 1, bytes: previewText.length };
     case "save_log":
       // The mock never touches the clipboard or the disk.
       return { lines: previewText.split("\n").length - 1, bytes: previewText.length };

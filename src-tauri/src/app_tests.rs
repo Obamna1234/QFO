@@ -1186,8 +1186,19 @@ fn the_activity_log_records_a_session_and_hides_names() {
         assert!(!p.export.text.contains(s), "{s} in\n{}", p.export.text);
     }
     assert!(p.export.hidden > 5);
-    assert_eq!(app.log_copy_text(p.id).unwrap(), p.export.text);
-    assert_eq!(app.log_copy_text(p.id + 1).unwrap_err().code, "QFO-E199");
+    assert_eq!(
+        app.log_copy_text(p.id + 1, false).unwrap_err().code,
+        "QFO-E199"
+    );
+    assert_eq!(app.log_copy_text(p.id, false).unwrap(), p.export.text);
+    // Once only, and not with the names switch the other way (R6, P-L4).
+    assert_eq!(app.log_copy_text(p.id, false).unwrap_err().code, "QFO-E199");
+    let p2 = app.log_preview(false, &Severity::ALL);
+    let e = app.log_copy_text(p2.id, true).unwrap_err();
+    assert!(
+        e.message.to_string().contains("Include full file names"),
+        "{e:?}"
+    );
 
     // Saved: the same scrubbed text (with the debug entries left out).
     let out = t.path().join("saved-log.txt");
