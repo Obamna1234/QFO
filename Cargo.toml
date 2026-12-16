@@ -32,6 +32,13 @@ opt-level = 3
 [profile.dev.package.qfo-core]
 opt-level = 2
 
+# The activity log's tests record a million entries and scrub thousands.
+[profile.dev.package.qfo-log]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
 [profile.dev.package.unicode-normalization]
 opt-level = 3
 

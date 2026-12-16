@@ -1,0 +1,446 @@
+//! Log redaction tests (UniFetcher `ActivityLogFormatTest` pattern): a table
+//! of tricky inputs and exactly what the scrubbed log shows for each.
+
+use qfo_log::{Entry, ExportOptions, Log, ScrubContext};
+
+fn ctx() -> ScrubContext {
+    ScrubContext::new(
+        &["/home/bob", "C:\\Users\\Bob", "/Users/bob"],
+        &["bob", "José"],
+    )
+}
+
+/// The scrubbed text of one free-text field, in a fresh log.
+fn text(input: &str) -> String {
+    let log = Log::new(ctx());
+    log.record(Entry::info().text(input));
+    log.view(0, false).lines.remove(0).text
+}
+
+fn text_with_names(input: &str) -> String {
+    let log = Log::new(ctx());
+    log.record(Entry::info().text(input));
+    log.view(0, true).lines.remove(0).text
+}
+
+#[test]
+fn free_text_table() {
+    let cases: &[(&str, &str)] = &[
+        // Links: user, password, port, path, query and fragment all go.
+        (
+            "GET https://bob:hunter2@example.com:8443/a/b?token=abc&x=1#frag failed",
+            "GET <link> failed",
+        ),
+        ("see http://192.168.1.20:8080/admin", "see <link>"),
+        ("open file:///home/bob/Music/a.mp3", "open <link>"),
+        ("visit www.example.org/page?id=7.", "visit <link>"),
+        ("ftp://user:pa55@ftp.host.net/x", "<link>"),
+        ("mailto:bob@example.com", "<link>"),
+        // E-mail addresses.
+        ("mail bob.smith+music@example.co.uk now", "mail <email> now"),
+        ("josé@exämple.de", "<email>"),
+        // Secrets.
+        ("password=hunter2 user=x", "password=<secret> user=x"),
+        (
+            "Cookie: sessionid=12345; token=abcd",
+            "Cookie: <secret>; token=<secret>",
+        ),
+        (
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc",
+            "Authorization: Bearer <secret>",
+        ),
+        ("api_key: 'sk-live-123'", "api_key: <secret>"),
+        // Windows paths with user names, in every case.
+        (
+            "open C:\\Users\\Bob\\Music\\Mix\\a.mp3 failed",
+            "open C:\\<HOME>\\Music\\<folder-1>\\<file-1>.mp3 failed",
+        ),
+        (
+            "open C:\\USERS\\BOB\\Music\\a.mp3",
+            "open C:\\<HOME>\\Music\\<file-1>.mp3",
+        ),
+        (
+            "open c:/users/bob/music/a.mp3",
+            "open c:/<HOME>/music/<file-1>.mp3",
+        ),
+        (
+            "D:\\Users\\Alice\\Desktop\\x.flac",
+            "D:\\<HOME>\\Desktop\\<file-1>.flac",
+        ),
+        (
+            "C:\\Users\\Public\\Music\\x.mp3",
+            "C:\\Users\\Public\\Music\\<file-1>.mp3",
+        ),
+        (
+            "E:\\Music\\Albums\\x.mp3",
+            "E:\\Music\\<folder-1>\\<file-1>.mp3",
+        ),
+        // Paths with spaces, inside quotes or not.
+        (
+            "cannot open \"C:\\Users\\Bob\\My Music\\Neon Harbour.mp3\": denied",
+            "cannot open \"C:\\<HOME>\\<folder-1>\\<file-1>.mp3\": denied",
+        ),
+        (
+            "cannot open 'C:\\Program Files\\QFO\\x y.dll'",
+            "cannot open 'C:\\Program Files\\QFO\\<file-1>.dll'",
+        ),
+        (
+            "cannot open C:\\Users\\Bob\\Road Trip\\Neon Harbour.mp3: access denied",
+            "cannot open C:\\<HOME>\\<folder-1>\\<file-1>.mp3: access denied",
+        ),
+        (
+            "(/Users/bob/Music/Mix Tape/b.m4a)",
+            "(<HOME>/Music/<folder-1>/<file-1>.m4a)",
+        ),
+        // Verbatim and UNC paths.
+        (
+            "\\\\?\\C:\\Users\\Bob\\a.mp3",
+            "\\\\?\\C:\\<HOME>\\<file-1>.mp3",
+        ),
+        (
+            "\\\\?\\UNC\\nas\\music\\a.mp3",
+            "\\\\?\\UNC\\<host>\\<share>\\<file-1>.mp3",
+        ),
+        (
+            "from \\\\NAS-01\\Music\\Rock\\a.mp3",
+            "from \\\\<host>\\<share>\\<folder-1>\\<file-1>.mp3",
+        ),
+        (
+            "from //nas/music/a.mp3",
+            "from //<host>/<share>/<file-1>.mp3",
+        ),
+        // macOS and Linux.
+        (
+            "/Users/bob/Library/Application Support/x",
+            "<HOME>/Library/Application Support/<folder-1>",
+        ),
+        (
+            "/Volumes/SANDISK/Music/a.mp3",
+            "/Volumes/<device-1>/Music/<file-1>.mp3",
+        ),
+        (
+            "/private/var/folders/xy/T/qfo/a.mp3",
+            "/private/var/folders/<folder-1>/<folder-2>/qfo/<file-1>.mp3",
+        ),
+        ("/home/bob/Music/a.mp3", "<HOME>/Music/<file-1>.mp3"),
+        ("/home/alice/x.ogg", "<HOME>/<file-1>.ogg"),
+        (
+            "/media/bob/SANDISK USB/a.mp3",
+            "/media/<USER>/<device-1>/<file-1>.mp3",
+        ),
+        (
+            "/run/media/bob/Backup/a.mp3",
+            "/run/media/<USER>/<device-1>/<file-1>.mp3",
+        ),
+        ("/mnt/c/Users/Bob/a.mp3", "/mnt/c/<HOME>/<file-1>.mp3"),
+        ("~/Music/a.mp3", "<HOME>/Music/<file-1>.mp3"),
+        ("/root/x", "<HOME>/<folder-1>"),
+        // Unicode user names.
+        (
+            "/home/José/Música/canción.mp3",
+            "<HOME>/Música/<file-1>.mp3",
+        ),
+        (
+            "C:\\Users\\Анна\\Музыка\\песня.mp3",
+            "C:\\<HOME>\\<folder-1>\\<file-1>.mp3",
+        ),
+        ("user José is not allowed", "user <USER> is not allowed"),
+        // The home folder twice, and the user name alone.
+        (
+            "copy /home/bob/a.mp3 to /home/bob/b.mp3",
+            "copy <HOME>/<file-1>.mp3 to <HOME>/<file-2>.mp3",
+        ),
+        ("bob's files", "<USER>'s files"),
+        // The same name twice gets the same number.
+        (
+            "/home/bob/a.mp3 and /home/bob/x/a.mp3",
+            "<HOME>/<file-1>.mp3 and <HOME>/<folder-1>/<file-1>.mp3",
+        ),
+        // Phone paths.
+        (
+            "on qfo-phone:/0123456789abcdef0123456789abcdef/s10001/Music/Road Trip/a.mp3 now",
+            "on <phone>/Music/<folder-1>/<file-1>.mp3 now",
+        ),
+        // Quoted file names.
+        (
+            "a temporary file 'Neon Harbour.mp3.qfo-part' is in the way",
+            "a temporary file '<file-1>.qfo-part' is in the way",
+        ),
+        (
+            "cannot open \"Slow Satellites.flac\"",
+            "cannot open \"<file-1>.flac\"",
+        ),
+        (
+            "choose 'File transfer' on the phone",
+            "choose 'File transfer' on the phone",
+        ),
+        // Serials, hex, GUIDs, MACs, IP addresses.
+        ("serial: R58M12ABCDE", "serial: <serial>"),
+        ("device R58M12ABCDE gone", "device <serial> gone"),
+        ("imei 356938035643809", "imei <serial>"),
+        ("key 0123456789abcdef0123456789abcdef", "key <hex>"),
+        ("vol {3F2504E0-4F89-11D3-9A0C-0305E82C3301}", "vol <guid>"),
+        (
+            "\\\\?\\Volume{3F2504E0-4F89-11D3-9A0C-0305E82C3301}\\",
+            "\\\\?\\<folder-1>\\",
+        ),
+        (
+            "mac 00:1A:2B:3C:4D:5E or 00-1a-2b-3c-4d-5e",
+            "mac <mac> or <mac>",
+        ),
+        (
+            "from 10.0.0.12 and 2001:db8::8a2e:370:7334",
+            "from <ip> and <ip>",
+        ),
+        ("loopback ::1 or fe80::1%en0", "loopback <ip> or <ip>"),
+        // Ordinary text is left alone.
+        (
+            "Connection timed out after 30 seconds",
+            "Connection timed out after 30 seconds",
+        ),
+        (
+            "at 14:02:11, 12 MB/s, 1/2 done, os error 32 (0x80070020)",
+            "at 14:02:11, 12 MB/s, 1/2 done, os error 32 (0x80070020)",
+        ),
+        (
+            "std::io::Error: kind NotFound",
+            "std::io::Error: kind NotFound",
+        ),
+        (
+            "No space left on device (os error 28)",
+            "No space left on device (os error 28)",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (input, want) in cases {
+        let got = text(input);
+        if got != *want {
+            bad.push(format!(
+                "\n  input: {input:?}\n  want:  {want:?}\n  got:   {got:?}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.concat());
+}
+
+/// The junk-text list from the brief (Sevbify), in every kind of field.
+#[test]
+fn junk_text_list() {
+    let rlo = "\u{202e}";
+    let long = "x".repeat(600);
+    let junk: Vec<String> = vec![
+        String::new(),
+        " ".into(),
+        "🎵🔥".into(),
+        "日本語の曲".into(),
+        "<b>bold</b>".into(),
+        "' OR 1=1 --".into(),
+        "../../etc/passwd".into(),
+        format!("evil{rlo}3pm.exe"),
+        long.clone(),
+        "%s%s%s".into(),
+        "{}".into(),
+        "null".into(),
+    ];
+    let cases: Vec<(&str, &str)> = vec![
+        ("", ""),
+        (" ", " "),
+        ("🎵🔥", "🎵🔥"),
+        ("日本語の曲", "日本語の曲"),
+        ("<b>bold</b>", "‹b›bold‹/b›"),
+        ("' OR 1=1 --", "' OR 1=1 --"),
+        ("../../etc/passwd", "../../etc/passwd"),
+        ("%s%s%s", "%s%s%s"),
+        ("{}", "{}"),
+        ("null", "null"),
+    ];
+    for (input, want) in &cases {
+        assert_eq!(text(input), *want, "{input:?}");
+    }
+    assert_eq!(text(&format!("evil{rlo}3pm.exe")), "evil\\u{202e}3pm.exe");
+    assert!(text(&long).len() <= 2100);
+
+    // As file names, tags and device names they are all hidden, and the
+    // log line stays one line.
+    let log = Log::new(ctx());
+    for j in &junk {
+        log.record(
+            Entry::warning()
+                .t("x ")
+                .file(j.clone())
+                .t(" ")
+                .tag(j.clone())
+                .t(" ")
+                .device(j.clone())
+                .t(" ")
+                .file_path(format!("/home/bob/{j}/{j}.mp3")),
+        );
+    }
+    let e = log.export(ExportOptions::default());
+    for line in e.text.lines().skip(4) {
+        assert!(line.len() < 400, "{line}");
+        assert!(line.contains("WARN"), "{line}");
+    }
+    assert!(!e.text.contains("bold"));
+    assert!(!e.text.contains('\u{202e}'));
+    assert!(!e.text.contains("日本語"));
+}
+
+#[test]
+fn typed_fields_table() {
+    let log = Log::new(ctx());
+    log.record(
+        Entry::info()
+            .t("Drive connected: ")
+            .device("SANDISK USB")
+            .t(" (exFAT)"),
+    );
+    log.record(
+        Entry::info()
+            .t("Phone connected: ")
+            .device("Bob's Galaxy S24")
+            .t(" ")
+            .serial("R58M12ABCDE"),
+    );
+    log.record(
+        Entry::info()
+            .t("Added 48 files from ")
+            .folder_path("/media/bob/SANDISK USB/Music/Road Trip"),
+    );
+    log.record(
+        Entry::warning()
+            .code("QFO-W211")
+            .t("No track number: ")
+            .file_path("C:\\Users\\Bob\\Music\\Neon Harbour.mp3"),
+    );
+    log.record(
+        Entry::info()
+            .t("Sorted ")
+            .tag("Neon Harbour")
+            .t(" by ")
+            .tag("The Paper Lanterns"),
+    );
+    log.record(Entry::info().t("Signed in as ").user("bobby"));
+    log.record(
+        Entry::info()
+            .t("Copy to ")
+            .folder("Road Trip")
+            .t(" / ")
+            .file("Neon Harbour.mp3"),
+    );
+    log.record(
+        Entry::info()
+            .t("Transfer started: 120 files to ")
+            .folder_path("qfo-phone:/0123456789abcdef0123456789abcdef/s1/Music/Road Trip"),
+    );
+    // Free text that repeats names seen above is scrubbed too.
+    log.record(Entry::error().text("copy of 'Road Trip' failed: SANDISK USB was removed (R58M12ABCDE); bobby; The Paper Lanterns"));
+
+    let v = log.view(0, false);
+    let got: Vec<&str> = v.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        got,
+        [
+            "Drive connected: <device-1> (exFAT)",
+            "Phone connected: <device-2> <device-serial>",
+            "Added 48 files from /media/<USER>/<device-1>/Music/<folder-1>",
+            "No track number: C:\\<HOME>\\Music\\<file-1>.mp3",
+            "Sorted <tag-1> by <tag-2>",
+            "Signed in as <USER>",
+            "Copy to <folder-1> / <file-1>.mp3",
+            "Transfer started: 120 files to <phone>/Music/<folder-1>",
+            "copy of '<folder-1>' failed: <device-1> was removed (<device-serial>); <USER>; <tag-2>",
+        ]
+    );
+    assert_eq!(v.lines[3].code, Some("QFO-W211"));
+
+    // With full file names: names stay, the rest is still hidden.
+    let v = log.view(0, true);
+    let got: Vec<&str> = v.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        got,
+        [
+            "Drive connected: <device-1> (exFAT)",
+            "Phone connected: <device-2> <device-serial>",
+            "Added 48 files from /media/<USER>/<device-1>/Music/Road Trip",
+            "No track number: C:\\<HOME>\\Music\\Neon Harbour.mp3",
+            "Sorted <tag-1> by <tag-2>",
+            "Signed in as <USER>",
+            "Copy to Road Trip / Neon Harbour.mp3",
+            "Transfer started: 120 files to <phone>/Music/Road Trip",
+            "copy of 'Road Trip' failed: <device-1> was removed (<device-serial>); <USER>; <tag-2>",
+        ]
+    );
+}
+
+#[test]
+fn full_names_still_hide_users_serials_and_addresses() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "/home/bob/Music/Neon Harbour.mp3",
+            "<HOME>/Music/Neon Harbour.mp3",
+        ),
+        ("D:\\Music\\bob\\x.mp3", "D:\\Music\\<USER>\\x.mp3"),
+        ("D:\\Music\\R58M12ABCDE.mp3", "D:\\Music\\<serial>.mp3"),
+        ("D:\\Music\\me@example.com.mp3", "D:\\Music\\<email>"),
+        ("/home/bob/<script>.mp3", "<HOME>/‹script›.mp3"),
+    ];
+    for (input, want) in cases {
+        assert_eq!(text_with_names(input), *want, "{input:?}");
+    }
+}
+
+#[test]
+fn hostile_entries_cannot_forge_lines() {
+    let log = Log::new(ctx());
+    let forged = "ok\n14:00:00 ERROR QFO-E104 forged line\r\n\u{1b}[2J\u{1b}[31mred\u{202e}\u{200b}<img src=x onerror=alert(1)>";
+    log.record(
+        Entry::warning()
+            .t("Name: ")
+            .text(forged)
+            .t(" / ")
+            .file("evil\n12:00:00 ERROR QFO-E101 x\u{202e}.mp3")
+            .fix_text(forged),
+    );
+    log.record(Entry::info().t("next"));
+    let e = log.export(ExportOptions::default());
+    // Header (3 lines), blank, entry, its fix, next.
+    let lines: Vec<&str> = e.text.lines().collect();
+    assert_eq!(lines.len(), 7, "{}", e.text);
+    assert!(
+        lines[4].contains(" WARN  Name: ok\\n14:00:00 ERROR QFO-E104 forged line\\r\\n"),
+        "{}",
+        lines[4]
+    );
+    assert!(lines[5].starts_with("               Fix: ok\\n"));
+    assert!(lines[6].ends_with(" INFO  next"));
+    for bad in ['\u{1b}', '\u{202e}', '\u{200b}', '\r', '<'] {
+        assert!(!lines[4].contains(bad) || bad == '<', "{bad:?}");
+    }
+    assert!(!e.text.contains("<img"));
+    assert!(lines[4].contains("\\u{202e}\\u{200b}‹img src=x onerror=alert(1)›"));
+    assert!(!lines[4].contains("[2J"));
+    // The file name is hidden whole.
+    assert!(lines[4].ends_with(" / <file-1>.mp3"), "{}", lines[4]);
+}
+
+#[test]
+fn context_from_the_environment_is_used() {
+    // Whatever this machine's home folder is, it never shows.
+    let ctx = ScrubContext::from_env();
+    let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
+        return;
+    };
+    let home = home.to_string_lossy().into_owned();
+    if home.len() < 2 {
+        return;
+    }
+    let log = Log::new(ctx);
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    log.record(Entry::info().text(format!("open {home}{sep}Music{sep}a.mp3")));
+    let t = log.view(0, false).lines.remove(0).text;
+    // "<HOME>/Music/..." (a Windows drive letter stays: "C:\\<HOME>\\...").
+    assert!(t.contains("<HOME>"), "{t}");
+    assert!(t.ends_with(&format!("Music{sep}<file-1>.mp3")), "{t}");
+    assert!(!t.contains(&home), "{t}");
+}

@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 // ---------------------------------------------------------------- allow-lists
 
 /// The only permissions any capability file may grant.
-/// (`clipboard-manager:allow-write-text` is planned for milestone 5.)
+/// No clipboard permission at all: the owner approved
+/// `clipboard-manager:allow-write-text` for milestone 5, but the Copy log
+/// command writes the clipboard from Rust, so the webview needs none
+/// (see `capabilities_grant_no_clipboard_permission`).
 const ALLOWED_PERMISSIONS: &[&str] = &["core:default", "dialog:allow-open"];
 
 /// Plugins that may be configured in `tauri.conf.json` (`plugins` section).
@@ -25,7 +28,39 @@ const ALLOWED_CONF_PLUGINS: &[&str] = &["dialog"];
 /// `tauri-plugin-*` crates allowed anywhere in `Cargo.lock`.
 /// `tauri-plugin-fs` is a dependency of `tauri-plugin-dialog`; it grants
 /// nothing unless an `fs:` permission is added, which the allow-list forbids.
-const ALLOWED_PLUGIN_CRATES: &[&str] = &["tauri-plugin-dialog", "tauri-plugin-fs"];
+/// `tauri-plugin-clipboard-manager` (approved for milestone 5: "Clipboard:
+/// Tauri clipboard plugin, write-text permission only") is used from Rust
+/// only, in the Copy log command; its commands are not granted to the
+/// webview.
+const ALLOWED_PLUGIN_CRATES: &[&str] = &[
+    "tauri-plugin-dialog",
+    "tauri-plugin-fs",
+    "tauri-plugin-clipboard-manager",
+];
+
+/// Clipboard *read* APIs (Rust, the plugin's JavaScript API, the browser's)
+/// that must never appear in QFO's own code, and other ways to reach the
+/// clipboard that QFO does not use.
+const CLIPBOARD_READ_APIS: &[&str] = &[
+    "read_text",
+    "read_image",
+    "readText",
+    "readImage",
+    "get_text",
+    "get_image",
+    "navigator.clipboard",
+    "clipboardData",
+    "execCommand",
+    "plugin-clipboard",
+    "plugin:clipboard",
+    "arboard",
+    "ClipboardEvent",
+    "onpaste",
+    "\"paste\"",
+];
+
+/// The one function allowed to write the clipboard.
+const CLIPBOARD_WRITER: (&str, &str) = ("src-tauri/src/commands.rs", "copy_log");
 
 /// `@tauri-apps/plugin-*` npm packages allowed in `package.json`.
 const ALLOWED_PLUGIN_PACKAGES: &[&str] = &["@tauri-apps/plugin-dialog"];
@@ -164,6 +199,10 @@ fn capability_permissions(cap: &Value) -> Vec<String> {
         }
     }
     out
+}
+
+fn is_clipboard_permission(permission: &str) -> bool {
+    permission.to_ascii_lowercase().starts_with("clipboard")
 }
 
 fn is_clipboard_read(permission: &str) -> bool {
@@ -588,6 +627,150 @@ fn capabilities_never_read_the_clipboard() {
 }
 
 #[test]
+fn capabilities_grant_no_clipboard_permission() {
+    // The clipboard is written from Rust (the Copy log command), so the
+    // webview gets no clipboard permission, not even write-text.
+    let bad: Vec<_> = all_capability_permissions()
+        .into_iter()
+        .filter(|(_, p)| is_clipboard_permission(p))
+        .collect();
+    assert!(bad.is_empty(), "clipboard permissions: {bad:?}");
+}
+
+/// QFO's own interface code: `ui/src/**/*.{ts,svelte,js}`, without tests.
+fn own_ui_sources() -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in
+            fs::read_dir(dir).unwrap_or_else(|e| panic!("cannot list {}: {e}", dir.display()))
+        {
+            let path = entry.expect("dir entry").path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name != "node_modules" && name != "__tests__" {
+                    walk(&path, out);
+                }
+            } else if [".ts", ".svelte", ".js"].iter().any(|e| name.ends_with(e)) {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&repo_root().join("ui/src"), &mut files);
+    files.sort();
+    files
+}
+
+/// `file:line: api` for every clipboard read API in `text`.
+fn clipboard_read_hits(label: &str, text: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        for api in CLIPBOARD_READ_APIS {
+            if line.contains(api) {
+                hits.push(format!("{label}:{}: {api}", i + 1));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn nothing_reads_the_clipboard() {
+    let mut files = own_rust_sources();
+    files.extend(own_ui_sources());
+    assert!(files.len() > 20, "too few sources found: {}", files.len());
+    let mut hits = Vec::new();
+    for f in &files {
+        let text = fs::read_to_string(f).expect("read source");
+        hits.extend(clipboard_read_hits(&f.display().to_string(), &text));
+    }
+    assert!(hits.is_empty(), "clipboard read APIs in source: {hits:#?}");
+}
+
+/// The body of `fn name` in `text` (up to the next top-level item).
+fn function_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let start = text.find(&format!("fn {name}("))?;
+    let rest = &text[start..];
+    let end = rest[1..]
+        .find("\n#[")
+        .or_else(|| rest[1..].find("\npub fn "))
+        .or_else(|| rest[1..].find("\nfn "))
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+#[test]
+fn the_clipboard_is_written_only_by_the_copy_log_command() {
+    let (writer_file, writer_fn) = CLIPBOARD_WRITER;
+    let mut uses = Vec::new();
+    let mut files = own_rust_sources();
+    files.extend(own_ui_sources());
+    for f in &files {
+        let text = fs::read_to_string(f).expect("read source");
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("clipboard()")
+                || line.contains("ClipboardExt")
+                || line.contains("write_text")
+                || line.contains("writeText")
+            {
+                uses.push(format!("{}:{}", f.display(), i + 1));
+            }
+        }
+    }
+    let commands = read(writer_file);
+    let body = function_body(&commands, writer_fn).expect("copy_log command");
+    // One import and one write, both inside copy_log, which is a command.
+    assert_eq!(uses.len(), 2, "clipboard uses: {uses:#?}");
+    assert!(uses.iter().all(|u| u.contains("commands.rs")), "{uses:#?}");
+    assert_eq!(body.matches("clipboard().write_text(").count(), 1, "{body}");
+    assert!(body.contains("use tauri_plugin_clipboard_manager::ClipboardExt;"));
+    let before = &commands[..commands.find(&format!("fn {writer_fn}(")).unwrap()];
+    assert!(
+        before
+            .trim_end()
+            .lines()
+            .rev()
+            .take(4)
+            .any(|l| l.trim() == "#[tauri::command]"),
+        "copy_log must be a command the Copy button invokes"
+    );
+    // And it writes only the text of a preview the user was shown.
+    assert!(body.contains("log_copy_text(preview_id)"), "{body}");
+}
+
+#[test]
+fn the_log_never_writes_files_itself() {
+    // The activity log lives in memory; only "Save log to file" (in the
+    // app, after a save dialog) writes it, scrubbed.
+    let mut files = Vec::new();
+    collect_rs_files(&repo_root().join("crates/qfo-log/src"), &mut files);
+    assert!(!files.is_empty());
+    for f in files {
+        let text = fs::read_to_string(&f).expect("read source");
+        for pat in [
+            "std::fs",
+            "File::",
+            "OpenOptions",
+            "create_dir",
+            "fs::write",
+        ] {
+            assert!(!text.contains(pat), "{} uses {pat}", f.display());
+        }
+        // `fs::` on its own (not `destfs::`).
+        for line in text.lines() {
+            for (before, id, after) in idents(line) {
+                let bare = !before.ends_with("::");
+                assert!(
+                    !(id == "fs" && after.starts_with("::") && bare),
+                    "{} uses fs:: in {line:?}",
+                    f.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn tauri_conf_has_no_inline_capabilities() {
     let conf = read_json("src-tauri/tauri.conf.json");
     let inline = conf
@@ -810,6 +993,32 @@ fn guard_detects_bad_permissions() {
     assert!(is_clipboard_read(&perms[2]));
     assert!(is_clipboard_read("clipboard-manager:allow-read-image"));
     assert!(!is_clipboard_read("clipboard-manager:allow-write-text"));
+    assert!(is_clipboard_permission(
+        "clipboard-manager:allow-write-text"
+    ));
+    assert!(is_clipboard_permission("clipboard-manager:default"));
+    assert!(!is_clipboard_permission("dialog:allow-open"));
+}
+
+#[test]
+fn guard_detects_clipboard_reads() {
+    for bad in [
+        "let t = app.clipboard().read_text()?;",
+        "await readText();",
+        "import { readText } from \"@tauri-apps/plugin-clipboard-manager\";",
+        "navigator.clipboard.readText()",
+        "el.addEventListener(\"paste\", (e) => e.clipboardData)",
+        "document.execCommand('paste')",
+        "invoke(\"plugin:clipboard-manager|read_text\")",
+    ] {
+        assert!(!clipboard_read_hits("x", bad).is_empty(), "{bad}");
+    }
+    assert!(clipboard_read_hits("x", "Copy to clipboard").is_empty());
+    let src = "#[tauri::command]\npub fn copy_log() {\n    a();\n}\n\n#[tauri::command]\npub fn other() {}\n";
+    assert_eq!(
+        function_body(src, "copy_log"),
+        Some("fn copy_log() {\n    a();\n}\n")
+    );
 }
 
 #[test]

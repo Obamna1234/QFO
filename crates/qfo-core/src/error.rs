@@ -59,6 +59,39 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Every code, in order.
+    pub const ALL: [ErrorCode; 24] = [
+        ErrorCode::E101,
+        ErrorCode::E102,
+        ErrorCode::E103,
+        ErrorCode::E104,
+        ErrorCode::E105,
+        ErrorCode::E106,
+        ErrorCode::E107,
+        ErrorCode::E108,
+        ErrorCode::E109,
+        ErrorCode::E110,
+        ErrorCode::E111,
+        ErrorCode::E112,
+        ErrorCode::E113,
+        ErrorCode::E114,
+        ErrorCode::E115,
+        ErrorCode::E116,
+        ErrorCode::E117,
+        ErrorCode::E118,
+        ErrorCode::E119,
+        ErrorCode::E120,
+        ErrorCode::E121,
+        ErrorCode::E122,
+        ErrorCode::E123,
+        ErrorCode::E199,
+    ];
+
+    /// The code with this display form (`"QFO-E104"`).
+    pub fn parse(s: &str) -> Option<ErrorCode> {
+        Self::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
     /// `"QFO-E101"` etc.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -282,6 +315,12 @@ mod tests {
             assert!(c.as_str().starts_with("QFO-E1"));
             assert!(!c.suggested_fix().is_empty());
         }
+        // ALL lists every code once, and parse reads them back.
+        assert_eq!(ErrorCode::ALL, all);
+        for c in all {
+            assert_eq!(ErrorCode::parse(c.as_str()), Some(c));
+        }
+        assert_eq!(ErrorCode::parse("QFO-E999"), None);
     }
 
     #[test]

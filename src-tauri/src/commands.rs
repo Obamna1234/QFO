@@ -20,6 +20,14 @@ fn internal(e: impl std::fmt::Display) -> CmdError {
     )
 }
 
+/// Records an error in the activity log on its way to the interface.
+fn noted<T>(state: &App, r: Result<T, CmdError>) -> Result<T, CmdError> {
+    if let Err(e) = &r {
+        state.note_error(e);
+    }
+    r
+}
+
 /// Runs blocking work (dialogs, scans, plans) off the main thread.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
@@ -166,7 +174,7 @@ pub async fn add_files(
     }
     let me = Arc::clone(&state);
     me.grant(&picked);
-    blocking(move || me.add_paths(&picked)).await?.map(Some)
+    noted(&state, blocking(move || me.add_paths(&picked)).await?).map(Some)
 }
 
 /// "Add folder" (or "Browse music" on a drive card).
@@ -190,7 +198,7 @@ pub async fn add_folder(
     let me = Arc::clone(&state);
     let picked = vec![dir];
     me.grant(&picked);
-    blocking(move || me.add_paths(&picked)).await?.map(Some)
+    noted(&state, blocking(move || me.add_paths(&picked)).await?).map(Some)
 }
 
 #[tauri::command]
@@ -211,7 +219,7 @@ pub async fn save_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<Queu
     let me = Arc::clone(&state);
     // A file that does not exist yet is granted as exactly itself.
     me.grant(std::slice::from_ref(&path));
-    blocking(move || me.save_queue(&path)).await?.map(Some)
+    noted(&state, blocking(move || me.save_queue(&path)).await?).map(Some)
 }
 
 #[tauri::command]
@@ -228,7 +236,7 @@ pub async fn load_queue(app: AppHandle, state: Shared<'_>) -> Result<Option<Queu
     };
     let me = Arc::clone(&state);
     me.grant(std::slice::from_ref(&path));
-    blocking(move || me.load_queue(&path)).await?.map(Some)
+    noted(&state, blocking(move || me.load_queue(&path)).await?).map(Some)
 }
 
 /// Chooses the destination folder, starting on the given drive.
@@ -250,7 +258,7 @@ pub async fn choose_destination(
         return Ok(None);
     };
     state.grant(std::slice::from_ref(&dir));
-    state.set_destination(&dir).map(Some)
+    noted(&state, state.set_destination(&dir)).map(Some)
 }
 
 #[tauri::command]
@@ -275,7 +283,10 @@ pub async fn phone_browse(
     folder: Option<String>,
 ) -> Result<PhoneFolderDto, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.phone_browse(&volume_id, folder.as_deref())).await?
+    noted(
+        &state,
+        blocking(move || me.phone_browse(&volume_id, folder.as_deref())).await?,
+    )
 }
 
 #[tauri::command]
@@ -285,13 +296,16 @@ pub async fn phone_create_folder(
     name: String,
 ) -> Result<PhoneFolderDto, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.phone_create_folder(&folder, &name)).await?
+    noted(
+        &state,
+        blocking(move || me.phone_create_folder(&folder, &name)).await?,
+    )
 }
 
 #[tauri::command]
 pub async fn phone_add(state: Shared<'_>, items: Vec<String>) -> Result<AddResult, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.phone_add(&items)).await?
+    noted(&state, blocking(move || me.phone_add(&items)).await?)
 }
 
 /// Stops adding from a phone.
@@ -306,7 +320,10 @@ pub async fn phone_set_destination(
     folder: String,
 ) -> Result<Option<DestinationDto>, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.phone_set_destination(&folder)).await?
+    noted(
+        &state,
+        blocking(move || me.phone_set_destination(&folder)).await?,
+    )
 }
 
 // ------------------------------------------------------------- transfer
@@ -317,7 +334,7 @@ pub async fn plan_transfer(
     request: TransferRequest,
 ) -> Result<PlanSummary, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.plan(&request)).await?
+    noted(&state, blocking(move || me.plan(&request)).await?)
 }
 
 #[tauri::command]
@@ -326,13 +343,13 @@ pub async fn start_transfer(
     request: TransferRequest,
 ) -> Result<StartInfo, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.start(request)).await?
+    noted(&state, blocking(move || me.start(request)).await?)
 }
 
 #[tauri::command]
 pub async fn retry_transfer(state: Shared<'_>) -> Result<StartInfo, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.resume_after_stop()).await?
+    noted(&state, blocking(move || me.resume_after_stop()).await?)
 }
 
 #[tauri::command]
@@ -358,7 +375,7 @@ pub fn transfer_status(state: Shared<'_>) -> TransferStatus {
 #[tauri::command]
 pub async fn verify_transfer(state: Shared<'_>) -> Result<VerifyDto, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.verify()).await?
+    noted(&state, blocking(move || me.verify()).await?)
 }
 
 // -------------------------------------------------------------- session
@@ -374,7 +391,7 @@ pub async fn restore_session(state: Shared<'_>) -> Result<Option<SessionDto>, Cm
 #[tauri::command]
 pub async fn resume_session(state: Shared<'_>) -> Result<StartInfo, CmdError> {
     let me = Arc::clone(&state);
-    blocking(move || me.resume_session()).await?
+    noted(&state, blocking(move || me.resume_session()).await?)
 }
 
 /// "Stop and close" in the close prompt: stops the transfer, keeps the
@@ -385,4 +402,95 @@ pub async fn stop_and_close(app: AppHandle, state: Shared<'_>) -> Result<(), Cmd
     blocking(move || me.stop_for_exit(std::time::Duration::from_secs(15))).await?;
     app.exit(0);
     Ok(())
+}
+
+// ---------------------------------------------------------- activity log
+
+/// The scrubbed log entries from `since` on, for the Troubleshooting panel.
+#[tauri::command]
+pub fn log_view(state: Shared<'_>, since: u64, include_names: bool) -> qfo_log::LogView {
+    state.log_view(since, include_names)
+}
+
+/// Exactly the text Copy log would put on the clipboard.
+#[tauri::command]
+pub fn log_preview(
+    state: Shared<'_>,
+    include_names: bool,
+    severities: Vec<qfo_log::Severity>,
+) -> qfo_log::Preview {
+    state.log_preview(include_names, &severities)
+}
+
+/// "Copy to clipboard" in the preview: puts exactly the previewed text on
+/// the clipboard. The only place QFO writes to the clipboard; nothing in
+/// QFO reads it, and the webview is granted no clipboard permission.
+#[tauri::command]
+pub fn copy_log(app: AppHandle, state: Shared<'_>, preview_id: u64) -> Result<SavedLog, CmdError> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let text = noted(&state, state.log_copy_text(preview_id))?;
+    let done = SavedLog {
+        lines: text.lines().count(),
+        bytes: text.len(),
+    };
+    let written = app.clipboard().write_text(text).map_err(|e| {
+        CmdError::new(
+            "QFO-E199",
+            format!("cannot copy to the clipboard: {e}"),
+            "Try again, or use Save log to file instead.",
+        )
+    });
+    noted(&state, written)?;
+    state.log().record(
+        qfo_log::Entry::info()
+            .t("Log copied to the clipboard (")
+            .n(done.lines)
+            .t(" lines, scrubbed)"),
+    );
+    Ok(done)
+}
+
+/// "Save log to file": the scrubbed log, to a file chosen in a save dialog.
+#[tauri::command]
+pub async fn save_log(
+    app: AppHandle,
+    state: Shared<'_>,
+    include_names: bool,
+    severities: Vec<qfo_log::Severity>,
+) -> Result<Option<SavedLog>, CmdError> {
+    // One dialog at a time: repeated clicks do nothing (Q10).
+    let Some(_dialog) = state.begin_dialog() else {
+        return Ok(None);
+    };
+    let name = format!(
+        "qfo-log-{}.txt",
+        qfo_log::time::date(
+            qfo_log::time::now_ms(),
+            qfo_devices::phone::local_offset_secs
+        )
+    );
+    let d = dialog(&app, "Save log", None)
+        .set_file_name(name)
+        .add_filter("Text", &["txt"]);
+    let picked = blocking(move || d.blocking_save_file()).await?;
+    release_dialogs(&app);
+    let Some(path) = picked.and_then(path_of) else {
+        return Ok(None);
+    };
+    let me = Arc::clone(&state);
+    noted(
+        &state,
+        blocking(move || me.log_save(&path, include_names, &severities)).await?,
+    )
+    .map(Some)
+}
+
+#[tauri::command]
+pub fn log_clear(state: Shared<'_>) {
+    state.log_clear();
+}
+
+#[tauri::command]
+pub fn log_set_debug(state: Shared<'_>, on: bool) {
+    state.log_set_debug(on);
 }

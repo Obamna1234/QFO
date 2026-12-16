@@ -1128,3 +1128,92 @@ fn a_reconnected_phone_destination_is_confirmed_again() {
     assert_eq!(end["outcome"], "finished", "{end}");
     assert_eq!(asked.lock().unwrap().len(), 3);
 }
+
+/// The activity log follows a whole session (a phone, files added, a
+/// transfer, an error) and never shows the names involved; Copy gets
+/// exactly the previewed text, and Save writes the same scrubbed text.
+#[test]
+fn the_activity_log_records_a_session_and_hides_names() {
+    use qfo_log::Severity;
+    let t = tempfile::tempdir().unwrap();
+    let (app, _phone, key, rx) = phone_app(t.path());
+    app.log().set_debug(true);
+    let src = music(t.path(), "Secret Album", &["Hidden One", "Hidden Two"]);
+    app.grant(std::slice::from_ref(&src));
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    app.sort(SortKey::FileName, false);
+    let dest = t.path().join("Private Dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(std::slice::from_ref(&dest));
+    app.set_destination(&dest).unwrap();
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    let missing = t.path().join("Gone Folder");
+    let e = app.add_paths(std::slice::from_ref(&missing)).unwrap_err();
+    app.note_error(&e);
+
+    let v = app.log_view(0, false);
+    let all: Vec<String> = v
+        .lines
+        .iter()
+        .map(|l| format!("{} {}", l.code.unwrap_or(""), l.text))
+        .collect();
+    let has = |s: &str| all.iter().any(|l| l.contains(s));
+    assert!(
+        has("Phone connected: <device-1> (MTP) <device-serial>"),
+        "{all:#?}"
+    );
+    assert!(has("Added 2 files from "), "{all:#?}");
+    assert!(has("Sorted by file name (2 tracks)"), "{all:#?}");
+    assert!(has("Transfer started: 2 files to "), "{all:#?}");
+    assert!(has("File 1: copied and verified <file-"), "{all:#?}");
+    assert!(has("Read back: 2 files checked"), "{all:#?}");
+    assert!(has("QFO-E107 QFO only uses files"), "{all:#?}");
+
+    let secrets = [
+        "Secret Album",
+        "Hidden One",
+        "Hidden Two",
+        "Private Dest",
+        "Galaxy S24",
+        "MOCKSERIAL",
+        key.as_str(),
+    ];
+    let tmp = t.path().file_name().unwrap().to_string_lossy().into_owned();
+    let p = app.log_preview(false, &Severity::ALL);
+    for s in secrets.iter().copied().chain([tmp.as_str()]) {
+        assert!(!p.export.text.contains(s), "{s} in\n{}", p.export.text);
+    }
+    assert!(p.export.hidden > 5);
+    assert_eq!(app.log_copy_text(p.id).unwrap(), p.export.text);
+    assert_eq!(app.log_copy_text(p.id + 1).unwrap_err().code, "QFO-E199");
+
+    // Saved: the same scrubbed text (with the debug entries left out).
+    let out = t.path().join("saved-log.txt");
+    let saved = app
+        .log_save(
+            &out,
+            false,
+            &[Severity::Info, Severity::Warning, Severity::Error],
+        )
+        .unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(saved.bytes, text.len());
+    assert!(!text.contains("DEBUG"));
+    for s in secrets.iter().copied().chain([tmp.as_str()]) {
+        assert!(!text.contains(s), "{s} in\n{text}");
+    }
+    // Full names: file and folder names show; the phone and serial do not.
+    let full = app.log_preview(true, &Severity::ALL).export.text;
+    assert!(full.contains("Hidden One"), "{full}");
+    for s in ["Galaxy S24", "MOCKSERIAL", key.as_str()] {
+        assert!(!full.contains(s), "{s} in\n{full}");
+    }
+
+    app.log_clear();
+    assert_eq!(app.log_view(0, false).lines.len(), 0);
+    app.log_set_debug(false);
+    assert!(!app.log().debug());
+    assert_eq!(app.log_view(0, false).lines[0].text, "Debug logging off");
+}

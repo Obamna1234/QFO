@@ -290,3 +290,10 @@ pub struct PhoneEntryDto {
     /// A file QFO can add (by its extension).
     pub audio: bool,
 }
+
+/// A log copied to the clipboard or saved to a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedLog {
+    pub lines: usize,
+    pub bytes: usize,
+}

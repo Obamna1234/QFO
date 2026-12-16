@@ -1,6 +1,7 @@
 // Hide the console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod app;
 mod commands;
 mod dto;
@@ -37,9 +38,33 @@ fn phone_backend() -> Option<Arc<dyn qfo_devices::phone::PhoneBackend>> {
     }
 }
 
+/// How often the Troubleshooting panel hears that the log changed.
+const LOG_PUMP: Duration = Duration::from_millis(250);
+
+/// Tells the interface, at most four times a second, that the log changed
+/// (the panel then asks for the new entries).
+fn spawn_log_pump(log: Arc<qfo_log::Log>, emit: Emit) {
+    let _ = std::thread::Builder::new()
+        .name("qfo-log-pump".into())
+        .spawn(move || {
+            let mut seen = u64::MAX;
+            loop {
+                std::thread::sleep(LOG_PUMP);
+                let now = log.changes();
+                if now != seen {
+                    seen = now;
+                    emit(app::EV_LOG, serde_json::json!({ "changes": now }));
+                }
+            }
+        });
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // Used only from the Copy log command; the webview has no
+        // clipboard permission (see capabilities/default.json).
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let handle = app.handle().clone();
             // The resume journals live in the app's own data folder.
@@ -53,7 +78,18 @@ fn main() {
             // seen).
             qfo_core::phonepath::set_install_salt(app::install_salt(&app.path().app_data_dir()?));
             let asker = app.handle().clone();
-            let mut state = App::new(journal_dir, emit)
+            // The activity log: in memory only, scrubbed before it is shown,
+            // copied or saved. Crashes are recorded in it.
+            let log = Arc::new(
+                qfo_log::Log::new(qfo_log::ScrubContext::from_env())
+                    .with_local_offset(qfo_devices::phone::local_offset_secs),
+            );
+            qfo_log::install_panic_hook(Arc::clone(&log));
+            log.record(qfo_log::Entry::info().t("QFO started. Debug logging off"));
+            log.record(qfo_log::Entry::info().t("Watching for devices"));
+            spawn_log_pump(Arc::clone(&log), Arc::clone(&emit));
+            let mut state = App::new(journal_dir, Arc::clone(&emit))
+                .with_log(log)
                 .with_session_dir(session_dir)
                 .with_confirm(Arc::new(move |c| commands::confirm_natively(&asker, c)));
             let phones = phone_backend();
@@ -141,6 +177,12 @@ fn main() {
             commands::restore_session,
             commands::resume_session,
             commands::stop_and_close,
+            commands::log_view,
+            commands::log_preview,
+            commands::copy_log,
+            commands::save_log,
+            commands::log_clear,
+            commands::log_set_debug,
         ])
         .build(tauri::generate_context!())
         .expect("error while building QFO")
