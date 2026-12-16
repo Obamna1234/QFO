@@ -68,14 +68,17 @@ qfo scan ~/Music/Album --out queue.json      # find audio files, read tags
 qfo sort queue.json                          # artist > album > disc > track
 qfo plan queue.json --dest /media/USB/Music --method both
 qfo transfer queue.json --dest /media/USB/Music --method both --journal-dir ~/.local/share/qfo
-qfo verify --journal-dir ~/.local/share/qfo  # read back: hashes and order
+qfo verify --journal-dir ~/.local/share/qfo --dest /media/USB/Music  # read back: hashes and order
 ```
 
 Methods: `numbered-prefix` (`001 - name.mp3`), `timestamps` (names kept,
 modification times one step apart in order) or `both`. Files are always
-copied one at a time in order, checked with BLAKE3 after writing, and a
-stopped transfer resumes where it left off. Add `--json` for machine-readable
-output.
+copied one at a time in order, checked with BLAKE3 after writing (read back
+from the drive, not the operating system's cache, where the platform allows),
+and a stopped transfer resumes where it left off. `plan --journal-dir` reports
+files an earlier QFO transfer left in the folder; `transfer --replace-earlier`
+removes those (only once the new files are verified, and only if unchanged).
+Add `--json` for machine-readable output.
 
 ## Project layout
 

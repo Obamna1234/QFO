@@ -13,6 +13,14 @@ All notable changes to QFO are listed here. The format follows
   policies, pause/cancel, a resume journal and read-back verification of contents and order. Errors carry
   `QFO-E1xx` codes with a suggested fix.
 - `qfo` command line: `scan`, `sort`, `plan`, `transfer`, `verify`.
+- Milestone 2 review and pen-test fixes: compressed ID3 frames are never inflated and oversized ID3 tags / Ogg
+  comment packets are not read (memory bombs); source files are opened without following swapped-in links or
+  blocking on FIFOs, and must be the file that was scanned; queue files can only name regular audio files;
+  read-back verification bypasses or empties the OS cache and reports where the bytes came from; exFAT uses a
+  2-second time step; one journal per destination with an OS lock; a per-destination manifest of files QFO
+  wrote, with an option to replace an earlier set; auto-sort keeps albums together when tags differ between
+  tracks; safe terminal output in the command line; and smaller fixes (journal and part-file clean-up, id
+  limits, compact queue files, daylight-saving changes on FAT, NTFS-style name clashes).
 - End-to-end, hostile-input (fixed-seed) and 100,000-track tests; cargo-fuzz targets.
 - Project scaffold: Rust workspace (`qfo-core`, `qfo-devices`, `qfo-log`, `qfo-cli`), Tauri 2 desktop shell and
   Svelte 5 + TypeScript interface.
