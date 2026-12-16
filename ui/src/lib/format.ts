@@ -86,7 +86,9 @@ export function clock(d: Date): string {
  * The first dates the files get, from the plan's own base time and step
  * (finding C1-L8: the preview was computed apart and did not match).
  */
-export function previewDates(firstSecs: number, stepSecs: number, n = 3): string[] {
+export function previewDates(firstSecs: number | null | undefined, stepSecs: number, n = 3): string[] {
+  // Unknown (no plan, or the check was refused): no dates rather than made-up ones.
+  if (!firstSecs || firstSecs <= 0 || !(stepSecs > 0)) return [];
   return Array.from({ length: n }, (_, i) => clock(new Date((firstSecs + i * stepSecs) * 1000)));
 }
 

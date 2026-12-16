@@ -351,6 +351,12 @@ describe("date preview (C1-L8)", () => {
     expect(previewDates(first, 2)).toEqual(want);
     expect(previewDates(first, 1, 2)).toEqual([clock(new Date(first * 1000)), clock(new Date((first + 1) * 1000))]);
   });
+  it("shows no dates when they are not known (no plan, the check refused)", () => {
+    expect(previewDates(0, 1)).toEqual([]);
+    expect(previewDates(null, 1)).toEqual([]);
+    expect(previewDates(undefined, 2)).toEqual([]);
+    expect(previewDates(1_800_000_000, 0)).toEqual([]);
+  });
 });
 
 describe("a stopped transfer's choices (C1-M2, C2-L2)", () => {

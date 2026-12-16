@@ -172,7 +172,7 @@
   const dates = $derived(plan ? previewDates(plan.first_date_secs, plan.step_secs) : []);
   const stepText = $derived((plan?.step_secs ?? 1) === 1 ? "one second apart" : `${plan?.step_secs} seconds apart`);
   const tracks = $derived(plan?.tracks ?? app.queue.order.length);
-  const destName = $derived(plan?.destination.volume_name ?? app.destination?.volume_name ?? "the destination");
+  const destName = $derived(safeText(plan?.destination.volume_name ?? app.destination?.volume_name) || "the destination");
   const errors = $derived(plan?.issues.filter((i) => i.severity === "error") ?? []);
   const warnings = $derived([
     ...(plan ? mixWarnings(plan, replaceEarlier && verify) : []),
@@ -253,7 +253,8 @@
                   <div class="works">
                     <Icon name="info" size={14} />Some apps sort by name, not date. Those will ignore this.
                   </div>
-                {:else if m.id === "both"}
+                {:else if m.id === "both" && dates.length}
+                  <!-- Only when the dates are known: the check ran and was not refused (C1-L8). -->
                   <div class="works">
                     <Icon name="clock" size={14} />Dated {dates.join(", ")} and so on ({stepText})
                   </div>

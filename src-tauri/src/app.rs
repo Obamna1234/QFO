@@ -243,6 +243,9 @@ pub struct App {
     log: Arc<qfo_log::Log>,
     /// Restoring the last session (C2-M1).
     restore: RestoreGate,
+    /// The plan the Transfer dialog last showed and the time its date
+    /// preview was computed from (C1-L8).
+    planned_at: Mutex<Option<(String, std::time::SystemTime)>>,
     /// Files the user skipped ("Skip this file") since the transfer was
     /// started from the Transfer dialog, for its summary (C2-L4).
     user_skipped: AtomicUsize,
@@ -343,14 +346,16 @@ fn destination_dto(dest: &Path, inner: &Inner) -> DestinationDto {
             volume_kind: Some(v.kind),
             folder: rel,
         },
+        // On no drive QFO lists (yet): still this computer, and the folder
+        // is named (cycle 2 nit: the folder name was missing).
         _ => DestinationDto {
             volume_id: None,
-            volume_name: dest
+            volume_name: "This computer".into(),
+            volume_kind: None,
+            folder: dest
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| dest.to_string_lossy().into_owned()),
-            volume_kind: None,
-            folder: String::new(),
         },
     }
 }
@@ -386,6 +391,7 @@ impl App {
             log: Arc::new(qfo_log::Log::new(qfo_log::ScrubContext::from_env())),
             restore: RestoreGate::default(),
             user_skipped: AtomicUsize::new(0),
+            planned_at: Mutex::new(None),
         }
     }
 
@@ -1661,6 +1667,10 @@ impl App {
     pub fn plan(&self, req: &TransferRequest) -> Result<PlanSummary, CmdError> {
         self.ensure_restored();
         let (p, destination, _io) = self.make_plan(req)?;
+        // The dates the dialog shows are the ones the transfer uses: it
+        // starts from this same "now" if it starts this plan (C1-L8).
+        let planned_now = std::time::SystemTime::now();
+        *self.planned_at.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.id(), planned_now));
         let fat32 = p.fs.kind == FsKind::Fat32;
         let limit = p.fs.kind.max_file_size();
         let too_large = limit
@@ -1687,7 +1697,7 @@ impl App {
                 .map(|f| f.dest_name.clone())
                 .collect(),
             step_secs: p.time_step().as_secs(),
-            first_date_secs: p.first_date_secs(std::time::SystemTime::now()),
+            first_date_secs: p.first_date_secs(planned_now),
             blocked: p.is_blocked(),
             resume: p.resume.map(resume_dto),
             issues: p
@@ -1948,6 +1958,20 @@ impl App {
         run: u64,
     ) {
         let mut o = TransferOptions::new(self.journal_dir.clone());
+        // The dates follow the dialog's preview exactly (C1-L8): the same
+        // "now" if this is the plan it showed, and not too long ago.
+        o.now = self
+            .planned_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|(id, at)| {
+                *id == p.id()
+                    && at
+                        .elapsed()
+                        .is_ok_and(|age| age < Duration::from_secs(24 * 60 * 60))
+            })
+            .map(|(_, at)| at);
         o.conflict = req.conflict;
         o.verify = req.verify;
         o.replace_earlier = req.replace_earlier && req.verify;

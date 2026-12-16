@@ -912,7 +912,7 @@ fn the_session_is_kept_and_an_unfinished_transfer_resumes() {
     let app = Arc::new(App::new(journal.clone(), emit(&tx)).with_session_dir(session.clone()));
     let s = app.restore_session().unwrap();
     assert_eq!(s.state.order.len(), 3);
-    assert_eq!(s.destination.unwrap().volume_name, "dest");
+    assert_eq!(s.destination.unwrap().folder, "dest");
     let size = std::fs::metadata(dest.join(j.entries[0].final_name.as_deref().unwrap()))
         .unwrap()
         .len();
@@ -1014,6 +1014,58 @@ fn a_change_during_start_up_waits_for_the_restored_session() {
     let s = app.restore_session().expect("restored");
     assert!(s.state.order.len() >= 6, "{} tracks", s.state.order.len());
     assert!(app.restore_session().is_none(), "offered once");
+}
+
+/// C1-L8 (cycle 2 remainder): the transfer dates its files exactly as the
+/// Transfer dialog's preview said, even when it starts seconds later; a
+/// folder on no listed drive is still named.
+#[test]
+fn the_dates_are_the_ones_the_dialog_showed() {
+    let t = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |name, v| {
+        if name == EV_TRANSFER_END {
+            let _ = tx.lock().unwrap().send(v);
+        }
+    });
+    let journal = t.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let app = Arc::new(App::new(journal.clone(), emit));
+    let src = music(t.path(), "src", &["a", "b", "c"]);
+    let dest = t.path().join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.grant(&[src.clone(), dest.clone()]);
+    app.add_paths(std::slice::from_ref(&src)).unwrap();
+    let d = app.set_destination(&dest).unwrap();
+    assert_eq!(
+        (d.volume_name.as_str(), d.folder.as_str()),
+        ("This computer", "dest")
+    );
+    let shown = app.plan(&request()).unwrap();
+    assert!(shown.first_date_secs > 0);
+    // The user reads the dialog for a while before starting.
+    std::thread::sleep(Duration::from_millis(2100));
+    app.start(request()).unwrap();
+    let end = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(end["outcome"], "finished", "{end}");
+    let canonical = std::fs::canonicalize(&dest).unwrap();
+    let j = qfo_core::journal::Journal::load_for(&journal, &canonical)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        j.base_time_secs, shown.first_date_secs,
+        "the previewed dates"
+    );
+    let first = dest.join(j.entries[0].final_name.as_deref().unwrap());
+    let mtime = std::fs::metadata(first)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(mtime, shown.first_date_secs);
 }
 
 // ---------------------------------------------------------------- phones
@@ -1714,7 +1766,7 @@ fn the_earliest_saved_session_is_restored_and_still_transfers() {
     let s = app.restore_session().expect("the old session is restored");
     assert_eq!(s.state.name, "Road trip");
     assert_eq!(s.state.order, [1, 3, 2], "the saved order is kept");
-    assert_eq!(s.destination.as_ref().unwrap().volume_name, "dest");
+    assert_eq!(s.destination.as_ref().unwrap().folder, "dest");
     assert_eq!(s.unfinished, None);
     let req = s.request.expect("the last transfer's options are kept");
     assert_eq!(req, request());
