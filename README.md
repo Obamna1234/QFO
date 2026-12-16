@@ -9,7 +9,10 @@ them (by hand or with one-click sorting by artist, album, disc and track), and
 transfer them so the destination keeps that order.
 
 > **Status: in development.** There is no release yet. Milestone 1 (project
-> scaffold, CI and security checks) is in progress.
+> scaffold, CI and security checks) and the milestone 2 core (ordering and
+> verified transfers to folders, USB sticks, external drives and SD cards,
+> usable from the `qfo` command line) are in review. Phones and the desktop
+> interface come in later milestones.
 
 ## Privacy promises
 
@@ -56,6 +59,24 @@ npm run tauri dev      # run the desktop app
 npm run tauri build    # build an installer for your platform
 ```
 
+## Command line
+
+The `qfo` command runs the core without the desktop app (useful for testing):
+
+```sh
+qfo scan ~/Music/Album --out queue.json      # find audio files, read tags
+qfo sort queue.json                          # artist > album > disc > track
+qfo plan queue.json --dest /media/USB/Music --method both
+qfo transfer queue.json --dest /media/USB/Music --method both --journal-dir ~/.local/share/qfo
+qfo verify --journal-dir ~/.local/share/qfo  # read back: hashes and order
+```
+
+Methods: `numbered-prefix` (`001 - name.mp3`), `timestamps` (names kept,
+modification times one step apart in order) or `both`. Files are always
+copied one at a time in order, checked with BLAKE3 after writing, and a
+stopped transfer resumes where it left off. Add `--json` for machine-readable
+output.
+
 ## Project layout
 
 | Path | What it is |
@@ -64,6 +85,7 @@ npm run tauri build    # build an installer for your platform
 | `crates/qfo-devices` | Device detection (drives, phones) |
 | `crates/qfo-log` | In-memory activity log and privacy scrubber |
 | `crates/qfo-cli` | Command-line interface (`qfo`) |
+| `fuzz` | cargo-fuzz targets (nightly; not part of the workspace) |
 | `src-tauri` | Desktop app shell (Tauri 2) |
 | `ui` | Interface (Svelte 5 + TypeScript + Vite) |
 
