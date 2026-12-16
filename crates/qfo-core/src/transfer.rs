@@ -224,7 +224,13 @@ fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoErr
 fn source_open_error(e: SourceError, what: &str) -> QfoError {
     match e {
         SourceError::Io(e) => source_error(&e, what),
-        other => QfoError::new(ErrorCode::E101, other.to_string()),
+        other => {
+            let mut err = QfoError::new(ErrorCode::E101, other.to_string());
+            if let Some(fix) = other.fix() {
+                err.fix = fix;
+            }
+            err
+        }
     }
 }
 

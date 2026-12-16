@@ -1166,7 +1166,7 @@ fn source_swapped_for_a_link_is_not_followed() {
     write_plain(&src, "a.wav");
     let secret = t.path().join("id_rsa");
     fs::write(&secret, b"PRIVATE KEY").unwrap();
-    let (_, mut p) = scanned_plan(&src, &dest);
+    let (q, mut p) = scanned_plan(&src, &dest);
 
     fs::remove_file(src.join("a.wav")).unwrap();
     std::os::unix::fs::symlink(&secret, src.join("a.wav")).unwrap();
@@ -1178,7 +1178,27 @@ fn source_swapped_for_a_link_is_not_followed() {
         let e = run_transfer(&p, &t.path().join("j")).unwrap_err();
         assert_eq!(e.code, qfo_core::ErrorCode::E101, "{e}");
         assert!(dir_names(&dest).is_empty(), "{:?}", dir_names(&dest));
+        // The advice fits: not "reconnect the drive".
+        assert!(e.message.contains("link"), "{e}");
+        assert!(!e.fix.contains("Reconnect"), "{e}");
+        assert!(e.fix.contains("never follows links"), "{e}");
     }
+    // Planning again says the same.
+    let again = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    assert!(
+        again
+            .issues
+            .iter()
+            .any(|i| i.message.contains("is now a link") && i.message.contains("never follows")),
+        "{:?}",
+        again.issues
+    );
     // Reading tags and sniffing refuse the link too.
     let (_, problem) = read_tags(&src.join("a.wav"));
     assert!(problem.is_some());

@@ -118,6 +118,27 @@ impl std::fmt::Display for SourceError {
     }
 }
 
+impl SourceError {
+    /// What the user can do about it, for errors where the error code's
+    /// general fix ("reconnect the drive ...") does not fit.
+    pub fn fix(&self) -> Option<&'static str> {
+        match self {
+            SourceError::Io(_) => None,
+            SourceError::Link => Some(
+                "QFO never follows links in the music folders. Add the file itself again \
+                 (not a link to it), or remove it from the list.",
+            ),
+            SourceError::NotRegular => {
+                Some("Only ordinary audio files can be copied. Remove this item from the list.")
+            }
+            SourceError::Replaced => Some(
+                "The file was swapped for another one after it was added. If you did that, \
+                 add it again; otherwise check who can change your music folders.",
+            ),
+        }
+    }
+}
+
 impl From<io::Error> for SourceError {
     fn from(e: io::Error) -> Self {
         SourceError::Io(e)

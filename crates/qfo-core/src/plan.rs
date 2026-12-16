@@ -300,11 +300,12 @@ pub fn plan(
                 t.size
             }
             Err(e) => {
+                let fix = e.fix().map(|f| format!(". {f}")).unwrap_or_default();
                 issues.push(issue(
                     Severity::Error,
                     ErrorCode::E101,
                     Some(i),
-                    format!("'{original}' cannot be used: {e}"),
+                    format!("'{original}' cannot be used: {e}{fix}"),
                 ));
                 t.size
             }
