@@ -959,6 +959,55 @@ fn fat32_limits_are_checked() {
     assert!(n.starts_with("002 - ") && n.ends_with(".mp3"));
 }
 
+/// R-H1 / R-L12: with FAT and exFAT destinations, the times QFO sets still
+/// rise strictly in queue order after the 2-second rounding of the DOS time
+/// field (what many players read), simulated on the real times written.
+#[test]
+fn timestamps_survive_fat_and_exfat_rounding() {
+    for kind in [FsKind::Fat32, FsKind::ExFat] {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        for i in 0..7 {
+            write_plain(&src, &format!("t{i}.wav"));
+        }
+        let q = queue_from(scan(&[src], &ScanOptions::default(), &NullSink).files);
+        let dest = t.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let mut po = PlanOptions::new(OrderMethod::SequentialTimestamps);
+        po.fs_override = Some(FsInfo {
+            kind,
+            name: format!("{kind:?}"),
+            free_bytes: None,
+        });
+        let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+        assert_eq!(p.time_step(), Duration::from_secs(2), "{kind:?}");
+        let report = TransferEngine::new()
+            .run(
+                &p,
+                &StdFs,
+                &opts(&t.path().join("j")),
+                &TransferControl::default(),
+                &NullSink,
+            )
+            .unwrap();
+        let dos: Vec<u64> = report
+            .files
+            .iter()
+            .map(|f| {
+                let m = fs::metadata(dest.join(&f.name))
+                    .unwrap()
+                    .modified()
+                    .unwrap();
+                m.duration_since(UNIX_EPOCH).unwrap().as_secs() & !1
+            })
+            .collect();
+        assert!(
+            dos.windows(2).all(|w| w[0] < w[1]),
+            "{kind:?}: {dos:?} tie after 2-second rounding"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn fat32_rejects_files_of_4_gib() {

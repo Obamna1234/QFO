@@ -68,11 +68,15 @@ impl FsKind {
         !matches!(self, FsKind::Ext4)
     }
 
-    /// The smallest reliable step between modification times, in seconds
-    /// (FAT stores them in 2-second units; unknown kinds get the safe value).
+    /// The smallest reliable step between modification times, in seconds.
+    ///
+    /// FAT stores times in 2-second units. exFAT adds a 10 ms field, but many
+    /// players (and some file system drivers) read only the 2-second DOS
+    /// part, so a 1-second step made neighbouring files tie in pairs
+    /// (finding R-H1). Unknown kinds get the safe value too.
     pub fn mtime_step_secs(self) -> u64 {
         match self {
-            FsKind::Fat32 | FsKind::Other => 2,
+            FsKind::Fat32 | FsKind::ExFat | FsKind::Other => 2,
             _ => 1,
         }
     }
@@ -315,6 +319,30 @@ mod tests {
         assert!(!FsKind::Ext4.case_insensitive());
         assert!(FsKind::Fat32.case_insensitive());
         assert_eq!(FsKind::Fat32.mtime_step_secs(), 2);
+        assert_eq!(FsKind::ExFat.mtime_step_secs(), 2);
+    }
+
+    /// R-H1: on FAT and exFAT, times read through the 2-second DOS field
+    /// (rounded down to an even second) still rise strictly in queue order.
+    #[test]
+    fn timestamps_survive_dos_two_second_rounding() {
+        use crate::plan::{timestamp_base, timestamp_for};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let dos = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs() & !1;
+        for kind in [FsKind::Fat32, FsKind::ExFat, FsKind::Other] {
+            let step = Duration::from_secs(kind.mtime_step_secs());
+            for now in [1_700_000_000, 1_700_000_001] {
+                let now = UNIX_EPOCH + Duration::from_secs(now);
+                let base = timestamp_base(now, 500, step);
+                let rounded: Vec<u64> = (0..500)
+                    .map(|i| dos(timestamp_for(base, i, step)))
+                    .collect();
+                assert!(
+                    rounded.windows(2).all(|w| w[0] < w[1]),
+                    "{kind:?}: times tie after 2-second rounding"
+                );
+            }
+        }
     }
 
     #[test]
