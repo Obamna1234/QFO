@@ -214,3 +214,20 @@ describe("keyboard moves (R9)", () => {
     expect(await app.stepSelected(-1)).toBe(2);
   });
 });
+
+describe("troubleshooting", () => {
+  it("an error toast links to the Troubleshooting panel", () => {
+    const app = new AppState();
+    app.error = { code: "QFO-E104", message: "full", fix: "" };
+    app.openTroubleshooting();
+    expect(app.view).toBe("settings");
+    expect(app.settings).toBe("troubleshooting");
+    expect(app.error).toBeNull();
+  });
+  it("starts with full file names off and every severity shown", () => {
+    const app = new AppState();
+    expect(app.logIncludeNames).toBe(false);
+    expect(app.logChips).toEqual({ info: true, warning: true, error: true });
+    expect(app.copyPreview).toBe(false);
+  });
+});

@@ -200,6 +200,48 @@ export type TransferEvent =
   | { event: "read_back_started" }
   | { event: "part_cleaned_up" | "journal_damaged" | "earlier_file_removed" };
 
+/** Activity log (Settings > Troubleshooting). Every text is scrubbed in the backend. */
+export type LogSeverity = "debug" | "info" | "warning" | "error";
+
+export interface LogLine {
+  seq: number;
+  /** Local clock time, "14:02:11". */
+  time: string;
+  severity: LogSeverity;
+  code: string | null;
+  text: string;
+  fix: string | null;
+}
+
+export interface LogView {
+  /** Changes when the log is cleared. */
+  generation: number;
+  first_seq: number;
+  next_seq: number;
+  lines: LogLine[];
+  counts: Record<LogSeverity, number>;
+  entries: number;
+  bytes: number;
+  max_entries: number;
+  max_bytes: number;
+  debug: boolean;
+}
+
+/** Exactly what Copy to clipboard copies. */
+export interface LogPreview {
+  id: number;
+  text: string;
+  lines: number;
+  bytes: number;
+  hidden: number;
+  severities: LogSeverity[];
+}
+
+export interface SavedLog {
+  lines: number;
+  bytes: number;
+}
+
 export type DropEvent =
   | { state: "enter" | "leave" | "busy" }
   | { state: "done"; added: number; skipped: number }
@@ -238,6 +280,15 @@ export const api = {
   restoreSession: () => invoke<Session | null>("restore_session"),
   resumeSession: () => invoke<StartInfo>("resume_session"),
   stopAndClose: () => invoke<void>("stop_and_close"),
+  logView: (since: number, includeNames: boolean) => invoke<LogView>("log_view", { since, includeNames }),
+  logPreview: (includeNames: boolean, severities: LogSeverity[]) =>
+    invoke<LogPreview>("log_preview", { includeNames, severities }),
+  /** The only clipboard access in QFO: the backend writes the previewed text. */
+  copyLog: (previewId: number) => invoke<SavedLog>("copy_log", { previewId }),
+  saveLog: (includeNames: boolean, severities: LogSeverity[]) =>
+    invoke<SavedLog | null>("save_log", { includeNames, severities }),
+  logClear: () => invoke<void>("log_clear"),
+  logSetDebug: (on: boolean) => invoke<void>("log_set_debug", { on }),
 };
 
 export const events = {
@@ -251,6 +302,7 @@ export const events = {
   phoneAdd: (f: (e: { found: number }) => void): Promise<UnlistenFn> =>
     listen<{ found: number }>("qfo://phone-add", (e) => f(e.payload)),
   closeRequested: (f: () => void): Promise<UnlistenFn> => listen("qfo://close-requested", () => f()),
+  log: (f: () => void): Promise<UnlistenFn> => listen("qfo://log", () => f()),
 };
 
 /** A CmdError from whatever a failed invoke threw. */

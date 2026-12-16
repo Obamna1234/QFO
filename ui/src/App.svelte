@@ -57,7 +57,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (app.dialogOpen || app.closeAsk || app.phoneBrowser) return;
+    if (app.dialogOpen || app.closeAsk || app.phoneBrowser || app.copyPreview) return;
     const a = globalAction(e, mac);
     if (!a) return;
     if (a === "find") {
@@ -100,6 +100,9 @@
     <div>
       <b><span class="mono">{app.error.code}</span> {app.error.message}</b>
       {#if app.error.fix}<small>{app.error.fix}</small>{/if}
+      {#if !(app.view === "settings" && app.settings === "troubleshooting")}
+        <button type="button" class="link" onclick={() => app.openTroubleshooting()}>Open Troubleshooting</button>
+      {/if}
     </div>
     <button type="button" class="btn icon ghost" aria-label="Dismiss" onclick={() => (app.error = null)}><Icon name="x" /></button>
   </div>
@@ -166,5 +169,19 @@
   .toast small {
     color: var(--text-2);
     font-size: 12px;
+  }
+  .toast .link {
+    display: block;
+    margin-top: 4px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .toast .link:hover {
+    text-decoration: underline;
   }
 </style>
