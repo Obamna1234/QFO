@@ -196,6 +196,8 @@ pub struct App {
     busy: AtomicBool,
     /// The number of the last run started.
     runs: AtomicU64,
+    /// Where the last run is, for an interface that reloads (C1-M3).
+    snapshot: Mutex<Option<TransferSnapshot>>,
     /// A file dialog is open (or its choice is being added): another one
     /// is not opened on top (finding Q10).
     picking: Arc<AtomicBool>,
@@ -333,6 +335,7 @@ impl App {
             engine: TransferEngine::new(),
             busy: AtomicBool::new(false),
             runs: AtomicU64::new(0),
+            snapshot: Mutex::new(None),
             picking: Arc::default(),
             control: Mutex::new(None),
             places: None,
@@ -1646,6 +1649,8 @@ impl App {
                 resume: p.resume.map(resume_dto),
             }
         };
+        *self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(TransferSnapshot::new(info.clone(), req));
         // Kept now, so a crash or a forced close mid-transfer can resume.
         let _ = self.save_session();
         let control = TransferControl::new();
@@ -1763,9 +1768,13 @@ impl App {
         let emit = Arc::clone(&self.emit);
         let log = Arc::clone(&self.log);
         let last = Mutex::new(None::<Instant>);
+        let snapshot = &self.snapshot;
         let sink = move |e: Event| {
             if let Some(entry) = qfo_log::core_events::entry_for(&e) {
                 log.record(entry);
+            }
+            if let Some(s) = snapshot.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                s.follow(&e);
             }
             if let Event::Progress {
                 file_bytes,
@@ -1790,6 +1799,14 @@ impl App {
         let end = match result {
             Ok(report) => {
                 let verify = req.verify.then(|| {
+                    if let Some(s) = self
+                        .snapshot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_mut()
+                    {
+                        s.read_back_started = true;
+                    }
                     (self.emit)(
                         EV_TRANSFER,
                         serde_json::json!({ "event": "read_back_started" }),
@@ -1827,6 +1844,16 @@ impl App {
                 verify: None,
             },
         };
+        if let Some(s) = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .filter(|s| s.info.run == run)
+        {
+            s.running = false;
+            s.end = Some(end.clone());
+        }
         drop(busy);
         if let Some(e) = activity::transfer_end_entry(&end) {
             self.log.record(e);
@@ -1835,6 +1862,29 @@ impl App {
         // Free space changed (after the end event: listing drives can be
         // slow, and must not hold up the interface).
         self.set_volumes(qfo_devices::list_volumes());
+    }
+
+    /// The last transfer, for an interface that was reloaded (its web
+    /// process stopped, finding C1-M3): running, paused or ended, until the
+    /// interface dismisses it.
+    pub fn transfer_snapshot(&self) -> Option<TransferSnapshot> {
+        let mut s = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let status = self.status();
+        s.running = s.end.is_none() && status.running;
+        s.paused = s.running && status.paused;
+        Some(s)
+    }
+
+    /// The interface closed the last transfer's result.
+    pub fn dismiss_transfer(&self) {
+        let mut s = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        if s.as_ref().is_some_and(|s| s.end.is_some()) {
+            *s = None;
+        }
     }
 
     pub fn pause(&self) {

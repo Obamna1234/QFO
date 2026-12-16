@@ -26,7 +26,14 @@ export type View = "arrange" | "transfers" | "settings";
 export type SettingsSection = "general" | "appearance" | "transfers" | "troubleshooting" | "about";
 export type ThemeChoice = "system" | "light" | "dark";
 
-const ROW_CHUNK = 20_000;
+/**
+ * Rows kept in the interface at most. Rows are fetched for what is on
+ * screen (and a margin), never for the whole queue: a 10,000-track queue
+ * held every row and pushed the web process's memory up (finding C1-M3).
+ */
+export const MAX_CACHED_ROWS = 1_500;
+/** The most rows fetched in one call. */
+const ROW_CHUNK = 500;
 
 export class QueueStore {
   name = $state("New queue");
@@ -37,7 +44,9 @@ export class QueueStore {
   totalMs = $state(0);
   /** Bumped when rows arrive, so views re-read the (non-reactive) cache. */
   rowsVersion = $state(0);
+  /** Display rows by id: only those recently shown (see {@link ensureRows}). */
   rows = new Map<number, Row>();
+  private fetching = new Set<number>();
   selection = $state.raw<sel.Selection>(sel.empty());
   /** The focused row, as an index into `shown`. */
   focus = $state(0);
@@ -62,12 +71,7 @@ export class QueueStore {
     this.totalMs = s.total_ms;
     const present = new Set(s.order);
     this.selection = sel.prune(this.selection, present);
-    const missing = s.order.filter((id) => !this.rows.has(id));
-    for (let i = 0; i < missing.length; i += ROW_CHUNK) {
-      const rows = await api.queueRows(missing.slice(i, i + ROW_CHUNK));
-      for (const r of rows) this.rows.set(r.id, r);
-      this.rowsVersion++;
-    }
+    for (const id of this.rows.keys()) if (!present.has(id)) this.rows.delete(id);
     if (this.query.trim()) await this.search(this.query);
     this.focus = Math.max(0, Math.min(this.focus, this.shown.length - 1));
   }
@@ -81,6 +85,43 @@ export class QueueStore {
     const ids = await api.queueSearch(q);
     // A newer search may have started meanwhile.
     if (this.query === q) this.filtered = ids;
+  }
+
+  /**
+   * Fetches the rows of `ids` that are not cached yet (the table asks for
+   * the rows on screen). The cache keeps the most recently used rows.
+   */
+  async ensureRows(ids: readonly number[]): Promise<void> {
+    const missing: number[] = [];
+    for (const id of ids) {
+      const r = this.rows.get(id);
+      if (r) {
+        // Most recently used last, so the oldest go first.
+        this.rows.delete(id);
+        this.rows.set(id, r);
+      } else if (!this.fetching.has(id)) {
+        missing.push(id);
+      }
+    }
+    for (let i = 0; i < missing.length; i += ROW_CHUNK) {
+      const part = missing.slice(i, i + ROW_CHUNK);
+      for (const id of part) this.fetching.add(id);
+      try {
+        const rows = await api.queueRows(part);
+        for (const r of rows) this.rows.set(r.id, r);
+      } finally {
+        for (const id of part) this.fetching.delete(id);
+      }
+    }
+    const keep = Math.max(MAX_CACHED_ROWS, ids.length);
+    if (this.rows.size > keep) {
+      let drop = this.rows.size - keep;
+      for (const id of this.rows.keys()) {
+        if (drop-- <= 0) break;
+        this.rows.delete(id);
+      }
+    }
+    if (missing.length) this.rowsVersion++;
   }
 
   /** The selected tracks an action applies to (only shown ones while searching). */
@@ -396,6 +437,35 @@ export class AppState {
     }
   }
 
+  /**
+   * Shows the backend's last transfer again: after the window's content was
+   * reloaded (its web process stopped, finding C1-M3), a running transfer
+   * can be seen, paused and cancelled, and an ended one shows its result.
+   */
+  async restoreTransfer(): Promise<void> {
+    const s = await this.run(api.transferSnapshot);
+    if (!s) return;
+    this.transferInfo = s.info;
+    this.lastRequest = s.request;
+    this.unfinished = null;
+    this.progress = {
+      ...idleProgress(),
+      phase: s.paused ? "paused" : "running",
+      request: s.request,
+      index: s.index ?? -1,
+      bytesDone: s.bytes_done,
+      bytesTotal: s.bytes_total,
+      copied: s.copied,
+      verified: s.verified,
+      skipped: s.skipped,
+      playlistDone: s.playlist_done,
+      readBack: s.read_back_started ? "run" : "wait",
+      queueName: this.queue.name,
+    };
+    if (s.end) this.onTransferEnd(s.end);
+    this.view = "transfers";
+  }
+
   async resumeSession(): Promise<void> {
     const req = this.lastRequest;
     const info = await this.run(api.resumeSession);
@@ -520,6 +590,7 @@ export class AppState {
   dismissTransfer(): void {
     this.progress = idleProgress();
     this.transferInfo = null;
+    void this.run(api.dismissTransfer);
   }
 
   onTransferEvent(e: TransferEvent): void {

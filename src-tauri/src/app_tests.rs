@@ -488,6 +488,18 @@ fn a_transfer_runs_end_to_end_and_verifies() {
         .collect();
     assert_eq!(after.len(), 4, "nothing copied twice: {after:?}");
 
+    // C1-M3: a reloaded interface gets the ended run back until it is
+    // dismissed.
+    let snap = app.transfer_snapshot().expect("the last run");
+    assert!(!snap.running && snap.end.is_some());
+    assert_eq!(
+        (snap.copied, snap.skipped),
+        (3, 3),
+        "the resumed run skipped all"
+    );
+    app.dismiss_transfer();
+    assert!(app.transfer_snapshot().is_none());
+
     // C1-M4: sending the same tracks again with "keep names" would leave the
     // numbered set in the folder. The plan counts it; left in place, the
     // read-back reports the other files rather than an unqualified success.
@@ -518,6 +530,71 @@ fn a_blocked_or_empty_plan_does_not_start() {
     assert!(!app.status().running, "a failed start clears the busy flag");
     // Nothing to resume yet.
     assert_eq!(app.resume_after_stop().unwrap_err().code, "QFO-E111");
+}
+
+/// C1-M3: the snapshot follows the run's events like the interface does.
+#[test]
+fn the_transfer_snapshot_follows_the_run() {
+    use qfo_core::events::Event;
+    let info = StartInfo {
+        run: 1,
+        files: Vec::new(),
+        total_bytes: 30,
+        destination: DestinationDto {
+            volume_id: None,
+            volume_name: "SD".into(),
+            volume_kind: None,
+            folder: String::new(),
+        },
+        method: OrderMethod::Both,
+        verify: true,
+        playlist_name: None,
+        resume: Some(ResumeDto {
+            done: 1,
+            total: 3,
+            bytes: 10,
+        }),
+    };
+    let mut s = TransferSnapshot::new(info, request());
+    assert_eq!((s.copied, s.verified, s.bytes_done), (1, 1, 10));
+    s.follow(&Event::FileStarted {
+        index: 1,
+        name: "b".into(),
+        size: 10,
+    });
+    s.follow(&Event::Progress {
+        index: 1,
+        file_bytes: 5,
+        file_size: 10,
+        bytes_done: 15,
+        bytes_total: 30,
+        bytes_per_sec: 1,
+    });
+    s.follow(&Event::Paused);
+    assert!(s.paused);
+    s.follow(&Event::Resumed);
+    s.follow(&Event::FileDone {
+        index: 1,
+        name: "b".into(),
+        verified: true,
+        read_back: None,
+    });
+    s.follow(&Event::FileSkipped {
+        index: 2,
+        name: "c".into(),
+        reason: "x".into(),
+    });
+    assert_eq!(
+        (
+            s.index,
+            s.copied,
+            s.verified,
+            s.skipped,
+            s.bytes_done,
+            s.paused
+        ),
+        (Some(1), 3, 2, 1, 15, false)
+    );
 }
 
 /// C1-M1: a second QFO sending to the same folder (it holds the

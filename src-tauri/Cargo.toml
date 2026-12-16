@@ -35,6 +35,15 @@ getrandom = "0.3.4"
 # dialogs rfd leaves behind (finding Q3, see `commands::release_dialogs`).
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+# Already part of Tauri on Linux (no new crate): its web-process-terminated
+# signal and the hardware acceleration setting (finding C1-M3, see
+# webcrash.rs).
+webkit2gtk = { version = "3", features = ["v2_20"] }
+
+# Already part of Tauri on Windows (no new crates): WebView2's ProcessFailed
+# event (finding C1-M3, see webcrash.rs).
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
 
 [features]
 # Test hooks for the end-to-end UI tests (e2e/): file dialog answers and a

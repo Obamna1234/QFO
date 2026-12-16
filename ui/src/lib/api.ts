@@ -176,6 +176,23 @@ export interface VerifyResult {
   other_audio: number;
 }
 
+/** The last transfer, as the backend knows it (for a reloaded window). */
+export interface TransferSnapshot {
+  info: StartInfo;
+  request: TransferRequest;
+  running: boolean;
+  paused: boolean;
+  index: number | null;
+  copied: number;
+  verified: number;
+  skipped: number;
+  bytes_done: number;
+  bytes_total: number;
+  playlist_done: boolean;
+  read_back_started: boolean;
+  end: TransferEnd | null;
+}
+
 export interface TransferEnd {
   run?: number;
   outcome: "finished" | "failed" | "cancelled";
@@ -282,6 +299,8 @@ export const api = {
   planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
   startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
   retryTransfer: () => invoke<StartInfo>("retry_transfer"),
+  transferSnapshot: () => invoke<TransferSnapshot | null>("transfer_snapshot"),
+  dismissTransfer: () => invoke<void>("dismiss_transfer"),
   skipTransferFile: (index: number) => invoke<QueueState>("skip_transfer_file", { index }),
   removeUnavailable: () => invoke<{ state: QueueState; removed: number }>("remove_unavailable"),
   pauseTransfer: () => invoke<void>("pause_transfer"),

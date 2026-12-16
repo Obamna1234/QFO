@@ -559,6 +559,52 @@ if (cfg.only.includes("journey")) {
     if (errs.length || consoleErrors.length) throw new Error(`${consoleErrors.length} error(s), first: ${consoleErrors[0]}`);
     return "none";
   });
+
+  // C1-M3: the window's web content process stops (out of memory, crash)
+  // mid-transfer. QFO reloads the interface, which finds the transfer again.
+  // WebKitWebDriver ends its session when the page crashes, so the reloaded
+  // interface is checked through the test hooks' log (it notes what it got
+  // when it asked for the last transfer), then the app is closed.
+  if (!WIN && !MAC) {
+    await step("The window's content stops mid-transfer: it reloads and finds the transfer (Linux)", async () => {
+      if (!finalOrder) throw blocked("needs the saved queue order");
+      const dest = join(destRoot, "content-stopped");
+      mkdirSync(dest, { recursive: true });
+      await click("Transfer", { exact: true });
+      await d.waitFor('[role=dialog][aria-labelledby="xfer-title"]');
+      answer(dest);
+      await click("Change", { within: "[role=dialog]" });
+      await until(async () => JSON.stringify(await d.invoke("destination")).includes("content-stopped"), { what: "the new destination" });
+      const log = join(hooks, "dialogs.log");
+      const seen = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("transfer snapshot:")) : []);
+      const before = seen().length;
+      await click("Start transfer", { within: "[role=dialog]" });
+      const ps = () =>
+        spawnSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" })
+          .stdout.split("\n")
+          .map((l) => l.trim().split(/\s+/))
+          .filter((f) => f.length >= 3);
+      const app = ps().find((f) => f[2] === "qfo-app" && f.slice(3).join(" ").includes(cfg.app));
+      if (!app) throw new Error("the app process was not found");
+      const web = ps().filter((f) => f[1] === app[0] && f[2].startsWith("WebKitWebProc"));
+      if (!web.length) throw blocked("no WebKitWebProcess under the app (a different WebKit process model)");
+      for (const f of web) process.kill(Number(f[0]), "SIGKILL");
+      const got = await until(() => seen().length > before && seen().slice(-1)[0], { ms: 30_000, what: "the reloaded interface to ask for the transfer" });
+      const alive = () => ps().some((f) => f[0] === app[0]);
+      if (!alive()) throw new Error("the app exited when its web content stopped");
+      if (!/running|paused|ended/.test(got)) throw new Error(`the reloaded interface found no transfer (${got})`);
+      // Let the transfer finish, then close the window (the session is kept).
+      await until(() => audioFiles(dest).length === finalOrder.length && !leftovers(dest).length, { ms: 120_000, what: "the transfer to finish" });
+      // Closing while the read-back still runs would ask first: ask again until it closes.
+      let asked = 0;
+      await until(() => {
+        if (asked++ % 10 === 0) writeFileSync(join(hooks, "close.request"), "");
+        return !alive();
+      }, { ms: 60_000, what: "the app to close" });
+      await stopDriver();
+      return `web process ${web.map((f) => f[0]).join(", ")} killed; the interface reloaded (${got}); all ${finalOrder.length} files arrived; the app closed cleanly`;
+    });
+  }
 }
 
 // -------------------------------------------------- the difficult user

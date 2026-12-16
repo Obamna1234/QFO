@@ -39,6 +39,12 @@
     return out;
   });
   const selectedIds = $derived(q.selection.ids);
+  /** Rows are fetched for the window on screen and a margin (C1-M3). */
+  const MARGIN = 60;
+  $effect(() => {
+    const ids = shown.slice(Math.max(0, win.start - MARGIN), win.end + MARGIN);
+    void q.ensureRows(ids);
+  });
   const activeId = $derived(activeDescendant(shown, q.focus, win));
 
   // ------------------------------------------------------------ dragging
@@ -58,8 +64,17 @@
   let raf = 0;
 
   const dragIds = $derived(dragging ? q.selectedInOrder() : []);
-  const firstDragged = $derived(dragIds.length ? q.rows.get(dragIds[0]) : undefined);
-  const secondDragged = $derived(dragIds.length > 1 ? q.rows.get(dragIds[1]) : undefined);
+  $effect(() => {
+    if (dragIds.length) void q.ensureRows(dragIds.slice(0, 2));
+  });
+  const firstDragged = $derived.by(() => {
+    void q.rowsVersion;
+    return dragIds.length ? q.rows.get(dragIds[0]) : undefined;
+  });
+  const secondDragged = $derived.by(() => {
+    void q.rowsVersion;
+    return dragIds.length > 1 ? q.rows.get(dragIds[1]) : undefined;
+  });
   const ghostPos = $derived.by(() => {
     const r = box?.getBoundingClientRect();
     if (!r) return { x: 0, y: 0 };

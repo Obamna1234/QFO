@@ -16,7 +16,8 @@
 //!   close request event first).
 //! - `data/`: used instead of the app's data folder, so a test run never
 //!   touches a real user's session or journals.
-//! - `dialogs.log`: every dialog the hooks answered, for the test report.
+//! - `dialogs.log`: every dialog the hooks answered, for the test report,
+//!   and what the interface got when it asked for the last transfer.
 //!
 //! Without `QFO_E2E_DIR` the hooks do nothing and the real dialogs open.
 
@@ -88,6 +89,15 @@ pub fn confirm(title: &str) -> Option<bool> {
         &format!("question {title:?}: {}", if ok { "OK" } else { "Cancel" }),
     );
     Some(ok)
+}
+
+/// Notes what the interface got when it asked for the last transfer (it
+/// does on every load): after its web process is stopped, the test sees
+/// that the reloaded interface found the transfer (finding C1-M3).
+pub fn note_snapshot(state: &str) {
+    if let Some(dir) = dir() {
+        note(&dir, &format!("transfer snapshot: {state}"));
+    }
 }
 
 /// Closes the main window, as its close button does, whenever the test

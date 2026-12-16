@@ -9,6 +9,7 @@ mod dto;
 mod e2e_hooks;
 mod file_dialog;
 mod grants;
+mod webcrash;
 
 #[cfg(test)]
 mod app_tests;
@@ -82,7 +83,20 @@ fn main() {
             .with_local_offset(qfo_devices::phone::local_offset_secs),
     );
     qfo_log::install_panic_hook(Arc::clone(&log));
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // macOS: WKWebView's content process stopped (finding C1-M3; Linux and
+    // Windows are watched in `setup`, see webcrash.rs).
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let log = Arc::clone(&log);
+        let reloads = std::sync::Mutex::new(webcrash::Reloads::default());
+        builder.on_web_content_process_terminate(move |webview| {
+            if webcrash::on_stopped(&log, &reloads, webcrash::Stopped::Other) {
+                let _ = webview.reload();
+            }
+        })
+    };
+    builder
         .plugin(tauri_plugin_dialog::init())
         // Used only from the Copy log command; the webview has no
         // clipboard permission (see capabilities/default.json).
@@ -125,6 +139,9 @@ fn main() {
             }
             app.manage(state);
             app.manage(Watcher(watches));
+            if let Some(w) = app.get_webview_window("main") {
+                webcrash::watch(&w, Arc::clone(&log));
+            }
             #[cfg(feature = "e2e-hooks")]
             e2e_hooks::watch_close_requests(app.handle().clone());
             Ok(())
@@ -188,6 +205,8 @@ fn main() {
             commands::start_transfer,
             commands::retry_transfer,
             commands::skip_transfer_file,
+            commands::transfer_snapshot,
+            commands::dismiss_transfer,
             commands::remove_unavailable,
             commands::pause_transfer,
             commands::resume_transfer,

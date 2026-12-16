@@ -367,6 +367,25 @@ pub async fn remove_unavailable(state: Shared<'_>) -> Result<RemovedResult, CmdE
     noted(&state, blocking(move || me.remove_unavailable()).await?)
 }
 
+/// The last transfer, for an interface that was reloaded.
+#[tauri::command]
+pub fn transfer_snapshot(state: Shared<'_>) -> Option<TransferSnapshot> {
+    let s = state.transfer_snapshot();
+    #[cfg(feature = "e2e-hooks")]
+    crate::e2e_hooks::note_snapshot(match &s {
+        None => "none",
+        Some(s) if s.end.is_some() => "ended",
+        Some(s) if s.paused => "paused",
+        Some(_) => "running",
+    });
+    s
+}
+
+#[tauri::command]
+pub fn dismiss_transfer(state: Shared<'_>) {
+    state.dismiss_transfer();
+}
+
 #[tauri::command]
 pub fn pause_transfer(state: Shared<'_>) {
     state.pause();

@@ -290,6 +290,94 @@ pub struct StartInfo {
     pub resume: Option<ResumeDto>,
 }
 
+/// Where the last transfer is: what a reloaded interface shows again (after
+/// its web process stopped, finding C1-M3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransferSnapshot {
+    pub info: StartInfo,
+    pub request: TransferRequest,
+    pub running: bool,
+    pub paused: bool,
+    /// The file being copied (or last copied), if any.
+    pub index: Option<usize>,
+    /// Files done or skipped, counted like the interface does.
+    pub copied: usize,
+    pub verified: usize,
+    pub skipped: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub playlist_done: bool,
+    pub read_back_started: bool,
+    /// Set once the run has ended.
+    pub end: Option<TransferEnd>,
+}
+
+impl TransferSnapshot {
+    pub fn new(info: StartInfo, request: TransferRequest) -> Self {
+        let done = info.resume.as_ref().map(|r| r.done).unwrap_or(0);
+        TransferSnapshot {
+            bytes_total: info.total_bytes,
+            bytes_done: info.resume.as_ref().map(|r| r.bytes).unwrap_or(0),
+            copied: done,
+            verified: if request.verify { done } else { 0 },
+            info,
+            request,
+            running: true,
+            paused: false,
+            index: None,
+            skipped: 0,
+            playlist_done: false,
+            read_back_started: false,
+            end: None,
+        }
+    }
+
+    /// Follows one event of the run (as the interface's own state does).
+    pub fn follow(&mut self, e: &qfo_core::events::Event) {
+        use qfo_core::events::Event as E;
+        match e {
+            E::TransferStarted {
+                total_bytes,
+                resume_from,
+                bytes_done,
+                ..
+            } => {
+                self.bytes_total = *total_bytes;
+                self.bytes_done = *bytes_done;
+                self.copied = *resume_from;
+                self.verified = if self.request.verify { *resume_from } else { 0 };
+            }
+            E::FileStarted { index, .. } => self.index = Some(*index),
+            E::Progress {
+                index,
+                bytes_done,
+                bytes_total,
+                ..
+            } => {
+                self.index = Some(*index);
+                self.bytes_done = *bytes_done;
+                self.bytes_total = *bytes_total;
+            }
+            E::FileDone {
+                index, verified, ..
+            } => {
+                self.copied = self.copied.max(index + 1);
+                if *verified {
+                    self.verified = self.verified.max(index + 1);
+                }
+            }
+            E::FileSkipped { index, .. } => {
+                self.skipped += 1;
+                self.copied = self.copied.max(index + 1);
+            }
+            E::Paused => self.paused = true,
+            E::Resumed => self.paused = false,
+            E::PlaylistWritten { .. } => self.playlist_done = true,
+            _ => {}
+        }
+    }
+}
+
 /// One level of QFO's phone browser. The interface gets opaque tokens for
 /// folders and files, never phone paths, and sends tokens back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

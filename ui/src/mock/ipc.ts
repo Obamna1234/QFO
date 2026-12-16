@@ -438,6 +438,9 @@ function handle(cmd: string, a: Args): unknown {
     case "skip_transfer_file":
       change(order.filter((_, i) => i !== (a.index as number)));
       return state();
+    case "transfer_snapshot":
+    case "dismiss_transfer":
+      return null;
     case "remove_unavailable":
       return { state: state(), removed: 0 };
     case "pause_transfer":

@@ -44,6 +44,8 @@
       await app.queue.apply(await api.queueState());
       app.volumes = await api.listVolumes();
       app.destination = await api.destination();
+      // After the window's content was reloaded, a transfer may be running.
+      await app.restoreTransfer();
       await app.restoreSession();
     });
     return () => {

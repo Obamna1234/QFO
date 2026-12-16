@@ -17,7 +17,7 @@ vi.mock("../api", async (orig) => {
   return { ...real, api };
 });
 
-const { AppState } = await import("../state.svelte");
+const { AppState, MAX_CACHED_ROWS } = await import("../state.svelte");
 import type { QueueState, StartInfo, TransferRequest } from "../api";
 
 const REQ: TransferRequest = { method: "both", playlist: true, verify: true, conflict: "skip", replace_earlier: false };
@@ -227,6 +227,79 @@ describe("a run that ends before its start answers (C1-M1)", () => {
     expect(app.progress.phase).toBe("running");
     app.onTransferEnd({ run: 8, outcome: "cancelled", copied: 0, skipped: 0, bytes: 0, error: null, verify: null });
     expect(app.progress.phase).toBe("cancelled");
+  });
+});
+
+describe("a reloaded window (C1-M3)", () => {
+  const snap = (over: object = {}) => ({
+    info: { ...info(4), run: 5 },
+    request: REQ,
+    running: true,
+    paused: false,
+    index: 2,
+    copied: 2,
+    verified: 2,
+    skipped: 0,
+    bytes_done: 25,
+    bytes_total: 40,
+    playlist_done: false,
+    read_back_started: false,
+    end: null,
+    ...over,
+  });
+
+  it("shows a transfer that is still running, so it can be seen and cancelled", async () => {
+    replies.transferSnapshot = () => snap({ paused: true });
+    const app = new AppState();
+    await app.restoreTransfer();
+    expect(app.view).toBe("transfers");
+    expect(app.progress.phase).toBe("paused");
+    expect(app.progress.copied).toBe(2);
+    expect(app.progress.bytesDone).toBe(25);
+    expect(app.transferActive).toBe(true);
+    await app.cancel();
+    expect(calls.map((c) => c.cmd)).toContain("cancelTransfer");
+    // Its end event is taken (same run).
+    app.onTransferEnd({ run: 5, outcome: "cancelled", copied: 2, skipped: 0, bytes: 25, error: null, verify: null });
+    expect(app.progress.phase).toBe("cancelled");
+  });
+
+  it("shows the result of a transfer that ended meanwhile; nothing when there was none", async () => {
+    const end = { run: 5, outcome: "finished" as const, copied: 4, skipped: 0, bytes: 40, error: null, verify: null };
+    replies.transferSnapshot = () => snap({ running: false, end });
+    const app = new AppState();
+    await app.restoreTransfer();
+    expect(app.progress.phase).toBe("finished");
+    app.dismissTransfer();
+    expect(calls.map((c) => c.cmd)).toContain("dismissTransfer");
+
+    const fresh = new AppState();
+    replies.transferSnapshot = () => null;
+    await fresh.restoreTransfer();
+    expect(fresh.view).toBe("arrange");
+    expect(fresh.progress.phase).toBe("idle");
+  });
+});
+
+describe("rows are fetched for what is shown (C1-M3)", () => {
+  it("never fetches or keeps the whole of a big queue", async () => {
+    const app = new AppState();
+    const order = Array.from({ length: 10_000 }, (_, i) => i + 1);
+    await app.queue.apply(qs(order));
+    expect(calls.some((c) => c.cmd === "queueRows")).toBe(false);
+    await app.queue.ensureRows(order.slice(0, 100));
+    expect(app.queue.rows.size).toBe(100);
+    // Scrolling through everything keeps at most the cap.
+    for (let i = 0; i < order.length; i += 100) await app.queue.ensureRows(order.slice(i, i + 100));
+    expect(app.queue.rows.size).toBeLessThanOrEqual(MAX_CACHED_ROWS);
+    expect(app.queue.rows.has(10_000)).toBe(true);
+    // Rows on screen are not fetched again.
+    const before = calls.filter((c) => c.cmd === "queueRows").length;
+    await app.queue.ensureRows(order.slice(9_900));
+    expect(calls.filter((c) => c.cmd === "queueRows").length).toBe(before);
+    // Removed tracks leave the cache.
+    await app.queue.apply(qs(order.slice(0, 9_950)));
+    expect(app.queue.rows.has(10_000)).toBe(false);
   });
 });
 
