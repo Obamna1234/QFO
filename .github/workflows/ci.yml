@@ -52,6 +52,9 @@ jobs:
       - name: Frontend (svelte-check + vite build)
         run: npm run build
 
+      - name: Frontend unit tests (vitest)
+        run: npm test
+
       - name: Formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check

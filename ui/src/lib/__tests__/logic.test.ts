@@ -1,0 +1,223 @@
+import { describe, expect, it } from "vitest";
+import { edgeScroll, insertionIndex, revealScroll, rowAt, visibleWindow } from "../virtual";
+import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
+import * as sel from "../selection";
+import { globalAction, tableAction, type KeyLike } from "../keys";
+import { bytes, discTrack, eta, playTime, splitPrefix, trackTime } from "../format";
+import { fsLabel, usedPercent, volumeIcon, volumeMeta } from "../devices";
+import { resolveTheme } from "../theme";
+
+const ROW = 40;
+
+describe("virtual list", () => {
+  it("renders only the rows in view plus overscan, for 100,000 rows", () => {
+    const w = visibleWindow(2_000_000, 520, ROW, 100_000, 6);
+    expect(w.total).toBe(4_000_000);
+    expect(w.start).toBe(50_000 - 6);
+    expect(w.end).toBe(50_000 + 13 + 6);
+    expect(w.end - w.start).toBeLessThan(40);
+  });
+
+  it("clamps at both ends and handles empty lists", () => {
+    expect(visibleWindow(-50, 400, ROW, 5)).toEqual({ start: 0, end: 5, total: 200 });
+    const end = visibleWindow(1e9, 400, ROW, 1000, 2);
+    expect(end.end).toBe(1000);
+    expect(end.start).toBe(1000 - 10 - 2);
+    expect(visibleWindow(0, 400, ROW, 0)).toEqual({ start: 0, end: 0, total: 0 });
+  });
+
+  it("finds insertion points and rows under the pointer", () => {
+    expect(insertionIndex(-30, ROW, 10)).toBe(0);
+    expect(insertionIndex(19, ROW, 10)).toBe(0);
+    expect(insertionIndex(21, ROW, 10)).toBe(1);
+    expect(insertionIndex(10_000, ROW, 10)).toBe(10);
+    expect(insertionIndex(50, ROW, 0)).toBe(0);
+    expect(rowAt(85, ROW, 10)).toBe(2);
+    expect(rowAt(-1, ROW, 10)).toBe(-1);
+    expect(rowAt(400, ROW, 10)).toBe(-1);
+  });
+
+  it("scrolls just enough to reveal a row", () => {
+    expect(revealScroll(10, 0, 200, ROW)).toBe(240); // below: align bottom
+    expect(revealScroll(2, 400, 200, ROW)).toBe(80); // above: align top
+    expect(revealScroll(3, 100, 200, ROW)).toBe(100); // visible: stay
+  });
+
+  it("auto-scrolls faster nearer the edges", () => {
+    expect(edgeScroll(200, 400)).toBe(0);
+    expect(edgeScroll(0, 400)).toBe(-18);
+    expect(edgeScroll(30, 400)).toBeLessThan(0);
+    expect(edgeScroll(399, 400)).toBeGreaterThan(0);
+  });
+});
+
+describe("reordering", () => {
+  const order = [1, 2, 3, 4, 5, 6, 7, 8];
+
+  it("turns a drop position into the core's block target", () => {
+    // Drag 7 and 8 between 2 and 3 (drop before index 2).
+    const s = new Set([7, 8]);
+    const to = dropTarget(order, s, 2);
+    expect(to).toBe(2);
+    expect(applyMove(order, s, to)).toEqual([1, 2, 7, 8, 3, 4, 5, 6]);
+    // Drag 1 and 3 to the end.
+    const s2 = new Set([1, 3]);
+    expect(applyMove(order, s2, dropTarget(order, s2, 8))).toEqual([2, 4, 5, 6, 7, 8, 1, 3]);
+  });
+
+  it("knows when a drop changes nothing", () => {
+    const s = new Set([3, 4]);
+    expect(isNoOpDrop(order, s, 2)).toBe(true);
+    expect(isNoOpDrop(order, s, 3)).toBe(true);
+    expect(isNoOpDrop(order, s, 4)).toBe(true);
+    expect(isNoOpDrop(order, s, 5)).toBe(false);
+    expect(isNoOpDrop(order, new Set([1, 3]), 1)).toBe(false); // gathers the block
+    expect(isNoOpDrop(order, new Set(), 3)).toBe(true);
+  });
+
+  it("moves the selection one step with Alt+arrows", () => {
+    const s = new Set([3, 4]);
+    expect(applyMove(order, s, stepTarget(order, s, -1)!)).toEqual([1, 3, 4, 2, 5, 6, 7, 8]);
+    expect(applyMove(order, s, stepTarget(order, s, 1)!)).toEqual([1, 2, 5, 3, 4, 6, 7, 8]);
+    expect(stepTarget(order, new Set([1]), -1)).toBeNull();
+    expect(stepTarget(order, new Set([8]), 1)).toBeNull();
+    expect(stepTarget(order, new Set(), 1)).toBeNull();
+    // Scattered rows gather next to the first (up) or last (down).
+    const sc = new Set([2, 5]);
+    expect(applyMove(order, sc, stepTarget(order, sc, -1)!)).toEqual([2, 5, 1, 3, 4, 6, 7, 8]);
+    expect(applyMove(order, sc, stepTarget(order, sc, 1)!)).toEqual([1, 3, 4, 6, 2, 5, 7, 8]);
+  });
+
+  it("handles 100,000 rows quickly", () => {
+    const big = Array.from({ length: 100_000 }, (_, i) => i + 1);
+    const s = new Set([99_999, 100_000]);
+    const t0 = performance.now();
+    const to = dropTarget(big, s, 0);
+    const moved = applyMove(big, s, to);
+    expect(moved.slice(0, 3)).toEqual([99_999, 100_000, 1]);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+});
+
+describe("selection", () => {
+  const shown = [10, 20, 30, 40, 50];
+
+  it("click selects one, toggle adds and removes, shift selects a range", () => {
+    let s = sel.click(sel.empty(), shown, 1, { shift: false, toggle: false });
+    expect([...s.ids]).toEqual([20]);
+    s = sel.click(s, shown, 3, { shift: false, toggle: true });
+    expect([...s.ids].sort()).toEqual([20, 40]);
+    s = sel.click(s, shown, 3, { shift: false, toggle: true });
+    expect([...s.ids]).toEqual([20]);
+    s = sel.click(sel.click(sel.empty(), shown, 1, { shift: false, toggle: false }), shown, 3, {
+      shift: true,
+      toggle: false,
+    });
+    expect([...s.ids]).toEqual([20, 30, 40]);
+    expect(s.anchor).toBe(1);
+    // Shift upwards from the same anchor replaces the range.
+    s = sel.click(s, shown, 0, { shift: true, toggle: false });
+    expect([...s.ids]).toEqual([10, 20]);
+  });
+
+  it("selects all, prunes removed ids and lists in queue order", () => {
+    const a = sel.all(shown);
+    expect(a.ids.size).toBe(5);
+    const p = sel.prune(a, new Set([10, 30]));
+    expect([...p.ids]).toEqual([10, 30]);
+    expect(sel.prune(p, new Set([10, 30]))).toBe(p);
+    expect(sel.inOrder(new Set([50, 10]), shown)).toEqual([10, 50]);
+    expect(sel.click(sel.empty(), shown, 99, { shift: false, toggle: false }).ids.size).toBe(0);
+  });
+});
+
+describe("keyboard", () => {
+  const k = (key: string, m: Partial<KeyLike> = {}): KeyLike => ({
+    key,
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    ...m,
+  });
+
+  it("maps undo/redo/find with Ctrl, or Cmd on a Mac", () => {
+    expect(globalAction(k("z", { ctrlKey: true }), false)).toBe("undo");
+    expect(globalAction(k("Z", { ctrlKey: true, shiftKey: true }), false)).toBe("redo");
+    expect(globalAction(k("y", { ctrlKey: true }), false)).toBe("redo");
+    expect(globalAction(k("z", { metaKey: true }), true)).toBe("undo");
+    expect(globalAction(k("z", { ctrlKey: true }), true)).toBeNull();
+    expect(globalAction(k("z", { metaKey: true }), false)).toBeNull();
+    expect(globalAction(k("f", { ctrlKey: true }), false)).toBe("find");
+    expect(globalAction(k("z"), false)).toBeNull();
+  });
+
+  it("maps table keys", () => {
+    expect(tableAction(k("ArrowUp", { altKey: true }), false)).toBe("move-up");
+    expect(tableAction(k("ArrowDown", { altKey: true }), true)).toBe("move-down");
+    expect(tableAction(k("ArrowDown"), false)).toBe("focus-down");
+    expect(tableAction(k("ArrowUp", { shiftKey: true }), false)).toBe("extend-up");
+    expect(tableAction(k("Delete"), false)).toBe("remove");
+    expect(tableAction(k("Backspace"), false)).toBeNull();
+    expect(tableAction(k("Backspace"), true)).toBe("remove");
+    expect(tableAction(k("a", { ctrlKey: true }), false)).toBe("select-all");
+    expect(tableAction(k("a", { metaKey: true }), true)).toBe("select-all");
+    expect(tableAction(k("a"), false)).toBeNull();
+    expect(tableAction(k(" "), false)).toBe("toggle");
+    expect(tableAction(k("Home"), false)).toBe("first");
+    expect(tableAction(k("PageDown"), false)).toBe("page-down");
+    expect(tableAction(k("Escape"), false)).toBe("escape");
+    expect(tableAction(k("z", { ctrlKey: true, shiftKey: true }), false)).toBe("redo");
+  });
+});
+
+describe("formatting", () => {
+  it("formats sizes and times like the mockups", () => {
+    expect(bytes(842e6)).toBe("842 MB");
+    expect(bytes(31.2e9)).toBe("31.2 GB");
+    expect(bytes(1.2e12)).toBe("1.2 TB");
+    expect(bytes(32e9)).toBe("32 GB");
+    expect(bytes(512)).toBe("512 B");
+    expect(bytes(null)).toBe("—");
+    expect(trackTime(222_000)).toBe("3:42");
+    expect(trackTime(3_723_000)).toBe("1:02:03");
+    expect(trackTime(null)).toBe("");
+    expect(playTime(28_080_000)).toBe("7 h 48 min");
+    expect(playTime(45_000)).toBe("45 s");
+    expect(eta(24)).toBe("About 24 s");
+    expect(eta(65)).toBe("About 1 minute");
+    expect(discTrack(1, 1)).toBe("1 · 01");
+    expect(discTrack(null, 7)).toBe("1 · 07");
+    expect(discTrack(null, null)).toBe("");
+    expect(splitPrefix("001 - Neon Harbour.mp3")).toEqual(["001 - ", "Neon Harbour.mp3"]);
+    expect(splitPrefix("Neon - Harbour.mp3")).toEqual(["", "Neon - Harbour.mp3"]);
+  });
+
+  it("describes drives", () => {
+    const v = {
+      id: "usb",
+      name: "SANDISK USB",
+      kind: "removable" as const,
+      fs: "exfat",
+      total_bytes: 32e9,
+      free_bytes: 11.4e9,
+      role: "source" as const,
+    };
+    expect(volumeMeta(v)).toBe("32 GB exFAT · 11.4 GB free");
+    expect(volumeMeta({ ...v, fs: "fuseblk" })).toBe("32 GB · 11.4 GB free");
+    expect(volumeMeta({ ...v, kind: "home" })).toBe("Local disk · 11.4 GB free");
+    expect(Math.round(usedPercent(v))).toBe(64);
+    expect(usedPercent({ ...v, total_bytes: 0 })).toBe(0);
+    expect(fsLabel("vfat")).toBe("FAT32");
+    expect(volumeIcon("removable", 2e12)).toBe("hdd");
+    expect(volumeIcon("removable", 32e9)).toBe("usb");
+    expect(volumeIcon("home")).toBe("laptop");
+  });
+
+  it("follows the system theme unless overridden", () => {
+    expect(resolveTheme("system", true)).toBe("dark");
+    expect(resolveTheme("system", false)).toBe("light");
+    expect(resolveTheme("light", true)).toBe("light");
+    expect(resolveTheme("dark", false)).toBe("dark");
+  });
+});
