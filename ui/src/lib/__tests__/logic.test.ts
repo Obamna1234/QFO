@@ -3,7 +3,7 @@ import { edgeScroll, insertionIndex, revealScroll, rowAt, visibleWindow } from "
 import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
-import { bytes, discTrack, eta, playTime, splitPrefix, trackTime } from "../format";
+import { bytes, discTrack, eta, playTime, splitPrefix, trackTime, transferSeconds } from "../format";
 import { fsLabel, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
@@ -186,6 +186,15 @@ describe("formatting", () => {
     expect(playTime(45_000)).toBe("45 s");
     expect(eta(24)).toBe("About 24 s");
     expect(eta(65)).toBe("About 1 minute");
+    // Q2: many tiny files cost time per file, not just per byte.
+    const tiny = transferSeconds(100_000 * 3_244, 100_000, true, true);
+    expect(tiny).toBeGreaterThan(30 * 60);
+    expect(transferSeconds(100_000 * 3_244, 100_000, false, true)).toBeGreaterThan(100);
+    // Few large files: about the bytes over the write speed (plus read-back).
+    const big = transferSeconds(5e9, 500, true, false);
+    expect(big).toBeGreaterThan(5e9 / 25e6);
+    expect(big).toBeLessThan(5e9 / 25e6 + 30);
+    expect(transferSeconds(5e9, 500, true, true)).toBeGreaterThan(big);
     expect(discTrack(1, 1)).toBe("1 · 01");
     expect(discTrack(null, 7)).toBe("1 · 07");
     expect(discTrack(null, null)).toBe("");

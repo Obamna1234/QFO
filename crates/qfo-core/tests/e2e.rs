@@ -1831,3 +1831,117 @@ fn completed_journal_starts_a_new_transfer() {
         .unwrap();
     assert_eq!((r.copied, r.skipped, r.resumed_from), (0, 2, 0));
 }
+
+/// Q2: the journal is a snapshot plus an append-only log. Loading replays
+/// the log; an unfinished last line (a crash mid-append) is ignored; a log
+/// left from an older snapshot is never replayed; a log that does not fit
+/// the snapshot, or names an unsafe file, is "damaged" (E113); the log is
+/// compacted into the snapshot once it grows as large as the snapshot.
+#[test]
+fn journal_log_replay_and_crash_points() {
+    use qfo_core::journal::{log_path, JournalLog};
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    let jdir = t.path().join("j");
+    let jpath = Journal::path_for(&jdir, &dest);
+    let lpath = log_path(&jpath);
+    let mut j = Journal::new(&p, 1_000_000_000);
+    let mut log = JournalLog::create(&jdir, &mut j).unwrap();
+    let snapshot = fs::read(&jpath).unwrap();
+    j.entries[0].status = EntryStatus::Done;
+    j.entries[0].final_name = Some(j.entries[0].planned_name.clone());
+    j.entries[0].hash = Some("ab".repeat(32));
+    log.record(&mut j, 0).unwrap();
+    j.entries[1].status = EntryStatus::InProgress;
+    j.entries[1].part_name = Some(format!("{}.qfo-part", j.entries[1].planned_name));
+    log.record(&mut j, 1).unwrap();
+    // The snapshot was not rewritten; the changes are in the log.
+    assert_eq!(fs::read(&jpath).unwrap(), snapshot);
+    let back = Journal::load_for(&jdir, &dest).unwrap().unwrap();
+    assert_eq!(back.entries, j.entries);
+
+    let good_log = fs::read(&lpath).unwrap();
+    // A crash in the middle of appending: the cut-off line is ignored.
+    let mut torn = good_log.clone();
+    torn.extend_from_slice(br#"{"index":2,"planned_name":"003"#);
+    fs::write(&lpath, &torn).unwrap();
+    assert_eq!(
+        Journal::load_for(&jdir, &dest).unwrap().unwrap().entries,
+        j.entries
+    );
+    // Garbage in a finished line: damaged.
+    let mut bad = good_log.clone();
+    bad.extend_from_slice(b"{not json}\n");
+    fs::write(&lpath, &bad).unwrap();
+    assert_eq!(
+        Journal::load_for(&jdir, &dest).unwrap_err().code,
+        ErrorCode::E113
+    );
+    // A line for a file the journal does not have, or with an unsafe name.
+    for (index, name, part) in [
+        (7, j.entries[0].planned_name.clone(), None),
+        (0, "other.wav".to_string(), None),
+        (
+            0,
+            j.entries[0].planned_name.clone(),
+            Some("../../x.qfo-part"),
+        ),
+    ] {
+        let mut e = j.entries[0].clone();
+        e.index = index;
+        e.planned_name = name;
+        e.part_name = part.map(String::from);
+        let mut bad = good_log.clone();
+        bad.extend_from_slice(&serde_json::to_vec(&e).unwrap());
+        bad.push(b'\n');
+        fs::write(&lpath, &bad).unwrap();
+        assert_eq!(
+            Journal::load_for(&jdir, &dest).unwrap_err().code,
+            ErrorCode::E113,
+            "{index}"
+        );
+    }
+    fs::write(&lpath, &good_log).unwrap();
+
+    // Compaction: the log never grows much beyond the snapshot.
+    for k in 0..2_000 {
+        j.entries[2].size = k;
+        log.record(&mut j, 2).unwrap();
+        let (s, l) = (
+            fs::metadata(&jpath).unwrap().len(),
+            fs::metadata(&lpath).unwrap().len(),
+        );
+        assert!(l <= s.max(64 * 1024) + 1024, "log {l} snapshot {s}");
+    }
+    let back = Journal::load_for(&jdir, &dest).unwrap().unwrap();
+    assert_eq!(back.entries, j.entries);
+    assert_ne!(fs::read(&jpath).unwrap(), snapshot);
+
+    // A crash between writing a new snapshot and starting its log: the old
+    // log (another id) is not replayed onto the new snapshot.
+    let old_log = fs::read(&lpath).unwrap();
+    j.entries[2].size = 42;
+    log.snapshot(&mut j).unwrap();
+    fs::write(&lpath, &old_log).unwrap();
+    let back = Journal::load_for(&jdir, &dest).unwrap().unwrap();
+    assert_eq!(back.entries[2].size, 42);
+    // Journal::save writes a snapshot without a log: a stale log is ignored.
+    j.entries[2].size = 7;
+    j.save(&jdir).unwrap();
+    assert_eq!(
+        Journal::load_for(&jdir, &dest).unwrap().unwrap().entries[2].size,
+        7
+    );
+    // Removing the journal removes its log.
+    Journal::remove(&jdir, &dest).unwrap();
+    assert!(!jpath.exists() && !lpath.exists());
+}

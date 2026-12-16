@@ -1,7 +1,24 @@
-//! The resume journal: a small JSON file in the app's data folder (passed in,
+//! The resume journal: a JSON file in the app's data folder (passed in,
 //! never hard-coded) that records which files of a transfer are verified on
-//! the destination. It is rewritten (temporary file + rename) after every
-//! file, so a crash, a pulled-out drive or a full disk never loses it.
+//! the destination.
+//!
+//! It has two parts (finding Q2: rewriting the whole journal several times
+//! per file made large transfers quadratic):
+//!
+//! - the **snapshot** `qfo-transfer-<key>.json`, the whole journal, written
+//!   atomically (temporary file, flush, rename) when a transfer starts, when
+//!   it ends, and whenever the log has grown as large as the snapshot
+//!   (compaction, so the cost per file stays constant);
+//! - the **log** `qfo-transfer-<key>.json.log`, one JSON line per change of
+//!   one entry, appended and flushed to disk before QFO acts on it. Its
+//!   first line names the snapshot it belongs to (`log_id`), so a log left
+//!   over from an older snapshot is never replayed onto a newer one.
+//!
+//! Loading reads the snapshot and replays the log. A crash can only leave
+//! the last log line unfinished (no line end): it is ignored, as the change
+//! it described had not been acted on. Any other damage, an entry that does
+//! not fit the snapshot, or an unsafe name makes the journal "damaged"
+//! (QFO-E113), as before.
 
 use crate::destfs::ReadBack;
 use crate::error::{ErrorCode, QfoError};
@@ -20,7 +37,9 @@ pub const JOURNAL_PREFIX: &str = "qfo-transfer-";
 /// The extension of journal files.
 pub const JOURNAL_SUFFIX: &str = ".json";
 /// The current journal format.
-pub const JOURNAL_VERSION: u32 = 1;
+pub const JOURNAL_VERSION: u32 = 2;
+/// The extension added to a journal's file name for its log.
+pub const LOG_SUFFIX: &str = ".log";
 /// The largest journal QFO will load (compact JSON, about 200 bytes per
 /// file: room for the scan limit of 200,000 files).
 pub const MAX_JOURNAL_BYTES: u64 = 128 * 1024 * 1024;
@@ -78,7 +97,18 @@ pub struct Journal {
     pub base_time_secs: u64,
     pub step_secs: u64,
     pub completed: bool,
+    /// The log that continues this snapshot, if any (see the module
+    /// documentation). Set only by [`JournalLog`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
     pub entries: Vec<JournalEntry>,
+}
+
+/// The first line of a journal log.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogHeader {
+    log_id: String,
 }
 
 impl Journal {
@@ -92,6 +122,7 @@ impl Journal {
             base_time_secs,
             step_secs: plan.time_step().as_secs(),
             completed: false,
+            log_id: None,
             entries: plan
                 .files
                 .iter()
@@ -201,7 +232,69 @@ impl Journal {
                     format!("cannot read the resume journal: {e}"),
                 )
             })?;
-        Self::from_json(&bytes).map(Some)
+        let mut j = Self::from_json(&bytes)?;
+        if j.log_id.is_some() {
+            match fs::File::open(log_path(path)) {
+                Ok(f) => {
+                    let mut log = Vec::new();
+                    f.take(MAX_JOURNAL_BYTES + 1)
+                        .read_to_end(&mut log)
+                        .map_err(|e| {
+                            QfoError::new(
+                                ErrorCode::E113,
+                                format!("cannot read the resume journal: {e}"),
+                            )
+                        })?;
+                    j.replay(&log)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(QfoError::new(
+                        ErrorCode::E113,
+                        format!("cannot read the resume journal: {e}"),
+                    ))
+                }
+            }
+        }
+        Ok(Some(j))
+    }
+
+    /// Applies the changes in `log` (the bytes of a journal log) to this
+    /// snapshot. A log that belongs to another snapshot changes nothing.
+    pub fn replay(&mut self, log: &[u8]) -> Result<(), QfoError> {
+        let bad = |m: &str| {
+            QfoError::new(
+                ErrorCode::E113,
+                format!("the resume journal is damaged: {m}"),
+            )
+        };
+        if log.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(bad("the log is too large"));
+        }
+        // Only complete lines count: a crash can leave the last one cut off.
+        let complete = match log.iter().rposition(|&b| b == b'\n') {
+            Some(end) => &log[..end],
+            None => return Ok(()),
+        };
+        let mut lines = complete.split(|&b| b == b'\n');
+        let header: LogHeader = match lines.next() {
+            Some(h) => serde_json::from_slice(h).map_err(|_| bad("bad log header"))?,
+            None => return Ok(()),
+        };
+        if self.log_id.as_deref() != Some(header.log_id.as_str()) {
+            return Ok(());
+        }
+        for line in lines {
+            let e: JournalEntry = serde_json::from_slice(line).map_err(|_| bad("bad log line"))?;
+            let Some(slot) = self.entries.get_mut(e.index) else {
+                return Err(bad("the log names an unknown file"));
+            };
+            if slot.planned_name != e.planned_name {
+                return Err(bad("the log does not match the journal"));
+            }
+            *slot = e;
+        }
+        self.check()
     }
 
     /// Parses and checks a journal.
@@ -212,8 +305,21 @@ impl Journal {
         }
         let j: Journal = serde_json::from_slice(bytes)
             .map_err(|e| bad(format!("the resume journal is damaged: {e}")))?;
-        if j.version != JOURNAL_VERSION {
+        if !(1..=JOURNAL_VERSION).contains(&j.version) {
             return Err(bad(format!("unsupported journal format {}", j.version)));
+        }
+        j.check()?;
+        Ok(j)
+    }
+
+    /// The checks every loaded journal must pass.
+    fn check(&self) -> Result<(), QfoError> {
+        let bad = |m: String| QfoError::new(ErrorCode::E113, m);
+        let j = self;
+        if j.entries.iter().enumerate().any(|(i, e)| e.index != i) {
+            return Err(bad(
+                "the resume journal is damaged: entries out of order".into()
+            ));
         }
         if !j.dest_dir.is_absolute() {
             return Err(bad("the resume journal has a relative destination".into()));
@@ -239,22 +345,117 @@ impl Journal {
                 }
             }
         }
-        Ok(j)
+        Ok(())
     }
 
-    /// Saves to `dir` atomically.
+    /// Saves a whole snapshot to `dir` atomically, without a log (any log
+    /// left beside it is ignored from now on). Transfers use [`JournalLog`].
     pub fn save(&self, dir: &Path) -> io::Result<()> {
+        let mut j = self.clone();
+        j.log_id = None;
+        j.version = JOURNAL_VERSION;
+        j.write_snapshot(dir).map(|_| ())
+    }
+
+    /// Writes this journal as the snapshot; returns its size in bytes.
+    fn write_snapshot(&self, dir: &Path) -> io::Result<u64> {
         fs::create_dir_all(dir)?;
         let json = serde_json::to_vec(self).map_err(io::Error::other)?;
-        write_atomic(&Self::path_for(dir, &self.dest_dir), &json)
+        write_atomic(&Self::path_for(dir, &self.dest_dir), &json)?;
+        Ok(json.len() as u64)
     }
 
-    /// Deletes the journal in `dir` for `dest_dir`, if any.
+    /// Deletes the journal in `dir` for `dest_dir`, and its log, if any.
     pub fn remove(dir: &Path, dest_dir: &Path) -> io::Result<()> {
-        match fs::remove_file(Self::path_for(dir, dest_dir)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        let path = Self::path_for(dir, dest_dir);
+        for p in [log_path(&path), path] {
+            match fs::remove_file(p) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
+        Ok(())
+    }
+}
+
+/// The log beside the journal snapshot at `path`.
+pub fn log_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(LOG_SUFFIX);
+    PathBuf::from(p)
+}
+
+/// Writes a transfer's journal: snapshots plus an append-only log of
+/// changed entries (see the module documentation). Held by the transfer,
+/// under its [`JournalLock`].
+#[derive(Debug)]
+pub struct JournalLog {
+    dir: PathBuf,
+    log: Option<fs::File>,
+    log_bytes: u64,
+    snapshot_bytes: u64,
+}
+
+impl JournalLog {
+    /// Starts writing `journal` into `dir`: a fresh snapshot and log.
+    pub fn create(dir: &Path, journal: &mut Journal) -> io::Result<JournalLog> {
+        let (log, log_bytes, snapshot_bytes) = Self::start(dir, journal)?;
+        Ok(JournalLog {
+            dir: dir.to_path_buf(),
+            log: Some(log),
+            log_bytes,
+            snapshot_bytes,
+        })
+    }
+
+    /// Writes a snapshot with a new log id, then starts its log. A crash in
+    /// between leaves the old log, whose id no longer matches: it is
+    /// ignored, and everything in it is in the new snapshot.
+    fn start(dir: &Path, journal: &mut Journal) -> io::Result<(fs::File, u64, u64)> {
+        let id = unpredictable_suffix();
+        journal.version = JOURNAL_VERSION;
+        journal.log_id = Some(id.clone());
+        let snapshot_bytes = journal.write_snapshot(dir)?;
+        let path = log_path(&Journal::path_for(dir, &journal.dest_dir));
+        // A fresh file replaces whatever was there: never written through a
+        // planted link (`create_new`), then renamed into place.
+        let mut header = serde_json::to_vec(&LogHeader { log_id: id }).map_err(io::Error::other)?;
+        header.push(b'\n');
+        write_atomic(&path, &header)?;
+        let log = fs::OpenOptions::new().append(true).open(&path)?;
+        Ok((log, header.len() as u64, snapshot_bytes))
+    }
+
+    /// Records the current state of entry `index`, flushed to disk before
+    /// returning. Compacts the journal once the log is as large as the
+    /// snapshot.
+    pub fn record(&mut self, journal: &mut Journal, index: usize) -> io::Result<()> {
+        if self.log_bytes > self.snapshot_bytes.max(64 * 1024) {
+            return self.snapshot(journal);
+        }
+        let Some(e) = journal.entries.get(index) else {
+            return Ok(());
+        };
+        let Some(log) = self.log.as_mut() else {
+            return self.snapshot(journal);
+        };
+        let mut line = serde_json::to_vec(e).map_err(io::Error::other)?;
+        line.push(b'\n');
+        log.write_all(&line)?;
+        log.sync_data()?;
+        self.log_bytes += line.len() as u64;
+        Ok(())
+    }
+
+    /// Writes the whole journal as a new snapshot and starts a new log.
+    pub fn snapshot(&mut self, journal: &mut Journal) -> io::Result<()> {
+        // Closed first: Windows may refuse to replace an open file.
+        self.log = None;
+        let (log, log_bytes, snapshot_bytes) = Self::start(&self.dir, journal)?;
+        self.log = Some(log);
+        self.log_bytes = log_bytes;
+        self.snapshot_bytes = snapshot_bytes;
+        Ok(())
     }
 }
 

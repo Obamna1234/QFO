@@ -3,7 +3,7 @@
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { api, type Conflict, type OrderMethod, type PlanSummary, type TransferRequest } from "../lib/api";
-  import { bytes, clock, eta, plural, splitPrefix } from "../lib/format";
+  import { bytes, clock, eta, plural, splitPrefix, transferSeconds } from "../lib/format";
   import { volumeIcon } from "../lib/devices";
 
   let { onClose }: { onClose: () => void } = $props();
@@ -150,8 +150,8 @@
   const estimate = $derived.by(() => {
     if (!plan) return "";
     const removable = plan.destination.volume_kind === "removable";
-    const rate = removable ? 25e6 : 120e6;
-    return `${eta(plan.total_bytes / rate)} ${removable ? "over USB" : "on this computer"}`;
+    const secs = transferSeconds(plan.total_bytes, plan.tracks, removable, verify);
+    return `${eta(secs)} ${removable ? "over USB" : "on this computer"}`;
   });
 </script>
 

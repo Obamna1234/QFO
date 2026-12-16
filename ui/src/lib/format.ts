@@ -45,6 +45,19 @@ export function eta(seconds: number): string {
   return `About ${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
+/**
+ * Rough seconds a transfer takes: writing, reading back (with Verify), and a
+ * fixed cost per file (creating, flushing, renaming, the journal), which
+ * dominates for many small files: 100,000 tiny files are minutes, not
+ * seconds, over USB (finding Q2).
+ */
+export function transferSeconds(totalBytes: number, files: number, removable: boolean, verify: boolean): number {
+  const write = removable ? 25e6 : 120e6;
+  const read = removable ? 35e6 : 400e6;
+  const perFile = removable ? 0.03 : 0.002;
+  return totalBytes / write + (verify ? totalBytes / read : 0) + files * perFile;
+}
+
 /** "1 · 01" for disc 1 track 1; "— · 07" without a disc; "" without both. */
 export function discTrack(disc: number | null, track: number | null): string {
   if (disc == null && track == null) return "";

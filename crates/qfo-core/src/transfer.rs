@@ -18,12 +18,13 @@ use crate::destfs::{DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
 use crate::fsinfo::FsKind;
-use crate::journal::{EntryStatus, Journal, JournalLock};
+use crate::journal::{EntryStatus, Journal, JournalLock, JournalLog};
 use crate::manifest::{Manifest, ManifestEntry};
 use crate::naming::{fold_key, with_counter, NameSet};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
 use crate::srcfile::{open_source, SourceError};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -221,6 +222,13 @@ fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoErr
     QfoError::new(code, msg)
 }
 
+fn journal_save_error(e: io::Error) -> QfoError {
+    QfoError::new(
+        ErrorCode::E113,
+        format!("cannot save the resume journal: {e}"),
+    )
+}
+
 fn source_open_error(e: SourceError, what: &str) -> QfoError {
     match e {
         SourceError::Io(e) => source_error(&e, what),
@@ -278,6 +286,7 @@ impl TransferEngine {
             opts,
             control,
             sink,
+            log: RefCell::new(None),
         }
         .go();
         if let Err(e) = &result {
@@ -296,16 +305,31 @@ struct Run<'a> {
     opts: &'a TransferOptions,
     control: &'a TransferControl,
     sink: &'a dyn EventSink,
+    log: RefCell<Option<JournalLog>>,
 }
 
 impl Run<'_> {
-    fn save(&self, journal: &Journal) -> Result<(), QfoError> {
-        journal.save(&self.opts.journal_dir).map_err(|e| {
-            QfoError::new(
-                ErrorCode::E113,
-                format!("cannot save the resume journal: {e}"),
-            )
-        })
+    /// Saves the whole journal (a new snapshot; the first call starts the
+    /// journal's log).
+    fn save(&self, journal: &mut Journal) -> Result<(), QfoError> {
+        let mut log = self.log.borrow_mut();
+        let res = match log.as_mut() {
+            Some(l) => l.snapshot(journal),
+            None => JournalLog::create(&self.opts.journal_dir, journal).map(|l| {
+                *log = Some(l);
+            }),
+        };
+        res.map_err(journal_save_error)
+    }
+
+    /// Records a change of entry `i` (one line appended to the log).
+    fn record(&self, journal: &mut Journal, i: usize) -> Result<(), QfoError> {
+        let mut log = self.log.borrow_mut();
+        if let Some(l) = log.as_mut() {
+            return l.record(journal, i).map_err(journal_save_error);
+        }
+        drop(log);
+        self.save(journal)
     }
 
     /// Loads a matching unfinished journal, or starts a new one. Leftover
@@ -324,6 +348,11 @@ impl Run<'_> {
                 let mut bak = path.clone().into_os_string();
                 bak.push(".bak");
                 let bak = PathBuf::from(bak);
+                // Its log goes with it, beside the backup.
+                let _ = std::fs::rename(
+                    crate::journal::log_path(&path),
+                    crate::journal::log_path(&bak),
+                );
                 let backup = std::fs::rename(&path, &bak)
                     .ok()
                     .and_then(|_| bak.file_name())
@@ -521,13 +550,23 @@ impl Run<'_> {
                 ));
             }
         }
-        self.save(&journal)?;
+        self.save(&mut journal)?;
         self.sink.emit(Event::TransferStarted {
             files: plan.files.len(),
             total_bytes: plan.total_bytes,
             resume_from: start,
         });
 
+        // Earlier QFO files by folded name, looked up once per file.
+        let earlier: HashMap<String, ManifestEntry> = if self.opts.replace_earlier {
+            manifest
+                .by_name()
+                .into_iter()
+                .map(|(k, e)| (k, e.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut planned = NameSet::new();
         for f in &plan.files {
             planned.insert(&f.dest_name);
@@ -546,7 +585,7 @@ impl Run<'_> {
                 continue;
             }
             if !self.control.wait_while_paused(self.sink) {
-                self.save(&journal)?;
+                self.save(&mut journal)?;
                 return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled").at(i));
             }
             let times = plan.method.sets_times().then(|| {
@@ -560,7 +599,7 @@ impl Run<'_> {
             match self.copy_one(
                 i,
                 &mut journal,
-                &manifest,
+                &earlier,
                 &planned,
                 times,
                 &mut buf,
@@ -583,7 +622,7 @@ impl Run<'_> {
                             journal.entries[i].status = EntryStatus::Pending;
                         }
                     }
-                    self.save(&journal)?;
+                    self.record(&mut journal, i)?;
                     return Err(e);
                 }
             }
@@ -623,7 +662,7 @@ impl Run<'_> {
             None => None,
         };
         journal.completed = true;
-        self.save(&journal)?;
+        self.save(&mut journal)?;
 
         // Every new file is in place and verified: now, and only now, the
         // earlier set may go. Then the manifest records the new set.
@@ -684,7 +723,7 @@ impl Run<'_> {
         &self,
         i: usize,
         journal: &mut Journal,
-        manifest: &Manifest,
+        manifest: &HashMap<String, ManifestEntry>,
         planned: &NameSet,
         times: Option<Times>,
         buf: &mut [u8],
@@ -752,7 +791,7 @@ impl Run<'_> {
                     e.part_id = None;
                     e.hash = Some(src_hash.to_hex().to_string());
                     e.read_back = Some(read_back);
-                    self.save(journal)?;
+                    self.record(journal, i)?;
                     self.sink.emit(Event::FileDone {
                         index: i,
                         name: prev,
@@ -788,7 +827,7 @@ impl Run<'_> {
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Skipped;
                     e.final_name = Some(name.clone());
-                    self.save(journal)?;
+                    self.record(journal, i)?;
                     self.sink.emit(Event::FileSkipped {
                         index: i,
                         name,
@@ -836,7 +875,7 @@ impl Run<'_> {
             e.part_id = None;
             e.final_name = Some(name.clone());
         }
-        self.save(journal)?;
+        self.record(journal, i)?;
         self.sink.emit(Event::FileStarted {
             index: i,
             name: name.clone(),
@@ -862,7 +901,7 @@ impl Run<'_> {
         // Record which file is ours before writing anything into it.
         if let Ok((id, _)) = self.fs.file_info(&part) {
             journal.entries[i].part_id = Some(id);
-            self.save(journal)?;
+            self.record(journal, i)?;
         }
         let mut hasher = blake3::Hasher::new();
         let mut copied: u64 = 0;
@@ -947,7 +986,7 @@ impl Run<'_> {
         e.hash = Some(hash.to_hex().to_string());
         e.size = copied;
         e.read_back = read_back;
-        self.save(journal)?;
+        self.record(journal, i)?;
         self.sink.emit(Event::FileDone {
             index: i,
             name,
@@ -975,15 +1014,16 @@ impl Run<'_> {
     /// Whether `name` in the destination is a file an earlier QFO transfer
     /// wrote, unchanged since (same BLAKE3 as recorded), and the user asked
     /// to replace the earlier set.
-    fn replaceable_earlier(&self, name: &str, manifest: &Manifest, buf: &mut [u8]) -> bool {
+    fn replaceable_earlier(
+        &self,
+        name: &str,
+        manifest: &HashMap<String, ManifestEntry>,
+        buf: &mut [u8],
+    ) -> bool {
         if !self.opts.replace_earlier || !self.opts.verify {
             return false;
         }
-        let Some(entry) = manifest
-            .by_name()
-            .get(&fold_key(name))
-            .map(|e| (*e).clone())
-        else {
+        let Some(entry) = manifest.get(&fold_key(name)).cloned() else {
             return false;
         };
         matches!(
@@ -1038,22 +1078,24 @@ impl Run<'_> {
             current.insert(fold_key(name));
         }
         let mut removed = Vec::new();
+        let mut forget = Vec::new();
         for entry in manifest.files.clone() {
             if self.control.is_cancelled() {
                 break;
             }
-            if current.contains(&fold_key(&entry.name)) {
+            let key = fold_key(&entry.name);
+            if current.contains(&key) {
                 continue;
             }
             let path = dest.join(&entry.name);
             if !self.fs.exists(&path).unwrap_or(true) {
-                manifest.forget(&entry.name);
+                forget.push(key);
                 continue;
             }
             match self.earlier_unchanged(&entry, &path, buf) {
                 Ok(true) => {
                     if self.fs.remove_file(&path).is_ok() {
-                        manifest.forget(&entry.name);
+                        forget.push(key);
                         self.sink.emit(Event::EarlierFileRemoved {
                             name: entry.name.clone(),
                         });
@@ -1061,10 +1103,11 @@ impl Run<'_> {
                     }
                 }
                 // Changed since QFO wrote it: not QFO's any more.
-                Ok(false) => manifest.forget(&entry.name),
+                Ok(false) => forget.push(key),
                 Err(_) => {}
             }
         }
+        manifest.forget_all(forget);
         if !removed.is_empty() {
             let _ = self.fs.sync_dir(dest);
         }
