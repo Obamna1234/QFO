@@ -1,0 +1,245 @@
+# Devices: drives and phones
+
+QFO sends music to two kinds of device:
+
+- **Drives**: USB sticks, SD cards, external disks. The system mounts them as
+  folders; QFO lists them every 2 seconds (`crates/qfo-devices/src/volumes.rs`)
+  and copies files with renames and `fsync`.
+- **Phones and players over MTP** (Media Transfer Protocol), new in milestone 4.
+  Android phones in "File transfer" mode are the main case. They are not
+  folders on the computer. QFO talks to them itself
+  (`crates/qfo-devices/src/phone/`).
+
+> **Tested only against a simulated phone.** No real phone was connected while
+> milestone 4 was built. Everything below about how phones behave comes from the
+> MTP specification and Android's MTP code, and the code was tested against
+> `MockPhone`, an in-memory phone that can fail on purpose (see "What was tested").
+> The checklist at the end is the first test on a real phone.
+
+## How QFO reaches a phone
+
+| System  | How                                                   | Extra software |
+|---------|-------------------------------------------------------|----------------|
+| Windows | Windows Portable Devices (WPD), the API Explorer uses | none           |
+| macOS   | QFO's own small MTP client over USB (`nusb`)          | none           |
+| Linux   | QFO's own small MTP client over USB (`nusb`)          | none (see udev rules) |
+
+All three sit behind one trait, `PhoneBackend`: list devices, show storages with
+free and total space, list a folder, create a folder, send a file in pieces (with
+progress and cancel), read a file back in pieces, delete a file and set a file's
+date. `PhoneFs` sits on top of that and makes a phone something the transfer
+engine can read from and write to.
+
+### Why QFO has its own MTP client on macOS and Linux (not libmtp)
+
+The plan allowed either libmtp or a small MTP/PTP client of our own over `nusb`.
+QFO uses its own client:
+
+- **Licence.** libmtp is LGPL-2.1. `deny.toml` does not allow LGPL, and adding
+  it would loosen an allow-list. CLAUDE.md says that needs the owner's approval.
+- **No C, no system package.** libmtp needs libusb and a system package on
+  every OS, or a bundled copy built in CI. `nusb` is pure Rust (MIT/Apache) and
+  reads the USB device list from sysfs (Linux) or IOKit (macOS).
+- **Small and auditable.** QFO uses about a dozen MTP operations. The client
+  (`phone/ptp.rs` and `phone/usb.rs`) is about 1,800 lines of blocking Rust,
+  tests included, with no `unsafe`. Every length and count a
+  phone sends is checked before anything is allocated. The parsers
+  (`phone/ptp.rs`) have unit tests for truncated and oversized input and a
+  cargo-fuzz target (`fuzz/fuzz_targets/mtp_dataset.rs`).
+- The Rust options were weaker: the `libmtp-rs` wrappers are old, and the
+  pure-Rust `mtp-rs` crate is large (about 38,000 lines, async), changes
+  quickly and uses `unsafe` in many places.
+
+**No network.** `nusb` can watch for hot-plug events, but on Linux that opens
+a netlink socket. QFO doesn't use it. It reads the USB device list every 2
+seconds instead. The privacy guard (`crates/qfo-core/tests/privacy_guard.rs`)
+fails the build if QFO's own code uses nusb's watcher, `nusb::hotplug`,
+`libc::socket` or `AF_NETLINK`. The existing ban on `std::net` and other
+socket types still applies.
+
+## What the user sees
+
+Each phone appears in the Devices sidebar with a phone icon, for example
+"Galaxy S24 · Phone (MTP) · 31.2 GB free". A ready phone has two actions:
+
+- **Add music** opens QFO's own phone browser. Pick folders or tracks, or add
+  the folder you are in. Tracks keep the queue's usual sorting and tags.
+- **Send here** opens the same browser as a folder picker, with **New folder**.
+  The music goes into the folder you are in.
+
+The system's file dialogs can't open a phone, so QFO lists its contents
+itself. The interface only gets opaque tokens for the folders and files the
+backend listed, and it sends only those tokens back. A phone path never comes
+from the webview. The backend grants exactly what the user picked
+(`src-tauri/src/grants.rs`).
+
+When a phone can't be used, the sidebar says why, how to fix it, and shows the
+error code:
+
+| State | Code | Message (fix) |
+|---|---|---|
+| Locked / not in File transfer | QFO-E121 | "The phone is locked or not set to File transfer." (Unlock the phone, pull down its notifications, tap the USB notification and choose "File transfer".) |
+| Busy, Linux | QFO-E120 | "Another program is using the phone." (Close the file manager window showing it, or unmount it, then try again.) |
+| Busy, macOS | QFO-E120 | "Another program is using the phone (Android File Transfer, Smart Switch or Image Capture)." (Quit them, then try again.) |
+| No access | QFO-E107 | "QFO is not allowed to open the phone." (Linux: needs the MTP udev rules, see below.) |
+| iPhone / iPad | QFO-E123 | "iPhone isn't supported." (iPhones and iPads do not let other programs copy music onto them over USB: only Apple's Music app or Finder can.) |
+| Other | QFO-E199 | "The phone did not answer." (Unplug it and plug it in again.) |
+
+QFO recognises an iPhone or iPad cheaply: Apple's USB vendor id plus a
+still-image interface. It does not try to talk to it.
+
+## Per-OS behaviour
+
+### Windows
+
+- WPD is a COM API. One worker thread owns all WPD objects, and the rest of
+  QFO sends it jobs.
+- The phone can stay open in Explorer at the same time. WPD shares it.
+- QFO lists WPD devices every 2 seconds. Devices whose protocol isn't MTP are
+  skipped, because USB drives also show up in WPD as "MSC". Apple devices are
+  listed as not supported.
+- A file is created with its name, size and modification date in one call
+  (`CreateObjectWithPropertiesAndData`). Abandoning the file calls `Revert`, so
+  WPD drops it.
+- **Compile-checked only.** The Windows code is checked with
+  `cargo clippy --target x86_64-pc-windows-gnu` and has never run.
+
+### macOS
+
+- QFO claims the phone's MTP interface while it is plugged in. If Android File
+  Transfer, Samsung Smart Switch or Image Capture holds it first, QFO shows
+  "busy" and tries again every few seconds.
+- On Apple-silicon Macs, macOS may ask "Allow accessory to connect?" the first
+  time. The user must allow it.
+- **Compile-checked only** (`cargo clippy --target x86_64-apple-darwin`).
+
+### Linux
+
+- GNOME (gvfs-mtp) and KDE (kio-mtp) open a phone as soon as it is plugged in.
+  QFO then shows QFO-E120: "Another program is using the phone. Close the file
+  manager window showing it, or unmount it, then try again." On GNOME, the
+  phone can be ejected in Files; on KDE, closing Dolphin's phone view is usually
+  enough.
+- **udev rules.** Normal users can only open a USB device if a udev rule allows
+  it. Most desktops already install one for phones (libmtp's
+  `69-libmtp.rules`, pulled in by gvfs or KDE, which tags phones with
+  `uaccess`). Without it, QFO shows QFO-E107 ("not allowed to open the phone").
+  **Owner decision for packaging:** ship a small udev rule with the .deb/.rpm,
+  or rely on the desktop's.
+- Built and tested here against `MockPhone` only. The real USB path has not
+  been run.
+
+### While QFO is running (macOS and Linux)
+
+QFO opens an MTP session when it first sees a phone and keeps it open while the
+phone stays plugged in, so a file manager can't open the phone at the same time
+(MTP lets only one program hold a session). Closing QFO releases it. **Owner
+decision:** keep this, or open the phone only while the browser is open or a
+transfer runs. The second option needs more work and means slower first
+listings.
+
+## How a transfer to a phone works
+
+The same engine and checks as for drives (`crates/qfo-core/src/transfer.rs`,
+"Phones" section), with these differences:
+
+- **One file at a time, in order, written in place.** MTP can't reliably rename
+  a file, so QFO doesn't write `*.part` files on a phone. It checks space,
+  names and conflicts before starting, then writes each file under its final
+  name. A file that fails or is cancelled part way is deleted. A partial file
+  left by a pulled cable is found and replaced on resume, because the journal
+  marks it as in progress.
+- **Verify.** Each file is read back from the phone and its BLAKE3 hash is
+  compared. The order check reads the folder again at the end.
+- **Resume.** The journal is keyed by the phone's device key and storage id.
+  The device key is a BLAKE3 hash of maker, model and serial number. The raw
+  serial number is never stored, logged or sent to the interface. Phones
+  renumber their objects on every connection, so QFO finds files by name, not
+  by id.
+- **Numbered names** work as on a drive.
+- **Ordered dates.** QFO sends each file's modification date together with the
+  file. Android's MTP server applies it. After each file QFO reads the date
+  back. If the phone kept another date, QFO says so once (QFO-E122) and spaces
+  the files 2 seconds apart instead, so the order the files arrived in
+  (Android's "date added", in whole seconds) still follows the queue. Even
+  when dates are kept, files on a phone are written at least 1 second apart
+  for the same reason. If the
+  phone can't keep dates at all, the plan says so before starting: "ordered
+  dates only" is refused (error), and "Both" warns.
+- **Default method for phones: Both** (numbered names and ordered dates).
+- Phone sources work the same in reverse: phone to USB stick, phone to this
+  computer. A track added from a phone is refused if the file on the phone
+  changed (size or date) since it was added.
+
+## Player ordering: what to check on a real phone
+
+These behaviours could not be checked without a phone:
+
+1. **Samsung Music, Folders view.** Does it sort by file name, by track number
+   tag, or by date? With "Both", the numbered names should win either way.
+2. **Samsung Music, Tracks view, sorted by "Date added".** Android's media index
+   records "date added" in seconds, when the file arrives. QFO waits at least
+   1 second between files on a phone so this order matches the queue.
+3. **My Files (Samsung) and Files by Google.** Sorted by name, should match.
+   Sorted by date modified, should match if the phone kept the dates QFO sent
+   (QFO reads them back and tells you if not).
+4. **Playlist.** Does Samsung Music pick up the `.m3u8` file QFO writes next
+   to the tracks?
+
+## What was tested
+
+- `MockPhone` end-to-end (`crates/qfo-devices/tests/phone_e2e.rs`): each method
+  to a phone; a phone that ignores dates (the notice and the 1-second pacing);
+  one that claims to keep dates but doesn't; unplugged mid-file then resume;
+  storage full; corrupt readback detected; cancel mid-file leaves nothing;
+  conflicts on a phone; scan from a phone and copy to the computer; a phone
+  file changed after adding is refused; hostile names from a phone (`..`,
+  slashes, `C:\`, markup) made safe; busy or unplugged phones.
+- App level (`src-tauri/src/app_tests.rs`): computer to phone and back, the
+  phone browser with tokens only (unknown or another phone's tokens refused,
+  hostile folder names refused), a locked phone, and restart and resume to a
+  phone.
+- Parsers: unit tests and the `mtp_dataset` fuzz target (5 million runs
+  without a crash before the commit).
+- Privacy guard: phone and USB code can't open sockets.
+- **Not run on any real device:** the USB client (macOS/Linux) and WPD
+  (Windows). Both only compile cleanly.
+
+## 10-minute check with a Samsung Galaxy
+
+Needs: the phone, its USB cable, QFO built from this branch, and 20 tracks from
+one album with track numbers in their tags.
+
+1. **Plug in** the phone and unlock it. QFO's sidebar should show it within
+   2–4 seconds as "Galaxy … · Phone (MTP) · … free". If it says "locked or not
+   set to File transfer", pull down the notifications, tap the USB notification
+   and choose **File transfer**. The entry should become ready within a few
+   seconds.
+   - Linux: if it says "Another program is using the phone", eject the phone in
+     the file manager and wait 4 seconds.
+   - macOS: quit Android File Transfer or Smart Switch if they open.
+2. **Browse.** Click **Add music** on the phone. Check that you can open
+   Music, go back with the path at the top, and that only music and folders
+   are listed. Cancel.
+3. **Numbered names.** Add the 20 tracks from the computer. Arrange them in a
+   non-alphabetical order (for example, reverse). Click **Send here** on the
+   phone, open Music, create a folder **QFO Test 1**, choose **Send here**,
+   then **Transfer** with **Numbered file names**. Wait for "verified".
+4. **Ordered dates.** Same tracks and order, new folder **QFO Test 2**, method
+   **Keep names, copy in order**. Note whether QFO showed a QFO-E122 notice.
+5. **Both.** New folder **QFO Test 3**, method **Both** (the default).
+6. **Resume.** New folder **QFO Test 4**, start a transfer, unplug the cable
+   halfway, plug it back in, unlock, choose File transfer, then **Resume**.
+   It should finish without duplicates or leftover partial files.
+7. **Check on the phone:**
+   - **Samsung Music → Folders** → each QFO Test folder: is the order the one
+     you arranged? Also check Tracks sorted by date added.
+   - **My Files → Internal storage → Music → QFO Test 1–4**: sort by name, then
+     by date modified. Is the order right?
+   - Is the playlist (`QFO Test 3.m3u8`) shown in Samsung Music's playlists?
+8. **Back to the computer.** Add the tracks from **QFO Test 3** with
+   **Add music**, send them to a folder on the computer, check they verify.
+9. **Report:** OS, phone model and Android version; for each folder, whether
+   Samsung Music and My Files show the right order; any QFO-E codes shown; and
+   screenshots of anything odd. Error codes and messages never contain the
+   phone's serial number.
