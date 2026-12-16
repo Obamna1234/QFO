@@ -244,7 +244,9 @@ fn root_of(parts: &Parts) -> (Root, usize) {
 /// with at least one letter, or `qfo-part`).
 fn split_ext(name: &str) -> (&str, Option<&str>) {
     if let Some(stem) = name.strip_suffix(".qfo-part") {
-        return (stem, Some("qfo-part"));
+        if !stem.is_empty() {
+            return (stem, Some("qfo-part"));
+        }
     }
     match name.rfind('.') {
         Some(i) if i > 0 => {
