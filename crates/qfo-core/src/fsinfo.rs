@@ -7,7 +7,8 @@
 //!
 //! Like the other platform modules (`srcfile`, `destfs`), it uses `unsafe`
 //! only for the calls above through `libc` / `windows-sys`, each with a
-//! fixed-size, zero-initialised output buffer.
+//! fixed-size, zero-initialised output buffer (and `gethostname` for
+//! [`host_name`]).
 
 use crate::naming::NameLimit;
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,32 @@ pub fn detect(path: &Path) -> io::Result<FsInfo> {
 /// Free bytes for the current user on the file system holding `path`.
 pub fn free_bytes(path: &Path) -> io::Result<u64> {
     platform::free_bytes(path)
+}
+
+/// This computer's name (to hide it in the troubleshooting log), if known.
+/// Read locally: `gethostname` on Linux and macOS, `COMPUTERNAME` on
+/// Windows.
+pub fn host_name() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is a valid, writable buffer of the length passed;
+        // the call writes at most that many bytes and nothing else.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
 }
 
 /// Whether `path` names something on this computer. On Windows, network
@@ -296,13 +323,16 @@ impl Places {
 
     /// Refuses a path on a network drive or share with [`ErrorCode::E118`],
     /// naming `what` ("the destination", "this file", ...).
-    pub fn check(&self, path: &Path, what: &str) -> Result<(), crate::error::QfoError> {
+    pub fn check(&self, path: &Path, what: &'static str) -> Result<(), crate::error::QfoError> {
         if self.is_network(path) {
             return Err(crate::error::QfoError::new(
                 crate::error::ErrorCode::E118,
-                format!(
-                    "{what} '{}' is on a network drive or share; QFO works only with drives on this computer",
-                    path.display()
+                crate::error::Msg::new()
+                    .t(what)
+                    .t(" '")
+                    .folder_path(path)
+                    .t(
+                    "' is on a network drive or share; QFO works only with drives on this computer",
                 ),
             ));
         }
@@ -617,6 +647,13 @@ mod local_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn host_name_is_read_locally() {
+        let h = host_name().expect("a host name");
+        assert!(!h.is_empty() && !h.contains('\0'));
+    }
 
     /// A canonical Windows path (`\\?\C:\...`) is compared with mount
     /// points and drive roots written without the prefix.

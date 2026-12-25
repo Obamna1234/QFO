@@ -119,6 +119,19 @@ impl std::fmt::Display for SourceError {
 }
 
 impl SourceError {
+    /// The error as a typed message (system text only for I/O errors).
+    pub fn message(&self) -> crate::error::Msg {
+        use crate::error::Msg;
+        match self {
+            SourceError::Io(e) => Msg::new().io(e),
+            SourceError::Link => "the source is now a link".into(),
+            SourceError::NotRegular => "the source is not a regular file".into(),
+            SourceError::Replaced => {
+                "the source was replaced by a different file after it was added".into()
+            }
+        }
+    }
+
     /// What the user can do about it, for errors where the error code's
     /// general fix ("reconnect the drive ...") does not fit.
     pub fn fix(&self) -> Option<&'static str> {

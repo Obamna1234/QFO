@@ -4,6 +4,7 @@
 //! and the destination, checks every path against the grants, and turns
 //! core results into the data the interface shows.
 
+use crate::activity;
 use crate::dto::*;
 use crate::grants::Grants;
 use qfo_core::destfs::{DestFs, StdFs};
@@ -53,6 +54,8 @@ pub const EV_TRANSFER_END: &str = "qfo://transfer-end";
 pub const EV_DROP: &str = "qfo://drop";
 /// The user asked to close QFO while a transfer runs.
 pub const EV_CLOSE_REQUESTED: &str = "qfo://close-requested";
+/// The activity log changed.
+pub const EV_LOG: &str = "qfo://log";
 /// Adding from a phone: how many tracks were found so far.
 pub const EV_PHONE_ADD: &str = "qfo://phone-add";
 
@@ -205,6 +208,8 @@ pub struct App {
     /// or one unplugged and plugged in again (perhaps another device
     /// claiming its name), is asked about again before a transfer (S-L3).
     phone_dest_confirmed: AtomicBool,
+    /// The activity log (in memory only; scrubbed before it is shown).
+    log: Arc<qfo_log::Log>,
 }
 
 /// Where a transfer reads from and writes to.
@@ -328,7 +333,123 @@ impl App {
             phone_adding: Mutex::new(None),
             confirm: Arc::new(|_| false),
             phone_dest_confirmed: AtomicBool::new(false),
+            log: Arc::new(qfo_log::Log::new(qfo_log::ScrubContext::from_env())),
         }
+    }
+
+    /// Writes to `log` instead of a log of its own.
+    pub fn with_log(mut self, log: Arc<qfo_log::Log>) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// The activity log.
+    pub fn log(&self) -> &Arc<qfo_log::Log> {
+        &self.log
+    }
+
+    /// Records an error the interface is about to show.
+    pub fn note_error(&self, e: &CmdError) {
+        self.log.record(activity::error_entry(e));
+    }
+
+    // ------------------------------------------------------- activity log
+
+    /// The scrubbed log entries from `since` on.
+    pub fn log_view(&self, since: u64, include_names: bool) -> qfo_log::LogView {
+        self.log.view(since, include_names)
+    }
+
+    fn export_options(
+        include_names: bool,
+        severities: &[qfo_log::Severity],
+    ) -> qfo_log::ExportOptions {
+        let mut o = qfo_log::ExportOptions {
+            include_names,
+            severities: [false; 4],
+        };
+        for s in severities {
+            o.severities[s.index()] = true;
+        }
+        o
+    }
+
+    /// Exactly the text Copy log will put on the clipboard.
+    pub fn log_preview(
+        &self,
+        include_names: bool,
+        severities: &[qfo_log::Severity],
+    ) -> qfo_log::Preview {
+        self.log
+            .preview(Self::export_options(include_names, severities))
+    }
+
+    /// The text of preview `id`, for the clipboard: only if the preview
+    /// was made with `include_names` (what the switch shows), once, and
+    /// not within a second of the last copy (findings R6, P-L4).
+    pub fn log_copy_text(&self, id: u64, include_names: bool) -> Result<String, CmdError> {
+        use qfo_log::CopyRefused;
+        self.log
+            .preview_text(id, include_names)
+            .map_err(|why| match why {
+                CopyRefused::Stale => CmdError::new(
+                    "QFO-E199",
+                    "the log changed since the preview was shown, or it was already copied",
+                    "Press Copy log again to see the new preview.",
+                ),
+                CopyRefused::NamesChanged => CmdError::new(
+                    "QFO-E199",
+                    "\"Include full file names\" changed since the preview was shown",
+                    "Look at the new preview, then press Copy to clipboard again.",
+                ),
+                CopyRefused::TooSoon => CmdError::new(
+                    "QFO-E199",
+                    "the log was copied a moment ago",
+                    "Wait a second, then press Copy to clipboard again.",
+                ),
+            })
+    }
+
+    /// Writes the scrubbed log to a file the user chose in a save dialog.
+    pub fn log_save(
+        &self,
+        path: &Path,
+        include_names: bool,
+        severities: &[qfo_log::Severity],
+    ) -> Result<SavedLog, CmdError> {
+        let e = self
+            .log
+            .export(Self::export_options(include_names, severities));
+        std::fs::write(path, e.text.as_bytes()).map_err(|err| {
+            CmdError::new(
+                "QFO-E107",
+                qfo_core::Msg::new().t("cannot save the log: ").io(&err),
+                "Choose another folder, one you can write to.",
+            )
+        })?;
+        self.log.record(
+            qfo_log::Entry::info()
+                .t("Log saved to a file (")
+                .n(e.lines)
+                .t(" lines, scrubbed)"),
+        );
+        Ok(SavedLog {
+            lines: e.lines,
+            bytes: e.bytes,
+        })
+    }
+
+    pub fn log_clear(&self) {
+        self.log.clear();
+    }
+
+    pub fn log_set_debug(&self, on: bool) {
+        self.log.set_debug(on);
+        self.log.record(qfo_log::Entry::info().t(if on {
+            "Debug logging on"
+        } else {
+            "Debug logging off"
+        }));
     }
 
     /// Uses `confirm` to ask the user before a phone is used.
@@ -474,7 +595,11 @@ impl App {
             by: key.into(),
             ignore_the,
         });
-        Self::state_of(&inner)
+        let state = Self::state_of(&inner);
+        drop(inner);
+        self.log
+            .record(activity::sort_entry(key, ignore_the, state.order.len()));
+        state
     }
 
     pub fn search(&self, query: &str) -> Vec<u64> {
@@ -515,7 +640,11 @@ impl App {
             places: Some(places),
             ..ScanOptions::default()
         };
-        let report = scan(paths, &opts, &qfo_core::events::NullSink);
+        let sink = activity::ScanLog {
+            log: &self.log,
+            issues: Default::default(),
+        };
+        let report = scan(paths, &opts, &sink);
         let mut inner = self.lock();
         let added = report.files.len();
         let skipped = report.issue_count();
@@ -523,6 +652,9 @@ impl App {
             .queue
             .push(report.files.into_iter().map(NewTrack::from).collect());
         let state = Self::state_of(&inner);
+        drop(inner);
+        self.log
+            .record(activity::added_entry(paths, added, skipped));
         Ok(AddResult {
             state,
             added,
@@ -545,7 +677,10 @@ impl App {
                 );
                 self.emit_volumes();
             }
-            Err(e) => (self.emit)(EV_DROP, serde_json::json!({ "state": "error", "error": e })),
+            Err(e) => {
+                self.note_error(&e);
+                (self.emit)(EV_DROP, serde_json::json!({ "state": "error", "error": e }))
+            }
         }
     }
 
@@ -558,7 +693,7 @@ impl App {
         inner.queue.save(path).map_err(|e| {
             CmdError::new(
                 "QFO-E199",
-                format!("cannot save the queue: {e}"),
+                qfo_core::Msg::new().t("cannot save the queue: ").io(&e),
                 ErrorCode::E199.suggested_fix(),
             )
         })?;
@@ -604,7 +739,7 @@ impl App {
         let err = |e: std::io::Error| {
             CmdError::new(
                 "QFO-E199",
-                format!("cannot save the session: {e}"),
+                qfo_core::Msg::new().t("cannot save the session: ").io(&e),
                 ErrorCode::E199.suggested_fix(),
             )
         };
@@ -718,7 +853,13 @@ impl App {
     // ------------------------------------------------------- volumes
 
     pub fn set_volumes(&self, volumes: Vec<Volume>) {
-        self.lock().volumes = volumes;
+        let mut inner = self.lock();
+        let changes = activity::volume_changes(&inner.volumes, &volumes);
+        inner.volumes = volumes;
+        drop(inner);
+        for e in changes {
+            self.log.record(e);
+        }
         self.emit_volumes();
     }
 
@@ -734,8 +875,12 @@ impl App {
                 self.phone_dest_confirmed.store(false, Ordering::SeqCst);
             }
         }
+        let changes = activity::phone_changes(&inner.phones, &phones);
         inner.phones = phones;
         drop(inner);
+        for e in changes {
+            self.log.record(e);
+        }
         self.emit_volumes();
     }
 
@@ -822,6 +967,11 @@ impl App {
             inner.dest = Some(p.to_path());
             let d = destination_dto(&p.to_path(), &inner);
             drop(inner);
+            self.log.record(
+                qfo_log::Entry::info()
+                    .t("Destination: ")
+                    .folder_path(p.to_path()),
+            );
             self.emit_volumes();
             return Ok(d);
         }
@@ -834,6 +984,8 @@ impl App {
         inner.dest = Some(dir.to_path_buf());
         let d = destination_dto(dir, &inner);
         drop(inner);
+        self.log
+            .record(qfo_log::Entry::info().t("Destination: ").folder_path(dir));
         self.emit_volumes();
         Ok(d)
     }
@@ -1126,6 +1278,20 @@ impl App {
             .push(report.files.into_iter().map(NewTrack::from).collect());
         let state = Self::state_of(&inner);
         drop(inner);
+        let mut e = qfo_log::Entry::info()
+            .t("Added ")
+            .n(added)
+            .t(" files from ");
+        if let Some(first) = paths.first() {
+            e = e.folder_path(first);
+        }
+        if paths.len() > 1 {
+            e = e.t(" and ").n(paths.len() - 1).t(" more");
+        }
+        if skipped > 0 {
+            e = e.t(" (").n(skipped).t(" skipped)");
+        }
+        self.log.record(e);
         self.emit_volumes();
         Ok(AddResult {
             state,
@@ -1369,7 +1535,7 @@ impl App {
                 .map(|i| IssueDto {
                     severity: i.severity,
                     code: i.code.to_string(),
-                    message: i.message.clone(),
+                    message: i.message.to_string(),
                     fix: i.fix().to_string(),
                 })
                 .collect(),
@@ -1427,7 +1593,9 @@ impl App {
                 .unwrap_or_default();
             return Err(CmdError::new(
                 "QFO-E115",
-                format!("the destination check found problems: {first}"),
+                qfo_core::Msg::new()
+                    .t("the destination check found problems: ")
+                    .then(first),
                 ErrorCode::E115.suggested_fix(),
             ));
         }
@@ -1435,6 +1603,10 @@ impl App {
         let info = {
             let mut inner = self.lock();
             inner.last_request = Some(req);
+            if let Some(dest) = &inner.dest {
+                self.log
+                    .record(activity::transfer_start_entry(p.files.len(), dest, &req));
+            }
             let vols = inner.vols();
             StartInfo {
                 files: p
@@ -1468,7 +1640,7 @@ impl App {
             .map_err(|e| {
                 CmdError::new(
                     "QFO-E199",
-                    format!("cannot start the transfer: {e}"),
+                    qfo_core::Msg::new().t("cannot start the transfer: ").sys(e),
                     ErrorCode::E199.suggested_fix(),
                 )
             })?;
@@ -1500,8 +1672,12 @@ impl App {
         o.verify = req.verify;
         o.replace_earlier = req.replace_earlier && req.verify;
         let emit = Arc::clone(&self.emit);
+        let log = Arc::clone(&self.log);
         let last = Mutex::new(None::<Instant>);
         let sink = move |e: Event| {
+            if let Some(entry) = qfo_log::core_events::entry_for(&e) {
+                log.record(entry);
+            }
             if let Event::Progress {
                 file_bytes,
                 file_size,
@@ -1560,6 +1736,9 @@ impl App {
             },
         };
         drop(busy);
+        if let Some(e) = activity::transfer_end_entry(&end) {
+            self.log.record(e);
+        }
         (self.emit)(EV_TRANSFER_END, to_value(&end));
         // Free space changed (after the end event: listing drives can be
         // slow, and must not hold up the interface).
@@ -1705,7 +1884,10 @@ fn phone_error(e: &std::io::Error) -> CmdError {
         ),
         _ => CmdError::new(
             "QFO-E108",
-            format!("the phone did not answer as expected ({e})"),
+            qfo_core::Msg::new()
+                .t("the phone did not answer as expected (")
+                .io(e)
+                .t(")"),
             "Unplug the phone and plug it in again, then try again.",
         ),
     }

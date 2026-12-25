@@ -4,11 +4,23 @@
 //
 // URL parameters: ?scene=arrange|empty|options|progress|disconnect|removed|settings|scroll|resume|close
 //                         |phone-dest|phone-source|phone-locked|phone-options|phone-progress
+//                         |troubleshooting|copy-preview
 //                 &theme=dark|light  &rows=120 (up to 200000)
 
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import type { Destination, PhoneFolder, PlanSummary, QueueState, Row, StartInfo, Volume } from "../lib/api";
+import type {
+  Destination,
+  LogLine,
+  LogSeverity,
+  LogView,
+  PhoneFolder,
+  PlanSummary,
+  QueueState,
+  Row,
+  StartInfo,
+  Volume,
+} from "../lib/api";
 
 const params = new URLSearchParams(location.search);
 const scene = params.get("scene") ?? "arrange";
@@ -224,6 +236,115 @@ function startInfo(): StartInfo {
 
 type Args = Record<string, unknown>;
 
+// The activity log, as the backend sends it: already scrubbed.
+const FIX_E103 = "Reconnect the destination drive, then resume. Files already copied are kept.";
+const FIX_E104 = "Free up space on the destination or remove some files from the list, then resume.";
+const LOG: [string, LogSeverity, string | null, string, string | null][] = [
+  ["14:01:58", "info", null, "QFO started. Debug logging off", null],
+  ["14:01:58", "info", null, "Watching for devices", null],
+  ["14:02:11", "info", null, "Phone connected: <device-1> (MTP) <device-serial>", null],
+  ["14:02:12", "info", null, "Drive connected: <device-2> (USB drive or card, exfat, 32 GB)", null],
+  ["14:02:40", "info", null, "Added 48 files from /media/<USER>/<device-2>/Music/<folder-1> (2 skipped)", null],
+  ["14:02:52", "info", null, "Added 72 files from <HOME>/Music/<folder-2>", null],
+  ["14:03:05", "info", null, "Sorted by artist › album › disc › track (120 tracks)", null],
+  ["14:05:20", "info", null, "Destination: <phone>/Music/<folder-3>", null],
+  [
+    "14:05:22",
+    "info",
+    null,
+    "Transfer started: 120 files to <phone>/Music/<folder-3> · numbered + dates, verify on, playlist on",
+    null,
+  ],
+  ["14:05:22", "info", null, "Copying 120 files (842 MB)", null],
+  [
+    "14:05:31",
+    "warning",
+    "QFO-W211",
+    "Tags could not be read, the file name is used: <HOME>/Music/<folder-2>/<file-1>.mp3",
+    "Fix the file's tags in a tag editor to sort it by album and track.",
+  ],
+  ["14:07:48", "error", "QFO-E103", "Transfer stopped: the destination was disconnected while copying", FIX_E103],
+  ["14:07:49", "info", null, "Phone disconnected: <device-1>", null],
+  ["14:08:20", "info", null, "Phone connected: <device-1> (MTP) <device-serial>", null],
+  ["14:08:24", "info", null, "Copying 120 files (842 MB), resuming at file 48", null],
+  [
+    "14:09:57",
+    "error",
+    "QFO-E104",
+    "Transfer stopped: not enough space on the destination (needs 212 MB, 0 B free)",
+    FIX_E104,
+  ],
+  [
+    "14:09:57",
+    "warning",
+    "QFO-E122",
+    "The phone did not keep the file dates QFO set",
+    "Choose the numbered-prefix method (or Both): file names keep the order on every player.",
+  ],
+  ["14:10:04", "info", null, "Read back: 96 files checked, 96 checksums matched, order kept", null],
+];
+const NAMES: Record<string, string> = {
+  "<folder-1>": "Road Trip",
+  "<folder-2>": "Mixes",
+  "<folder-3>": "Road Trip",
+  "<file-1>.mp3": "Neon Harbour (demo).mp3",
+};
+let logLines: LogLine[] = LOG.map(([time, severity, code, text, fix], seq) => ({ seq, time, severity, code, text, fix }));
+let logGen = 0;
+let logDebug = false;
+let previewText = "";
+let previewId = 0;
+let previewNames = false;
+
+function named(text: string, on: boolean): string {
+  return on ? text.replace(/<(folder-\d|file-1>\.mp3)>?/g, (m) => NAMES[m] ?? m) : text;
+}
+
+function logView(since: number, includeNames: boolean): LogView {
+  const counts = { debug: 0, info: 0, warning: 0, error: 0 };
+  for (const l of logLines) counts[l.severity]++;
+  return {
+    generation: logGen,
+    first_seq: logLines[0]?.seq ?? 0,
+    next_seq: (logLines[logLines.length - 1]?.seq ?? -1) + 1,
+    lines: logLines.filter((l) => l.seq >= since).map((l) => ({ ...l, text: named(l.text, includeNames) })),
+    counts,
+    entries: logLines.length,
+    bytes: logLines.reduce((n, l) => n + 96 + l.text.length * 2, 0),
+    max_entries: 5000,
+    max_bytes: 2 * 1024 * 1024,
+    debug: logDebug,
+  };
+}
+
+function logPreview(includeNames: boolean, severities: LogSeverity[]) {
+  const head = [
+    "QFO log · v0.1.0 · Windows x86_64 · 2026-12-15",
+    includeNames
+      ? "Scrubbed: user names, home folders, tags, devices, serials hidden (file names included)"
+      : "Scrubbed: names, paths, tags, devices, serials hidden",
+    logDebug ? "Debug logging on" : "Debug logging off",
+    "",
+  ];
+  const body: string[] = [];
+  for (const l of logLines) {
+    if (!severities.includes(l.severity)) continue;
+    const sev = l.severity === "warning" ? "WARN" : l.severity.toUpperCase();
+    body.push(`${l.time} ${sev.padEnd(5)} ${l.code ? l.code + " " : ""}${named(l.text, includeNames)}`);
+    if (l.fix) body.push(`${" ".repeat(15)}Fix: ${l.fix}`);
+  }
+  previewText = head.concat(body).join("\n") + "\n";
+  previewNames = includeNames;
+  return {
+    id: ++previewId,
+    text: previewText,
+    lines: head.length + body.length,
+    bytes: new TextEncoder().encode(previewText).length,
+    hidden: (previewText.match(/<[a-zA-Z][\w*-]*>/g) ?? []).length,
+    severities,
+  };
+}
+
 // ?scene=resume starts empty, as QFO does, and restores the last session.
 let restored = scene !== "resume";
 
@@ -337,6 +458,25 @@ function handle(cmd: string, a: Args): unknown {
       return null;
     case "verify_transfer":
       return { ok: true, checked: order.length, hashes_matched: order.length, problems: 0 };
+    case "log_view":
+      return logView(a.since as number, a.includeNames as boolean);
+    case "log_preview":
+      return logPreview(a.includeNames as boolean, a.severities as LogSeverity[]);
+    case "copy_log":
+      // Like the backend: only the latest preview, as the switch shows it.
+      if (a.previewId !== previewId || a.includeNames !== previewNames)
+        throw { code: "QFO-E199", message: "the log changed since the preview was shown", fix: "" };
+      return { lines: previewText.split("\n").length - 1, bytes: previewText.length };
+    case "save_log":
+      // The mock never touches the clipboard or the disk.
+      return { lines: previewText.split("\n").length - 1, bytes: previewText.length };
+    case "log_clear":
+      logLines = [];
+      logGen++;
+      return null;
+    case "log_set_debug":
+      logDebug = a.on as boolean;
+      return null;
   }
   throw new Error(`mock: unknown command ${cmd}`);
 }
@@ -409,6 +549,16 @@ async function playScene() {
     checks[0].click();
     checks[1].click();
     checks[3].click();
+    return;
+  }
+  if (scene === "troubleshooting" || scene === "copy-preview") {
+    (await byText("Settings")).click();
+    (await byText("Troubleshooting")).click();
+    await until(() => document.querySelector(".entries .entry"));
+    if (scene === "copy-preview") {
+      (await byText("Copy log")).click();
+      await until(() => document.querySelector(".pv .pre span"));
+    }
     return;
   }
   if (scene === "settings") {

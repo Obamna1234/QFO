@@ -19,7 +19,12 @@ tauri-build = { version = "2", features = [] }
 qfo-core = { path = "../crates/qfo-core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+# Only its Rust API is used, from the Copy log command: the webview is
+# granted no clipboard permission at all, so it can neither read nor write
+# the clipboard (see privacy_guard.rs).
+tauri-plugin-clipboard-manager = "2.5.0"
 qfo-devices = { path = "../crates/qfo-devices" }
+qfo-log = { path = "../crates/qfo-log" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 # Already in the build (through Tauri): the system's random numbers, for

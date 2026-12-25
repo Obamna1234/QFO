@@ -213,7 +213,7 @@ fn plan_text(p: &Plan) -> String {
             "  ! {:?} {}: {}\n",
             i.severity,
             i.code,
-            shown(&i.message)
+            shown(&i.message.to_string())
         ));
     }
     text
@@ -264,7 +264,7 @@ fn cmd_transfer(a: &Args) -> Result<Output, Failure> {
         }
     );
     if let Some(problem) = &report.journal_problem {
-        text.push_str(&format!("  ! {}\n", shown(problem)));
+        text.push_str(&format!("  ! {}\n", shown(&problem.to_string())));
     }
     Ok(Output::Done(text, to_json(&report)))
 }
@@ -364,7 +364,7 @@ fn run(raw: &[String]) -> ExitCode {
                 err(&format!(
                     "qfo: {}: {}\n  Fix: {}\n",
                     e.code,
-                    shown(&e.message),
+                    shown(&e.message.to_string()),
                     e.fix
                 ));
             }
