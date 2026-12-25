@@ -172,7 +172,7 @@
     <div class="dialog-head">
       <div>
         <h2 id="xfer-title">Transfer {plural(tracks, "track")} to {destName}</h2>
-        <p id="xfer-desc">Choose how QFO makes the drive keep your order. You can change this every time.</p>
+        <p id="xfer-desc">Choose how QFO makes the {plan?.destination.volume_kind === "phone" ? "phone" : "drive"} keep your order. You can change this every time.</p>
       </div>
       <button type="button" class="btn icon ghost" aria-label="Close" onclick={onClose}><Icon name="x" /></button>
     </div>

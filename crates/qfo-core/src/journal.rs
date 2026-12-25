@@ -75,6 +75,10 @@ pub struct JournalEntry {
     /// before recording it, only if the file is empty; finding R-L7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_id: Option<SourceId>,
+    /// The file is being written under its final name (`part_name` is
+    /// that name), because the destination cannot rename files (phones).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_place: bool,
     pub status: EntryStatus,
     pub size: u64,
     /// BLAKE3 of the source, hex, once copied.
@@ -132,6 +136,7 @@ impl Journal {
                     final_name: None,
                     part_name: None,
                     part_id: None,
+                    in_place: false,
                     status: EntryStatus::Pending,
                     size: f.size,
                     hash: None,
@@ -321,10 +326,11 @@ impl Journal {
                 "the resume journal is damaged: entries out of order".into()
             ));
         }
-        if !j.dest_dir.is_absolute() {
+        let phone = crate::phonepath::is_phone_path(&j.dest_dir);
+        if !phone && !j.dest_dir.is_absolute() {
             return Err(bad("the resume journal has a relative destination".into()));
         }
-        if !crate::fsinfo::is_local_path(&j.dest_dir) {
+        if !crate::phonepath::is_valid_location(&j.dest_dir) {
             return Err(bad(
                 "the resume journal names a network or device path as its destination".into(),
             ));

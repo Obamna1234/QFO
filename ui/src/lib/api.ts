@@ -1,12 +1,16 @@
 // The bridge to the Rust backend. The interface only ever sends track ids,
 // volume ids and options: every path comes from a dialog or a drop that the
-// backend handles itself.
+// backend handles itself. QFO's phone browser gets opaque tokens for the
+// folders and files the backend listed, and sends only those back.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-/** "external": a drive in /Volumes or /media not known to be removable (finding R10). */
-export type VolumeKind = "home" | "internal" | "removable" | "external";
+/**
+ * "external": a drive in /Volumes or /media not known to be removable (finding R10).
+ * "phone": a phone or player reached over MTP.
+ */
+export type VolumeKind = "home" | "internal" | "removable" | "external" | "phone";
 export type Role = "ready" | "source" | "destination";
 export type OrderMethod = "numbered_prefix" | "sequential_timestamps" | "both";
 export type Conflict = "skip" | "keep_both" | "replace";
@@ -45,6 +49,8 @@ export interface AddResult {
   state: QueueState;
   added: number;
   skipped: number;
+  /** The user stopped adding: nothing was added. */
+  stopped?: boolean;
 }
 
 export interface Volume {
@@ -55,6 +61,29 @@ export interface Volume {
   total_bytes: number;
   free_bytes: number;
   role: Role;
+  /** Why the device cannot be used now (a locked or busy phone, an iPhone). */
+  problem: CmdError | null;
+}
+
+/** One level of QFO's phone browser. */
+export interface PhoneFolder {
+  volume_id: string;
+  phone_name: string;
+  /** This folder's token; null for the list of the phone's storages. */
+  folder: string | null;
+  crumbs: { token: string | null; name: string }[];
+  entries: PhoneEntry[];
+  can_create: boolean;
+  /** Entries left out (names QFO cannot use, hidden files). */
+  hidden: number;
+}
+
+export interface PhoneEntry {
+  token: string;
+  name: string;
+  folder: boolean;
+  size: number;
+  audio: boolean;
 }
 
 export interface Destination {
@@ -193,6 +222,12 @@ export const api = {
     invoke<Destination | null>("choose_destination", { volumeId }),
   destination: () => invoke<Destination | null>("destination"),
   listVolumes: () => invoke<Volume[]>("list_volumes"),
+  phoneBrowse: (volumeId: string, folder: string | null = null) =>
+    invoke<PhoneFolder>("phone_browse", { volumeId, folder }),
+  phoneCreateFolder: (folder: string, name: string) => invoke<PhoneFolder>("phone_create_folder", { folder, name }),
+  phoneAdd: (items: string[]) => invoke<AddResult>("phone_add", { items }),
+  phoneAddStop: () => invoke<void>("phone_add_stop"),
+  phoneSetDestination: (folder: string) => invoke<Destination | null>("phone_set_destination", { folder }),
   planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
   startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
   retryTransfer: () => invoke<StartInfo>("retry_transfer"),
@@ -213,6 +248,8 @@ export const events = {
   transferEnd: (f: (e: TransferEnd) => void): Promise<UnlistenFn> =>
     listen<TransferEnd>("qfo://transfer-end", (e) => f(e.payload)),
   drop: (f: (e: DropEvent) => void): Promise<UnlistenFn> => listen<DropEvent>("qfo://drop", (e) => f(e.payload)),
+  phoneAdd: (f: (e: { found: number }) => void): Promise<UnlistenFn> =>
+    listen<{ found: number }>("qfo://phone-add", (e) => f(e.payload)),
   closeRequested: (f: () => void): Promise<UnlistenFn> => listen("qfo://close-requested", () => f()),
 };
 

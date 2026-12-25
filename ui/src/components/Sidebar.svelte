@@ -2,7 +2,7 @@
   import Icon from "./Icon.svelte";
   import Logo from "./Logo.svelte";
   import { app, type SettingsSection } from "../lib/state.svelte";
-  import { kindLabel, roleLabel, usedPercent, volumeIcon, volumeMeta } from "../lib/devices";
+  import { kindLabel, phoneReady, roleLabel, usedPercent, volumeIcon, volumeMeta } from "../lib/devices";
   import type { IconName } from "../lib/icons";
 
   const VERSION = "0.1.0";
@@ -76,15 +76,28 @@
     </div>
     <ul class="devices" aria-labelledby="devices-label">
       {#each app.volumes as v (v.id)}
-        <li class="device" class:dest={v.role === "destination"}>
+        <li class="device" class:dest={v.role === "destination"} class:problem={!!v.problem}>
           <div class="dicon" role="img" title={kindLabel(v.kind)} aria-label={kindLabel(v.kind)}><Icon name={volumeIcon(v.kind, v.total_bytes)} /></div>
           <div class="dtext">
             <div class="dname">
               <span class="nm">{v.name}</span>
-              <span class="role" class:dest={v.role === "destination"}>{roleLabel(v.role)}</span>
+              {#if v.problem}
+                <span class="role off">Unavailable</span>
+              {:else}
+                <span class="role" class:dest={v.role === "destination"}>{roleLabel(v.role)}</span>
+              {/if}
             </div>
-            <div class="dmeta">{volumeMeta(v)}</div>
+            <div class="dmeta" title={v.problem ? `${v.problem.code}: ${v.problem.fix}` : undefined}>{volumeMeta(v)}</div>
           </div>
+          {#if v.problem}
+            <p class="fix">{v.problem.fix} <span class="mono">{v.problem.code}</span></p>
+          {:else if phoneReady(v)}
+            <div class="acts">
+              <button type="button" class="link" onclick={() => app.addFolder(v.id)} disabled={app.picking || app.queue.busy}>Add music</button>
+              <button type="button" class="link" onclick={() => app.chooseDestination(v.id)} disabled={app.picking || transferActive}>Send here</button>
+            </div>
+          {/if}
+          {#if !v.problem}
           <div
             class="bar"
             role="meter"
@@ -95,12 +108,12 @@
           >
             <i style:width="{usedPercent(v)}%"></i>
           </div>
+          {/if}
         </li>
       {:else}
         <li class="none hint">No drives found yet</li>
       {/each}
     </ul>
-    <p class="soon hint"><Icon name="phone" size={14} />Phones (MTP): coming soon</p>
 
     <div class="foot">
       <nav class="nav" aria-label="Settings">
@@ -295,6 +308,9 @@
     background: var(--surface-3);
     flex: none;
   }
+  .role.off {
+    color: var(--warn);
+  }
   .role.dest {
     color: var(--accent-ink);
     background: var(--accent);
@@ -302,11 +318,38 @@
   .none {
     padding: 4px 8px;
   }
-  .soon {
+  .fix {
+    grid-column: 2;
+    font-size: 11.5px;
+    line-height: 15px;
+    color: var(--text-2);
+  }
+  .fix .mono {
+    color: var(--text-3);
+    font-size: 10.5px;
+  }
+  .device.problem .dmeta {
+    color: var(--warn);
+    white-space: normal;
+  }
+  .acts {
+    grid-column: 2;
     display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 12px 0;
+    gap: 12px;
+  }
+  .link {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-text);
+  }
+  .link:hover:not(:disabled) {
+    text-decoration: underline;
+  }
+  .link:disabled {
+    color: var(--text-3);
   }
   .foot {
     margin-top: auto;

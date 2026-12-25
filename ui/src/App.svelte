@@ -7,6 +7,7 @@
   import TransferDialog from "./components/TransferDialog.svelte";
   import Icon from "./components/Icon.svelte";
   import CloseConfirm from "./components/CloseConfirm.svelte";
+  import PhoneBrowser from "./components/PhoneBrowser.svelte";
   import { app } from "./lib/state.svelte";
   import { api, events } from "./lib/api";
   import { globalAction, isMac } from "./lib/keys";
@@ -56,7 +57,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (app.dialogOpen || app.closeAsk) return;
+    if (app.dialogOpen || app.closeAsk || app.phoneBrowser) return;
     const a = globalAction(e, mac);
     if (!a) return;
     if (a === "find") {
@@ -108,6 +109,10 @@
 
 {#if app.dialogOpen}
   <TransferDialog onClose={() => (app.dialogOpen = false)} />
+{/if}
+
+{#if app.phoneBrowser}
+  <PhoneBrowser browser={app.phoneBrowser} />
 {/if}
 
 {#if app.closeAsk}

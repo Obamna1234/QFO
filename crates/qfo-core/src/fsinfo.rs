@@ -24,6 +24,8 @@ pub enum FsKind {
     Ext4,
     Apfs,
     HfsPlus,
+    /// A phone or player reached over MTP: its own file system is hidden.
+    Mtp,
     Other,
 }
 
@@ -40,6 +42,7 @@ impl FsKind {
             "ext4" | "ext3" | "ext2" => FsKind::Ext4,
             "apfs" => FsKind::Apfs,
             "hfs" | "hfsplus" | "hfs+" => FsKind::HfsPlus,
+            "mtp" => FsKind::Mtp,
             _ => FsKind::Other,
         }
     }
@@ -51,7 +54,9 @@ impl FsKind {
                 NameLimit::Utf16Units(255)
             }
             FsKind::Ext4 | FsKind::Apfs => NameLimit::Utf8Bytes(255),
-            FsKind::Other => NameLimit::Both(255),
+            // Phones: ext4/f2fs internal storage counts bytes, SD cards
+            // (FAT/exFAT) count UTF-16 units.
+            FsKind::Mtp | FsKind::Other => NameLimit::Both(255),
         }
     }
 
@@ -76,7 +81,8 @@ impl FsKind {
     /// (finding R-H1). Unknown kinds get the safe value too.
     pub fn mtime_step_secs(self) -> u64 {
         match self {
-            FsKind::Fat32 | FsKind::ExFat | FsKind::Other => 2,
+            // Phones show dates to the second, and SD cards are FAT.
+            FsKind::Fat32 | FsKind::ExFat | FsKind::Mtp | FsKind::Other => 2,
             _ => 1,
         }
     }

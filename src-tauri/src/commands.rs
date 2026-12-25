@@ -2,7 +2,7 @@
 //! backend, so every path QFO uses comes from the user's own choice; the
 //! interface only ever sends track ids, volume ids and options.
 
-use crate::app::App;
+use crate::app::{App, Confirmation};
 use crate::dto::*;
 use qfo_core::audio::AUDIO_EXTENSIONS;
 use std::path::PathBuf;
@@ -55,6 +55,26 @@ fn release_dialogs<R: Runtime>(app: &AppHandle<R>) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = app;
+}
+
+/// Asks the user a yes-or-no question in a dialog of the operating
+/// system, attached to the main window (never the interface's own: the
+/// interface cannot answer it). Must not run on the main thread.
+pub fn confirm_natively<R: Runtime>(app: &AppHandle<R>, c: &Confirmation) -> bool {
+    use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
+    let mut d = app
+        .dialog()
+        .message(c.message.clone())
+        .title(c.title.clone())
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            c.ok.clone(),
+            "Cancel".to_string(),
+        ));
+    if let Some(w) = app.get_webview_window("main") {
+        d = d.parent(&w);
+    }
+    d.blocking_show()
 }
 
 fn path_of(fp: FilePath) -> Option<PathBuf> {
@@ -241,6 +261,52 @@ pub fn destination(state: Shared<'_>) -> Option<DestinationDto> {
 #[tauri::command]
 pub fn list_volumes(state: Shared<'_>) -> Vec<VolumeDto> {
     state.volumes()
+}
+
+// ---------------------------------------------------------------- phones
+//
+// QFO's own phone browser: the interface gets opaque tokens for the
+// folders and files the backend listed, and sends only those back.
+
+#[tauri::command]
+pub async fn phone_browse(
+    state: Shared<'_>,
+    volume_id: String,
+    folder: Option<String>,
+) -> Result<PhoneFolderDto, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_browse(&volume_id, folder.as_deref())).await?
+}
+
+#[tauri::command]
+pub async fn phone_create_folder(
+    state: Shared<'_>,
+    folder: String,
+    name: String,
+) -> Result<PhoneFolderDto, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_create_folder(&folder, &name)).await?
+}
+
+#[tauri::command]
+pub async fn phone_add(state: Shared<'_>, items: Vec<String>) -> Result<AddResult, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_add(&items)).await?
+}
+
+/// Stops adding from a phone.
+#[tauri::command]
+pub fn phone_add_stop(state: Shared<'_>) {
+    state.phone_add_stop();
+}
+
+#[tauri::command]
+pub async fn phone_set_destination(
+    state: Shared<'_>,
+    folder: String,
+) -> Result<Option<DestinationDto>, CmdError> {
+    let me = Arc::clone(&state);
+    blocking(move || me.phone_set_destination(&folder)).await?
 }
 
 // ------------------------------------------------------------- transfer

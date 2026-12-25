@@ -88,6 +88,8 @@ pub struct AddResult {
     pub added: usize,
     /// Paths that were not added (links outside, unreadable, not audio...).
     pub skipped: usize,
+    /// The user stopped adding: nothing was added.
+    pub stopped: bool,
 }
 
 /// How a volume is used right now.
@@ -108,6 +110,9 @@ pub struct VolumeDto {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub role: Role,
+    /// Why the device cannot be used now (a phone that is locked, busy or
+    /// not supported); `None` when it is ready.
+    pub problem: Option<CmdError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -250,4 +255,38 @@ pub struct StartInfo {
     /// Set when this run continues an unfinished transfer: progress starts
     /// from here, not from 0 (finding Q8).
     pub resume: Option<ResumeDto>,
+}
+
+/// One level of QFO's phone browser. The interface gets opaque tokens for
+/// folders and files, never phone paths, and sends tokens back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PhoneFolderDto {
+    pub volume_id: String,
+    pub phone_name: String,
+    /// This folder's token; `None` for the list of the phone's storages.
+    pub folder: Option<String>,
+    /// From the phone down to this folder.
+    pub crumbs: Vec<CrumbDto>,
+    pub entries: Vec<PhoneEntryDto>,
+    /// Whether a folder can be made here (not in the list of storages).
+    pub can_create: bool,
+    /// Entries left out: names QFO cannot use, hidden files, or more than
+    /// QFO lists at once.
+    pub hidden: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CrumbDto {
+    pub token: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PhoneEntryDto {
+    pub token: String,
+    pub name: String,
+    pub folder: bool,
+    pub size: u64,
+    /// A file QFO can add (by its extension).
+    pub audio: bool,
 }
