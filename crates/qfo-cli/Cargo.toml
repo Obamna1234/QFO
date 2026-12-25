@@ -1,0 +1,17 @@
+[package]
+name = "qfo-cli"
+description = "QFO command-line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "qfo"
+path = "src/main.rs"
+
+[dependencies]
+qfo-core = { path = "../qfo-core" }

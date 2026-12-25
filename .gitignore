@@ -1,0 +1,17 @@
+/target
+/dist
+/node_modules
+/src-tauri/gen
+/src-tauri/target
+*.part
+.DS_Store
+Thumbs.db
+*.log
+# Never commit keys, certificates or secrets
+*.p12
+*.pfx
+*.pem
+*.key
+*.b64
+.env
+.env.*
