@@ -11,7 +11,7 @@ publish.workspace = true
 
 [dependencies]
 blake3 = "1.8.9"
-getrandom = "0.3.4"
+getrandom = "0.4.4"
 # No default features: `id3v2_compression_support` inflates zlib frames with no
 # size limit (a decompression bomb; finding H1). Compressed frames are skipped.
 lofty = { version = "0.26.0", default-features = false }
@@ -23,7 +23,7 @@ unicode-normalization = "0.1.26"
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
