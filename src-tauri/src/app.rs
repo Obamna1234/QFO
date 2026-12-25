@@ -1643,7 +1643,16 @@ impl App {
         let phone_src = tracks.iter().any(|t| has_phone_scheme(&t.path));
         let src = MixedSource {
             phone: if phone_src {
-                Some(self.phone_fs()?)
+                let fs = self.phone_fs()?;
+                // The phones read from stay open for the whole transfer.
+                let devices: std::collections::BTreeSet<String> = tracks
+                    .iter()
+                    .filter_map(|t| PhonePath::parse(&t.path).map(|p| p.device))
+                    .collect();
+                for d in &devices {
+                    fs.hold(d);
+                }
+                Some(fs)
             } else {
                 None
             },

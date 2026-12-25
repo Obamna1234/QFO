@@ -151,23 +151,50 @@ still-image interface. It does not try to talk to it.
   manager window showing it, or unmount it, then try again." On GNOME, the
   phone can be ejected in Files; on KDE, closing Dolphin's phone view is usually
   enough.
-- **udev rules.** Normal users can only open a USB device if a udev rule allows
-  it. Most desktops already install one for phones (libmtp's
-  `69-libmtp.rules`, pulled in by gvfs or KDE, which tags phones with
-  `uaccess`). Without it, QFO shows QFO-E107 ("not allowed to open the phone").
-  **Owner decision for packaging:** ship a small udev rule with the .deb/.rpm,
-  or rely on the desktop's.
+- **udev rule.** Normal users can only open a USB device if a udev rule allows
+  it. Many desktops already install one for phones (libmtp's
+  `69-libmtp.rules`, pulled in by gvfs or KDE). QFO's .deb and .rpm also
+  install their own, `/usr/lib/udev/rules.d/69-qfo-mtp.rules`
+  (`src-tauri/linux/69-qfo-mtp.rules`, owner decision, December 2026). It is
+  kept narrow:
+  - It covers whole USB devices with a PTP/MTP interface (class 06/01/01), and
+    Android's MTP interface (ff/ff/00) from the main phone makers only.
+  - It only adds `uaccess`, which gives access to the person signed in at
+    the computer while they are signed in. It sets no group or mode and runs
+    no program.
+  - The package runs no install scripts. udev picks up the new rule by
+    itself, so it applies from the next time the phone is plugged in.
+  - `repo_hygiene.rs` keeps the rule narrow, and `udevadm verify` checks its
+    syntax.
+
+  Without a rule, QFO shows QFO-E107 ("not allowed to open the phone").
 - Built and tested here against `MockPhone` only. The real USB path has not
   been run.
 
 ### While QFO is running (macOS and Linux)
 
-QFO opens an MTP session when it first sees a phone and keeps it open while the
-phone stays plugged in, so a file manager can't open the phone at the same time
-(MTP lets only one program hold a session). Closing QFO releases it. **Owner
-decision:** keep this, or open the phone only while the browser is open or a
-transfer runs. The second option needs more work and means slower first
-listings.
+MTP lets only one program hold a phone at a time. QFO therefore holds it
+only while it uses it (owner decision, December 2026):
+
+- When a phone is plugged in, QFO opens it briefly to read its name and free
+  space.
+- After 20 seconds in which nothing asked the phone for anything, QFO closes
+  the session and lets the phone go. A file manager can then open it. The
+  sidebar keeps showing the phone with what it said last.
+- Browsing the phone or starting a transfer opens it again, which takes a
+  second or two. A transfer keeps the phone open from start to end, both
+  when sending to it and when reading music from it.
+- A locked phone stays open, so QFO notices the moment it is unlocked.
+- If another program took the phone meanwhile, QFO says "Another program is
+  using the phone" (QFO-E120) and tries again on its own every few seconds.
+- Phones number their files afresh for every session. QFO's file ids name the
+  session they belong to, so an id from an earlier session is refused. It is
+  never mistaken for another file. Open the folder again if that happens.
+
+Tests: `usb_tests.rs`, the "open only while it is used" section.
+
+On Windows, Windows Portable Devices shares the phone with Explorer, so none
+of this is needed there.
 
 A phone is opened on a thread of its own, so a slow or silent phone never
 holds up the device list or other phones; it appears once it is open. One
@@ -283,8 +310,23 @@ These behaviours could not be checked without a phone:
 
 ## 10-minute check with a Samsung Galaxy
 
-Needs: the phone, its USB cable, QFO built from this branch, and 20 tracks from
-one album with track numbers in their tags.
+Needs: the phone, its USB cable, a test build of QFO, and 20 tracks from one
+album with track numbers in their tags.
+
+**Getting a test build (Windows):**
+
+1. On GitHub, open the repository's **Actions** tab, choose **Test build**
+   on the left, then **Run workflow**. Pick the branch (`main` once the pull
+   requests are merged) and click **Run workflow**.
+2. Wait about 20 minutes for the run to go green. Open it, scroll to
+   **Artifacts** and download **QFO-test-build-Windows**. You need to be
+   signed in to GitHub. It is kept for 7 days.
+3. Unzip it. Run `QFO_…_x64-setup.exe`. The installer is not code-signed, so
+   Windows SmartScreen says "Windows protected your PC". Click **More info**,
+   then **Run anyway**. `SHA256SUMS.txt` lists the files' checksums, as the
+   build log shows them.
+
+A test build is not a release: nothing is signed or published.
 
 1. **Plug in** the phone and unlock it. QFO's sidebar should show it within
    2–4 seconds as "Galaxy … · Phone (MTP) · … free". If it says "locked or not

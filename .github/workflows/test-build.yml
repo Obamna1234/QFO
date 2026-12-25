@@ -1,0 +1,70 @@
+name: Test build (unsigned, for trying QFO on a real device)
+
+# Started by hand only (Actions > Test build > Run workflow, pick the branch). Builds the installers exactly
+# as a release would (build-release.sh: no test hooks) and keeps them for 7 days as a run artifact, for the
+# owner's device checks (docs/DEVICES.md). This is not a release: nothing is signed, tagged or published on
+# the Releases page, and no secrets are used. Artifacts can be downloaded by anyone signed in to GitHub, so
+# they must never hold anything but the build itself.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+          - { name: Linux, os: ubuntu-22.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Install frontend dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build the installers (as a release would)
+        run: bash .github/scripts/build-release.sh "$RUNNER_TEMP/test-build"
+
+      - name: Checksums
+        working-directory: ${{ runner.temp }}/test-build
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -- * > SHA256SUMS.txt; else shasum -a 256 -- * > SHA256SUMS.txt; fi
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: QFO-test-build-${{ matrix.name }}
+          path: ${{ runner.temp }}/test-build
+          retention-days: 7
+          if-no-files-found: error

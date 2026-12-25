@@ -13,6 +13,7 @@ Nothing is published without the owner's go-ahead (CLAUDE.md). The release workf
 | `health.yml` | daily, by hand | dependencies resolve from the lockfiles, cargo audit, cargo deny, npm audit, the CLI builds and a small transfer is byte-identical. Fails loudly | none |
 | `reproducible.yml` | push to main, weekly, by hand | builds the CLI twice in different folders and compares the hashes (optionally the app binary too) | none |
 | `release-signing-test.yml` | changes to the release scripts, by hand | signs and verifies a stand-in release with throwaway minisign keys made at run time; tampering, a wrong key and a wrong password must be caught | none |
+| `test-build.yml` | by hand only | the installers as a release builds them, kept 7 days as a run artifact for device checks (`docs/DEVICES.md`); unsigned, not a release | none |
 | `release.yml` | a pushed `v*` tag (to retry: *Re-run all jobs* on that run) | gate, build installers on three systems, checksums, signature, **draft** release | `MINISIGN_SECRET_KEY`, `MINISIGN_PASSWORD` (only in the `sign` job, environment `release`) |
 
 Reusable logic is in `.github/scripts/*.sh` (shellcheck-clean). The end-to-end driver is `e2e/run.mjs`.
@@ -62,6 +63,26 @@ leave it out, which is why the two settings are the real protection).
   `docs/minisign.pub`. Keep the secret key and password in your password manager / USB stick: GitHub
   never shows a saved secret again.
 
+### Making the signing key on Windows
+
+The secret key and its password never go into a chat, an issue, a commit or a file in the repository.
+Only `minisign.pub` is public.
+
+1. Install minisign. Open **PowerShell** and run `winget install jedisct1.minisign`, then close and
+   reopen PowerShell. (Or download `minisign-…-win64.zip` from
+   https://github.com/jedisct1/minisign/releases.)
+2. Make a private folder for the key, for example on a USB stick: `mkdir E:\qfo-key` then `cd E:\qfo-key`.
+3. Run `minisign -G -p minisign.pub -s minisign.key`. It asks for a password twice. Use a long one from
+   your password manager. Nothing shows while you type.
+4. Keep `minisign.key` and the password safe: the password in your password manager, and the key file on
+   the USB stick plus a second copy (for example as an attachment in the password manager).
+5. On GitHub, go to the repository's **Settings > Environments > release > Add environment secret**:
+   - Name `MINISIGN_SECRET_KEY`. For the value, open `minisign.key` in Notepad, select all of it, copy
+     it and paste it.
+   - Name `MINISIGN_PASSWORD`. For the value, enter the password.
+6. Commit `minisign.pub` as `docs/minisign.pub`. You can also paste its contents to Claude, which
+   commits it. This file is public and safe to share.
+
 ### Checking a download
 
 ```sh
@@ -71,8 +92,9 @@ sha256sum -c SHA256SUMS --ignore-missing     # the file you downloaded is on the
 
 ## Code signing of the installers
 
-Installers are **not** code-signed yet. The free baseline is unsigned installers plus the signed checksum
-list above. Windows SmartScreen and macOS Gatekeeper will warn until the installers are signed:
+Installers are **not** code-signed (owner decision, December 2026: start with the free baseline of
+unsigned installers plus the signed checksum list above). Windows SmartScreen and macOS Gatekeeper warn
+until the installers are signed. The options for later:
 
 - Windows: an OV/EV code-signing certificate (roughly USD 200-600 a year, usually on a hardware token or a
   cloud HSM), or Azure Trusted Signing (about USD 10 a month, needs an identity check).

@@ -1,0 +1,29 @@
+# QFO: lets the person signed in at this computer open phones and music
+# players over MTP, so QFO can copy music to them. Installed with QFO's
+# .deb and .rpm packages.
+#
+# Kept narrow on purpose:
+# - Only whole USB devices (no other subsystem, no interface or tty nodes).
+# - Only devices with a still-image interface (class 06/01/01: PTP and MTP),
+#   or with Android's MTP interface (vendor class ff/ff/00) from phone makers.
+# - Only through "uaccess": access goes to the user at the local seat for as
+#   long as they are signed in there; no group, no world-writable mode.
+#
+# Many desktops already install the same kind of rule for phones (libmtp's
+# 69-libmtp.rules). This file only adds to it. The number must stay below 73
+# (73-seat-late.rules applies "uaccess").
+
+ACTION!="add|change", GOTO="qfo_mtp_end"
+SUBSYSTEM!="usb", GOTO="qfo_mtp_end"
+ENV{DEVTYPE}!="usb_device", GOTO="qfo_mtp_end"
+
+# PTP/MTP still-image interface.
+ENV{ID_USB_INTERFACES}=="*:060101:*", TAG+="uaccess", GOTO="qfo_mtp_end"
+
+# Android's MTP interface, from these phone makers only.
+ENV{ID_USB_INTERFACES}!="*:ffff00:*", GOTO="qfo_mtp_end"
+# Samsung, Google, Motorola, OnePlus, Xiaomi, Huawei, Sony, LG, HTC, HMD (Nokia),
+# OPPO/realme, ASUS, ZTE, Fairphone
+ATTR{idVendor}=="04e8|18d1|22b8|2a70|2717|12d1|0fce|1004|0bb4|2e04|22d9|0b05|19d2|2ae5", TAG+="uaccess"
+
+LABEL="qfo_mtp_end"

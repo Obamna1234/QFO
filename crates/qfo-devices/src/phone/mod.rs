@@ -233,6 +233,12 @@ pub trait PhoneBackend: Send + Sync {
     fn set_modified(&self, dev: &str, id: &str, modified: SystemTime) -> io::Result<()>;
     /// Renames a file in its folder (if [`PhoneCaps::can_rename`]).
     fn rename(&self, dev: &str, id: &str, name: &str) -> io::Result<()>;
+    /// Keeps the phone open until the returned value is dropped (a
+    /// transfer). Backends that close an unused phone (QFO's own MTP client)
+    /// honour it.
+    fn hold(&self, _dev: &str) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(())
+    }
 }
 
 /// The name that says what kind of file a new file is: a temporary

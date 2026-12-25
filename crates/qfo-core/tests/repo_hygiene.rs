@@ -190,3 +190,70 @@ fn codeql_ignores_only_the_e2e_harness() {
     );
     assert!(workflow("codeql.yml").contains("config-file: ./.github/codeql/codeql-config.yml"));
 }
+
+/// The Linux packages install one udev rule, and it stays narrow: whole USB
+/// devices with an MTP or PTP interface, access for the signed-in user only
+/// (`uaccess`). No mode, group, owner or program can sneak in.
+#[test]
+fn the_linux_udev_rule_stays_narrow() {
+    let rule = fs::read_to_string(repo_root().join("src-tauri/linux/69-qfo-mtp.rules"))
+        .expect("udev rule");
+    let code: Vec<&str> = rule
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert!(!code.is_empty());
+    for line in &code {
+        for banned in [
+            "MODE",
+            "GROUP",
+            "OWNER",
+            "RUN",
+            "PROGRAM",
+            "IMPORT",
+            "SYMLINK",
+            "NAME",
+            "OPTIONS",
+            "ATTR{authorized",
+            "ENV{ID_MTP",
+            "0666",
+            "plugdev",
+        ] {
+            assert!(!line.contains(banned), "udev rule uses {banned}: {line}");
+        }
+        assert!(
+            line.starts_with("LABEL=\"qfo_mtp_end\"")
+                || line.contains("GOTO=\"qfo_mtp_end\"")
+                || line.contains("TAG+=\"uaccess\""),
+            "every rule either skips to the end or adds uaccess: {line}"
+        );
+    }
+    assert!(code.contains(&"SUBSYSTEM!=\"usb\", GOTO=\"qfo_mtp_end\""));
+    assert!(code.contains(&"ENV{DEVTYPE}!=\"usb_device\", GOTO=\"qfo_mtp_end\""));
+    // The .deb and the .rpm install it, and nothing else.
+    let conf: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo_root().join("src-tauri/tauri.conf.json"))
+            .expect("tauri.conf.json"),
+    )
+    .expect("json");
+    for kind in ["deb", "rpm"] {
+        let files = &conf["bundle"]["linux"][kind]["files"];
+        assert_eq!(
+            files,
+            &serde_json::json!({"/usr/lib/udev/rules.d/69-qfo-mtp.rules": "linux/69-qfo-mtp.rules"}),
+            "{kind} files"
+        );
+        for script in [
+            "preInstallScript",
+            "postInstallScript",
+            "preRemoveScript",
+            "postRemoveScript",
+        ] {
+            assert!(
+                conf["bundle"]["linux"][kind].get(script).is_none(),
+                "{kind} {script}"
+            );
+        }
+    }
+}
