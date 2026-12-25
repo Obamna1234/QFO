@@ -1,0 +1,585 @@
+//! Planning a transfer to a plain drive or folder: destination names, the
+//! order method, and a preflight check of everything that would fail later
+//! (space, FAT32's 4 GiB limit, name and path lengths, name clashes, copying
+//! a file onto itself).
+
+use crate::audio::{has_audio_extension, sniff_reader};
+use crate::destfs::DestFs;
+use crate::error::{ErrorCode, QfoError};
+use crate::fsinfo::{self, FsInfo};
+use crate::manifest::Manifest;
+use crate::naming::{
+    clean_line, fold_key, names_clash, numbered_prefix, sanitize_name_with_limit, with_counter,
+    NameLimit, NameSet,
+};
+use crate::queue::{Track, TrackId};
+use crate::srcfile::{open_source, SourceError, SourceId};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The suffix of a file while it is being written.
+pub const PART_SUFFIX: &str = ".qfo-part";
+
+/// How QFO makes the destination show the chosen order. Files are always
+/// copied one at a time in queue order as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderMethod {
+    /// Rename to `001 - name.ext` (the width grows with the list).
+    NumberedPrefix,
+    /// Keep names; give files modification times one step apart, in order.
+    SequentialTimestamps,
+    /// Both of the above (most reliable across players).
+    Both,
+}
+
+impl OrderMethod {
+    pub fn renames(self) -> bool {
+        matches!(self, OrderMethod::NumberedPrefix | OrderMethod::Both)
+    }
+
+    pub fn sets_times(self) -> bool {
+        matches!(self, OrderMethod::SequentialTimestamps | OrderMethod::Both)
+    }
+
+    /// Parses `numbered-prefix`, `timestamps` / `sequential-timestamps` or `both`.
+    pub fn parse(s: &str) -> Option<OrderMethod> {
+        match s.to_ascii_lowercase().replace('_', "-").as_str() {
+            "numbered-prefix" | "prefix" | "numbered" => Some(OrderMethod::NumberedPrefix),
+            "sequential-timestamps" | "timestamps" => Some(OrderMethod::SequentialTimestamps),
+            "both" => Some(OrderMethod::Both),
+            _ => None,
+        }
+    }
+}
+
+/// How bad a preflight issue is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// The transfer cannot start until this is fixed.
+    Error,
+    /// The transfer can go ahead; the user should know.
+    Warning,
+}
+
+/// One preflight finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanIssue {
+    pub severity: Severity,
+    pub code: ErrorCode,
+    /// Queue position (0-based), if about one file.
+    pub index: Option<usize>,
+    pub message: String,
+}
+
+/// One file of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedFile {
+    pub index: usize,
+    pub track_id: TrackId,
+    pub source: PathBuf,
+    /// The source's identity from the scan, if known.
+    #[serde(default)]
+    pub source_id: Option<SourceId>,
+    pub size: u64,
+    /// The planned name in the destination folder.
+    pub dest_name: String,
+    /// `artist - title` for the playlist (cleaned, single line).
+    pub display: String,
+    pub duration_secs: Option<u64>,
+}
+
+/// Options for [`plan`].
+#[derive(Debug, Clone)]
+pub struct PlanOptions {
+    pub method: OrderMethod,
+    /// Use this file system information instead of detecting it.
+    pub fs_override: Option<FsInfo>,
+    /// Also write a `.m3u8` playlist with this name (without extension).
+    pub playlist: Option<String>,
+    /// The app's journal folder, where the per-destination manifests of
+    /// files QFO wrote are kept (see [`crate::manifest`]). Without it,
+    /// earlier QFO files cannot be recognised.
+    pub journal_dir: Option<PathBuf>,
+}
+
+impl PlanOptions {
+    pub fn new(method: OrderMethod) -> Self {
+        PlanOptions {
+            method,
+            fs_override: None,
+            playlist: None,
+            journal_dir: None,
+        }
+    }
+}
+
+/// A checked transfer plan.
+#[derive(Debug, Clone, Serialize)]
+pub struct Plan {
+    pub dest_dir: PathBuf,
+    pub method: OrderMethod,
+    pub fs: FsInfo,
+    pub files: Vec<PlannedFile>,
+    pub total_bytes: u64,
+    /// Bytes kept free on top of the files (a small margin for the file system).
+    pub margin_bytes: u64,
+    pub playlist_name: Option<String>,
+    /// Files in the destination folder that an earlier QFO transfer wrote
+    /// (listed in its manifest, same size). The transfer option
+    /// `replace_earlier` removes those not part of this transfer, after it
+    /// has verified every new file.
+    pub earlier_files: Vec<String>,
+    pub issues: Vec<PlanIssue>,
+}
+
+impl Plan {
+    /// Whether any issue blocks the transfer.
+    pub fn is_blocked(&self) -> bool {
+        self.issues.iter().any(|i| i.severity == Severity::Error)
+    }
+
+    /// The issues that block the transfer.
+    pub fn errors(&self) -> impl Iterator<Item = &PlanIssue> {
+        self.issues.iter().filter(|i| i.severity == Severity::Error)
+    }
+
+    /// A fingerprint of what this plan writes where, used to match a resume
+    /// journal to the transfer it belongs to.
+    pub fn id(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(self.dest_dir.to_string_lossy().as_bytes());
+        h.update(&[0]);
+        h.update(format!("{:?}", self.method).as_bytes());
+        for f in &self.files {
+            h.update(&[0]);
+            h.update(f.source.to_string_lossy().as_bytes());
+            h.update(&[0]);
+            h.update(&f.size.to_le_bytes());
+            h.update(f.dest_name.as_bytes());
+        }
+        h.finalize().to_hex()[..32].to_string()
+    }
+
+    /// The modification-time step between files on this destination.
+    pub fn time_step(&self) -> Duration {
+        Duration::from_secs(self.fs.kind.mtime_step_secs())
+    }
+
+    /// The name limit used for planned names (room is left for [`PART_SUFFIX`]).
+    pub fn name_limit(&self) -> NameLimit {
+        self.fs.kind.name_limit().shorter_by(PART_SUFFIX.len())
+    }
+}
+
+/// The base time for sequential timestamps: far enough in the past that the
+/// last file is not in the future, on an even second (for FAT).
+pub fn timestamp_base(now: SystemTime, files: usize, step: Duration) -> SystemTime {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let back = step.as_secs().saturating_mul(files as u64 + 1);
+    let base = secs.saturating_sub(back) & !1;
+    UNIX_EPOCH + Duration::from_secs(base)
+}
+
+/// The modification time of the file at queue position `index`.
+pub fn timestamp_for(base: SystemTime, index: usize, step: Duration) -> SystemTime {
+    base + step * u32::try_from(index).unwrap_or(u32::MAX)
+}
+
+fn issue(severity: Severity, code: ErrorCode, index: Option<usize>, message: String) -> PlanIssue {
+    PlanIssue {
+        severity,
+        code,
+        index,
+        message,
+    }
+}
+
+/// Longest whole path (destination folder + name) that is safe everywhere on
+/// this platform, in the platform's own units.
+fn path_too_long(dir: &Path, name: &str) -> Option<(Severity, usize)> {
+    let full = dir.join(format!("{name}{PART_SUFFIX}"));
+    let s = full.to_string_lossy();
+    if cfg!(windows) {
+        // MAX_PATH. QFO itself can write longer paths, but many programs cannot.
+        let len = s.trim_start_matches(r"\\?\").encode_utf16().count();
+        (len > 259).then_some((Severity::Warning, len))
+    } else if cfg!(target_os = "macos") {
+        (s.len() > 1023).then_some((Severity::Error, s.len()))
+    } else {
+        (s.len() > 4095).then_some((Severity::Error, s.len()))
+    }
+}
+
+/// Plans copying `tracks` (in this order) into `dest_dir`.
+pub fn plan(
+    tracks: &[Track],
+    dest_dir: &Path,
+    opts: &PlanOptions,
+    fs: &dyn DestFs,
+) -> Result<Plan, QfoError> {
+    // Checked before touching the path: a network path would connect to
+    // another computer.
+    if !fsinfo::is_local_path(dest_dir) {
+        return Err(QfoError::new(
+            ErrorCode::E116,
+            "the destination is a network or device path; QFO only copies to drives on this computer",
+        ));
+    }
+    if !fs.is_dir(dest_dir) {
+        return Err(QfoError::new(
+            ErrorCode::E116,
+            "the destination is not a folder or is not connected",
+        ));
+    }
+    let dest_dir = std::fs::canonicalize(dest_dir)
+        .map_err(|e| QfoError::new(ErrorCode::E116, format!("cannot open the destination: {e}")))?;
+    let mut info = match &opts.fs_override {
+        Some(i) => i.clone(),
+        None => fsinfo::detect(&dest_dir).unwrap_or_else(|_| FsInfo::unknown()),
+    };
+    if let Ok(free) = fs.free_bytes(&dest_dir) {
+        info.free_bytes = Some(free);
+    }
+    let limit = info.kind.name_limit().shorter_by(PART_SUFFIX.len());
+    let mut issues = Vec::new();
+    let mut used = NameSet::new();
+    let mut files = Vec::with_capacity(tracks.len());
+    let total = tracks.len();
+    let mut total_bytes: u64 = 0;
+    let mut renamed_for_safety = 0usize;
+    let mut existing = 0usize;
+
+    for (i, t) in tracks.iter().enumerate() {
+        let original = t.file_name();
+        let raw = if opts.method.renames() {
+            format!("{} - {}", numbered_prefix(i + 1, total), original)
+        } else {
+            original.clone()
+        };
+        let mut name = sanitize_name_with_limit(&raw, limit);
+        if name != raw {
+            renamed_for_safety += 1;
+        }
+        let mut n = 2;
+        while !used.insert(&name) {
+            name = with_counter(&sanitize_name_with_limit(&raw, limit), n, limit);
+            n += 1;
+        }
+        // Opened the same safe way the transfer opens it: no links, no
+        // FIFOs, and the very file that was scanned. It must look like audio,
+        // so a tampered queue cannot send any readable file (finding M3).
+        let opened = open_source(&t.path, t.source_id.as_ref()).and_then(|(mut f, _)| {
+            let len = f.metadata()?.len();
+            Ok((len, sniff_reader(&mut f)?.is_some()))
+        });
+        let size = match opened {
+            Ok((len, true)) if has_audio_extension(&t.path) => len,
+            Ok((len, _)) => {
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E101,
+                    Some(i),
+                    format!("'{original}' is not an audio file"),
+                ));
+                len
+            }
+            Err(SourceError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E101,
+                    Some(i),
+                    format!("'{original}' cannot be found"),
+                ));
+                t.size
+            }
+            Err(e) => {
+                let fix = e.fix().map(|f| format!(". {f}")).unwrap_or_default();
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E101,
+                    Some(i),
+                    format!("'{original}' cannot be used: {e}{fix}"),
+                ));
+                t.size
+            }
+        };
+        total_bytes = total_bytes.saturating_add(size);
+
+        if let Some(max) = info.kind.max_file_size() {
+            if size > max {
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E105,
+                    Some(i),
+                    format!("'{original}' is larger than 4 GB, which FAT32 cannot store"),
+                ));
+            }
+        }
+        if let Some((sev, len)) = path_too_long(&dest_dir, &name) {
+            issues.push(issue(
+                sev,
+                ErrorCode::E106,
+                Some(i),
+                format!("the full path of '{name}' is {len} characters long"),
+            ));
+        }
+        let target = dest_dir.join(&name);
+        if let Ok(src) = std::fs::canonicalize(&t.path) {
+            let same_dir = src.parent() == Some(dest_dir.as_path());
+            let same_name = src
+                .file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    if info.kind.case_insensitive() {
+                        names_clash(&n, &name)
+                    } else {
+                        n == name
+                    }
+                })
+                .unwrap_or(false);
+            if src == target || (same_dir && same_name) {
+                issues.push(issue(
+                    Severity::Error,
+                    ErrorCode::E109,
+                    Some(i),
+                    format!("'{original}' would be copied onto itself"),
+                ));
+            }
+        }
+        if fs.exists(&target).unwrap_or(false) {
+            existing += 1;
+        }
+        let display = {
+            let title = t.tags.title.clone().unwrap_or_else(|| original.clone());
+            match &t.tags.artist {
+                Some(a) => format!("{a} - {title}"),
+                None => title,
+            }
+        };
+        files.push(PlannedFile {
+            index: i,
+            track_id: t.id,
+            source: t.path.clone(),
+            source_id: t.source_id,
+            size,
+            dest_name: name,
+            display: clean_line(&display, 300),
+            duration_secs: t.tags.duration_ms.map(|ms| ms.div_ceil(1000)),
+        });
+    }
+
+    if renamed_for_safety > 0 && !opts.method.renames() {
+        issues.push(issue(
+            Severity::Warning,
+            ErrorCode::E106,
+            None,
+            format!(
+                "{renamed_for_safety} file name(s) will be changed to be safe on the destination"
+            ),
+        ));
+    }
+    if existing > 0 {
+        issues.push(issue(
+            Severity::Warning,
+            ErrorCode::E106,
+            None,
+            format!("{existing} file(s) already exist in the destination folder"),
+        ));
+    }
+
+    let margin_bytes = (16 * 1024 * 1024u64).max(total_bytes / 100);
+    if let Some(free) = info.free_bytes {
+        if total_bytes.saturating_add(margin_bytes) > free {
+            issues.push(issue(
+                Severity::Error,
+                ErrorCode::E104,
+                None,
+                format!(
+                    "not enough free space: {} needed (with margin), {} free",
+                    total_bytes.saturating_add(margin_bytes),
+                    free
+                ),
+            ));
+        }
+    }
+
+    // Files from earlier transfers (finding R-M4).
+    let mut earlier_files = Vec::new();
+    let mut foreign_numbered = 0usize;
+    if let Ok(listing) = fs.list(&dest_dir) {
+        let manifest = opts
+            .journal_dir
+            .as_ref()
+            .map(|d| Manifest::load_for(d, &dest_dir));
+        let recorded = manifest.as_ref().map(|m| m.by_name()).unwrap_or_default();
+        for f in &listing {
+            let key = fold_key(&f.name);
+            match recorded.get(&key) {
+                Some(e) if e.size == f.size && crate::transfer::is_qfo_written_kind(&f.name) => {
+                    earlier_files.push(f.name.clone())
+                }
+                _ => {
+                    if !used.contains(&f.name) && looks_numbered(&f.name) {
+                        foreign_numbered += 1;
+                    }
+                }
+            }
+        }
+    }
+    earlier_files.sort();
+    if !earlier_files.is_empty() {
+        issues.push(issue(
+            Severity::Warning,
+            ErrorCode::E117,
+            None,
+            format!(
+                "{} file(s) from an earlier QFO transfer are in this folder",
+                earlier_files.len()
+            ),
+        ));
+    }
+    if foreign_numbered > 0 && opts.method.renames() {
+        issues.push(issue(
+            Severity::Warning,
+            ErrorCode::E117,
+            None,
+            format!(
+                "{foreign_numbered} other numbered file(s) are in this folder; players may mix them into the order"
+            ),
+        ));
+    }
+
+    let playlist_name = opts.playlist.as_ref().map(|p| {
+        let mut name = sanitize_name_with_limit(&format!("{p}.m3u8"), limit);
+        let mut n = 2;
+        while used.contains(&name) {
+            name = with_counter(
+                &sanitize_name_with_limit(&format!("{p}.m3u8"), limit),
+                n,
+                limit,
+            );
+            n += 1;
+        }
+        name
+    });
+
+    Ok(Plan {
+        dest_dir,
+        method: opts.method,
+        fs: info,
+        files,
+        total_bytes,
+        margin_bytes,
+        playlist_name,
+        earlier_files,
+        issues,
+    })
+}
+
+/// Whether a name starts like a numbered prefix: three or more digits, then
+/// " - " (QFO's own pattern, from this or another tool).
+fn looks_numbered(name: &str) -> bool {
+    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+    digits >= 3 && name[digits..].starts_with(" - ")
+}
+
+/// One playlist entry.
+#[derive(Debug, Clone)]
+pub struct PlaylistEntry<'a> {
+    /// The file's name in the playlist's folder.
+    pub name: &'a str,
+    pub display: &'a str,
+    pub duration_secs: Option<u64>,
+}
+
+/// Builds an extended M3U playlist (UTF-8, for `.m3u8`) whose entries are
+/// relative to the playlist's own folder. Names are sanitised again here, so
+/// the output never contains absolute paths, `..`, separators or line breaks.
+pub fn m3u8(entries: &[PlaylistEntry<'_>]) -> String {
+    let mut out = String::from("#EXTM3U\n");
+    for e in entries {
+        let name = crate::naming::sanitize_name(e.name);
+        let secs = e.duration_secs.map(|s| s as i64).unwrap_or(-1);
+        out.push_str(&format!("#EXTINF:{secs},{}\n", clean_line(e.display, 300)));
+        if name.starts_with('#') {
+            out.push_str("./");
+        }
+        out.push_str(&name);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn methods_parse() {
+        assert_eq!(OrderMethod::parse("both"), Some(OrderMethod::Both));
+        assert_eq!(
+            OrderMethod::parse("Numbered_Prefix"),
+            Some(OrderMethod::NumberedPrefix)
+        );
+        assert_eq!(
+            OrderMethod::parse("timestamps"),
+            Some(OrderMethod::SequentialTimestamps)
+        );
+        assert_eq!(OrderMethod::parse("x"), None);
+        assert!(OrderMethod::Both.renames() && OrderMethod::Both.sets_times());
+        assert!(!OrderMethod::NumberedPrefix.sets_times());
+        assert!(!OrderMethod::SequentialTimestamps.renames());
+    }
+
+    #[test]
+    fn timestamps_ascend_and_are_not_in_the_future() {
+        let now = SystemTime::now();
+        let step = Duration::from_secs(2);
+        let base = timestamp_base(now, 100, step);
+        let last = timestamp_for(base, 99, step);
+        assert!(last <= now);
+        assert!(timestamp_for(base, 0, step) < timestamp_for(base, 1, step));
+        let secs = base.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(secs % 2, 0);
+    }
+
+    #[test]
+    fn playlist_is_relative_and_clean() {
+        let entries = [
+            PlaylistEntry {
+                name: "001 - a.mp3",
+                display: "Artist - Title",
+                duration_secs: Some(61),
+            },
+            PlaylistEntry {
+                name: "../../etc/passwd",
+                display: "evil\r\n#EXTINF:0,x\r\n/etc/shadow",
+                duration_secs: None,
+            },
+            PlaylistEntry {
+                name: "#hash.mp3",
+                display: "",
+                duration_secs: None,
+            },
+        ];
+        let m = m3u8(&entries);
+        assert!(m.starts_with("#EXTM3U\n#EXTINF:61,Artist - Title\n001 - a.mp3\n"));
+        for line in m.lines() {
+            assert!(!line.starts_with('/') && !line.contains('\\'));
+            if !line.starts_with('#') {
+                let rel = line.trim_start_matches("./");
+                assert!(!rel.contains('/'), "{line}");
+                assert!(rel != ".." && rel != "." && !rel.is_empty(), "{line}");
+            }
+        }
+        assert_eq!(m.lines().count(), 7);
+        assert!(m.contains("./#hash.mp3"));
+    }
+}
