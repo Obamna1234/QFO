@@ -18,12 +18,13 @@ use crate::destfs::{DestFs, ReadBack, Times};
 use crate::error::{classify_io, ErrorCode, IoClass, QfoError};
 use crate::events::{Event, EventSink};
 use crate::fsinfo::FsKind;
-use crate::journal::{EntryStatus, Journal, JournalLock};
+use crate::journal::{EntryStatus, Journal, JournalLock, JournalLog};
 use crate::manifest::{Manifest, ManifestEntry};
 use crate::naming::{fold_key, with_counter, NameSet};
 use crate::plan::{m3u8, timestamp_base, timestamp_for, Plan, PlaylistEntry, PART_SUFFIX};
 use crate::srcfile::{open_source, SourceError};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -201,10 +202,11 @@ fn secs(t: SystemTime) -> u64 {
 }
 
 /// Maps a destination I/O error to a QFO error, checking whether the drive
-/// is still there.
-fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoError {
-    let gone = !fs.is_dir(dest);
+/// is still there. `removed` says the destination folder is gone while its
+/// drive is still there (finding Q11).
+fn dest_error(e: &io::Error, gone: bool, removed: bool, what: &str) -> QfoError {
     let code = match classify_io(e) {
+        _ if removed => ErrorCode::E119,
         _ if gone => ErrorCode::E103,
         IoClass::Disconnected => ErrorCode::E103,
         IoClass::Full => ErrorCode::E104,
@@ -214,11 +216,19 @@ fn dest_error(e: &io::Error, fs: &dyn DestFs, dest: &Path, what: &str) -> QfoErr
         IoClass::NotFound | IoClass::Other => ErrorCode::E199,
     };
     let msg = match code {
+        ErrorCode::E119 => format!("the destination folder was deleted or moved while {what}"),
         ErrorCode::E103 => format!("the destination was disconnected while {what}"),
         ErrorCode::E104 => format!("the destination is full ({what})"),
         _ => format!("{what}: {e}"),
     };
     QfoError::new(code, msg)
+}
+
+fn journal_save_error(e: io::Error) -> QfoError {
+    QfoError::new(
+        ErrorCode::E113,
+        format!("cannot save the resume journal: {e}"),
+    )
 }
 
 fn source_open_error(e: SourceError, what: &str) -> QfoError {
@@ -278,6 +288,9 @@ impl TransferEngine {
             opts,
             control,
             sink,
+            log: RefCell::new(None),
+            bytes_before: std::cell::Cell::new(0),
+            dest_volume: fs.volume_id(&plan.dest_dir),
         }
         .go();
         if let Err(e) = &result {
@@ -296,16 +309,67 @@ struct Run<'a> {
     opts: &'a TransferOptions,
     control: &'a TransferControl,
     sink: &'a dyn EventSink,
+    log: RefCell<Option<JournalLog>>,
+    /// Bytes of the plan's files that are already in place (copied by an
+    /// earlier run, or skipped), so progress continues where it stopped
+    /// instead of starting at 0 again (finding Q8).
+    bytes_before: std::cell::Cell<u64>,
+    /// The volume holding the destination when the run started.
+    dest_volume: Option<u64>,
 }
 
 impl Run<'_> {
-    fn save(&self, journal: &Journal) -> Result<(), QfoError> {
-        journal.save(&self.opts.journal_dir).map_err(|e| {
-            QfoError::new(
-                ErrorCode::E113,
-                format!("cannot save the resume journal: {e}"),
-            )
-        })
+    /// A destination I/O error, telling an unplugged drive from a removed
+    /// folder.
+    fn dest_err(&self, e: &io::Error, what: &str) -> QfoError {
+        let gone = !self.fs.is_dir(&self.plan.dest_dir);
+        dest_error(e, gone, gone && self.folder_removed(), what)
+    }
+
+    /// Whether the destination folder is gone while its drive is still
+    /// there: its parent folder exists on the same volume as the
+    /// destination was (finding Q11). Without volume ids (Windows), a
+    /// parent that is still there means the same: drive letters vanish
+    /// with the drive. A drive's own root folder is never "removed".
+    fn folder_removed(&self) -> bool {
+        let Some(parent) = self.plan.dest_dir.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() || !self.fs.is_dir(parent) {
+            return false;
+        }
+        match (self.dest_volume, self.fs.volume_id(parent)) {
+            (Some(was), Some(now)) => was == now,
+            (Some(_), None) => false,
+            // Gone before this run started: the parent's file system is
+            // the kind the plan found for the destination.
+            (None, Some(_)) => crate::fsinfo::detect(parent)
+                .map(|i| i.name == self.plan.fs.name)
+                .unwrap_or(false),
+            (None, None) => cfg!(windows),
+        }
+    }
+    /// Saves the whole journal (a new snapshot; the first call starts the
+    /// journal's log).
+    fn save(&self, journal: &mut Journal) -> Result<(), QfoError> {
+        let mut log = self.log.borrow_mut();
+        let res = match log.as_mut() {
+            Some(l) => l.snapshot(journal),
+            None => JournalLog::create(&self.opts.journal_dir, journal).map(|l| {
+                *log = Some(l);
+            }),
+        };
+        res.map_err(journal_save_error)
+    }
+
+    /// Records a change of entry `i` (one line appended to the log).
+    fn record(&self, journal: &mut Journal, i: usize) -> Result<(), QfoError> {
+        let mut log = self.log.borrow_mut();
+        if let Some(l) = log.as_mut() {
+            return l.record(journal, i).map_err(journal_save_error);
+        }
+        drop(log);
+        self.save(journal)
     }
 
     /// Loads a matching unfinished journal, or starts a new one. Leftover
@@ -324,6 +388,11 @@ impl Run<'_> {
                 let mut bak = path.clone().into_os_string();
                 bak.push(".bak");
                 let bak = PathBuf::from(bak);
+                // Its log goes with it, beside the backup.
+                let _ = std::fs::rename(
+                    crate::journal::log_path(&path),
+                    crate::journal::log_path(&bak),
+                );
                 let backup = std::fs::rename(&path, &bak)
                     .ok()
                     .and_then(|_| bak.file_name())
@@ -366,7 +435,7 @@ impl Run<'_> {
             let present: HashMap<String, u64> = self
                 .fs
                 .list(&plan.dest_dir)
-                .map_err(|e| dest_error(&e, self.fs, &plan.dest_dir, "listing the destination"))?
+                .map_err(|e| self.dest_err(&e, "listing the destination"))?
                 .into_iter()
                 .map(|f| (f.name.nfc().collect::<String>(), f.size))
                 .collect();
@@ -405,6 +474,7 @@ impl Run<'_> {
         if journal.dest_dir != self.plan.dest_dir {
             return;
         }
+        let same_plan = journal.plan_id == self.plan.id();
         for e in &journal.entries {
             if let Some(part) = &e.part_name {
                 if !part.ends_with(PART_SUFFIX) {
@@ -416,8 +486,23 @@ impl Run<'_> {
                 // name and recording the identity, it had written nothing
                 // yet, so only an empty file can be its own.
                 let ours = match (self.fs.file_info(&p), e.part_id) {
-                    (Ok((id, _)), Some(want)) => id == want,
-                    (Ok((_, len)), None) => len == 0,
+                    (Ok((id, _)), Some(want)) if id == want => true,
+                    (Ok((_, 0)), _) => true,
+                    // A drive that was unplugged and plugged in again can
+                    // give the same file another identity (a new device
+                    // number; FAT has no stable inode numbers at all), so
+                    // QA's resume after a real unplug failed with E112
+                    // (finding Q1). Such a file is still ours if all it
+                    // holds is a partial copy of this entry's source: then
+                    // removing it loses nothing.
+                    (Ok((_, len)), _) => {
+                        same_plan
+                            && self
+                                .plan
+                                .files
+                                .get(e.index)
+                                .is_some_and(|f| self.is_partial_copy(&p, len, f))
+                    }
                     (Err(_), _) => false,
                 };
                 if ours && self.fs.remove_file(&p).is_ok() {
@@ -425,6 +510,37 @@ impl Run<'_> {
                 }
             }
         }
+    }
+
+    /// Whether the regular file at `part` (`len` bytes) holds nothing but
+    /// a partial copy of `file`'s source: no longer than the source, and
+    /// every byte either the source's byte at that position or zero (data a
+    /// drive pulled out mid-write had not stored yet reads back as zeros).
+    fn is_partial_copy(&self, part: &Path, len: u64, file: &crate::plan::PlannedFile) -> bool {
+        if len > file.size {
+            return false;
+        }
+        let Ok((mut src, _)) = open_source(&file.source, file.source_id.as_ref()) else {
+            return false;
+        };
+        let Ok(mut dst) = self.fs.open_read(part) else {
+            return false;
+        };
+        let mut a = vec![0u8; 64 * 1024];
+        let mut b = vec![0u8; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let n = (left as usize).min(a.len());
+            if dst.read_exact(&mut a[..n]).is_err() || src.read_exact(&mut b[..n]).is_err() {
+                return false;
+            }
+            if a[..n].iter().zip(&b[..n]).any(|(x, y)| *x != *y && *x != 0) {
+                return false;
+            }
+            left -= n as u64;
+        }
+        // Nothing beyond the length looked at.
+        matches!(dst.read(&mut a[..1]), Ok(0))
     }
 
     fn go(self) -> Result<TransferReport, QfoError> {
@@ -436,6 +552,12 @@ impl Run<'_> {
             ));
         }
         if !self.fs.is_dir(&plan.dest_dir) {
+            if self.folder_removed() {
+                return Err(QfoError::new(
+                    ErrorCode::E119,
+                    "the destination folder is gone",
+                ));
+            }
             return Err(QfoError::new(
                 ErrorCode::E103,
                 "the destination is not connected",
@@ -474,13 +596,28 @@ impl Run<'_> {
                 ));
             }
         }
-        self.save(&journal)?;
+        self.save(&mut journal)?;
+        self.bytes_before.set(
+            journal
+                .entries
+                .iter()
+                .filter(|e| matches!(e.status, EntryStatus::Done | EntryStatus::Skipped))
+                .map(|e| e.size)
+                .sum(),
+        );
         self.sink.emit(Event::TransferStarted {
             files: plan.files.len(),
             total_bytes: plan.total_bytes,
             resume_from: start,
+            bytes_done: self.bytes_before.get(),
         });
 
+        // Earlier QFO files by folded name, looked up once per file.
+        let earlier: HashMap<String, ManifestEntry> = manifest
+            .by_name()
+            .into_iter()
+            .map(|(k, e)| (k, e.clone()))
+            .collect();
         let mut planned = NameSet::new();
         for f in &plan.files {
             planned.insert(&f.dest_name);
@@ -499,7 +636,7 @@ impl Run<'_> {
                 continue;
             }
             if !self.control.wait_while_paused(self.sink) {
-                self.save(&journal)?;
+                self.save(&mut journal)?;
                 return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled").at(i));
             }
             let times = plan.method.sets_times().then(|| {
@@ -513,26 +650,35 @@ impl Run<'_> {
             match self.copy_one(
                 i,
                 &mut journal,
-                &manifest,
+                &earlier,
                 &planned,
                 times,
                 &mut buf,
                 &mut done_bytes,
                 started,
             ) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if journal.entries[i].status == EntryStatus::Skipped {
+                        let before = self.bytes_before.get();
+                        self.bytes_before.set(before + journal.entries[i].size);
+                    }
+                }
                 Err(e) => {
                     let e = e.at(i);
                     // Remove our partial file if the drive still lets us.
+                    // Only a removal that worked forgets it: a file that
+                    // "does not exist" because the drive is gone is still
+                    // there when it comes back, and the journal must keep
+                    // saying it is ours so a resume cleans it up (Q1).
                     if let Some(part) = journal.entries[i].part_name.clone() {
                         let p = plan.dest_dir.join(&part);
-                        if self.fs.remove_file(&p).is_ok() || !self.fs.exists(&p).unwrap_or(true) {
+                        if self.fs.remove_file(&p).is_ok() {
                             journal.entries[i].part_name = None;
                             journal.entries[i].part_id = None;
                             journal.entries[i].status = EntryStatus::Pending;
                         }
                     }
-                    self.save(&journal)?;
+                    self.record(&mut journal, i)?;
                     return Err(e);
                 }
             }
@@ -560,9 +706,7 @@ impl Run<'_> {
                 let res = self.fs.set_times(&plan.dest_dir.join(name), &times);
                 // A skipped file that refuses new times was reported already.
                 if e.status == EntryStatus::Done {
-                    res.map_err(|e| {
-                        dest_error(&e, self.fs, &plan.dest_dir, "setting the file time").at(i)
-                    })?;
+                    res.map_err(|e| self.dest_err(&e, "setting the file time").at(i))?;
                 }
             }
         }
@@ -572,7 +716,7 @@ impl Run<'_> {
             None => None,
         };
         journal.completed = true;
-        self.save(&journal)?;
+        self.save(&mut journal)?;
 
         // Every new file is in place and verified: now, and only now, the
         // earlier set may go. Then the manifest records the new set.
@@ -633,7 +777,7 @@ impl Run<'_> {
         &self,
         i: usize,
         journal: &mut Journal,
-        manifest: &Manifest,
+        manifest: &HashMap<String, ManifestEntry>,
         planned: &NameSet,
         times: Option<Times>,
         buf: &mut [u8],
@@ -671,7 +815,7 @@ impl Run<'_> {
         let exists = |n: &str| {
             self.fs
                 .exists(&dest.join(n))
-                .map_err(|e| dest_error(&e, self.fs, dest, "checking the destination"))
+                .map_err(|e| self.dest_err(&e, "checking the destination"))
         };
         if let Some(prev) = journal.entries[i].final_name.clone() {
             // An earlier run may have renamed this file into place just before
@@ -693,7 +837,7 @@ impl Run<'_> {
                     if let Some(t) = &times {
                         self.fs
                             .set_times(&dest.join(&prev), t)
-                            .map_err(|e| dest_error(&e, self.fs, dest, "setting the file time"))?;
+                            .map_err(|e| self.dest_err(&e, "setting the file time"))?;
                     }
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Done;
@@ -701,7 +845,7 @@ impl Run<'_> {
                     e.part_id = None;
                     e.hash = Some(src_hash.to_hex().to_string());
                     e.read_back = Some(read_back);
-                    self.save(journal)?;
+                    self.record(journal, i)?;
                     self.sink.emit(Event::FileDone {
                         index: i,
                         name: prev,
@@ -711,6 +855,31 @@ impl Run<'_> {
                     return Ok(());
                 }
             }
+        }
+        if exists(&name)? && self.already_copied(&name, &mut src, meta0.len(), manifest, buf)? {
+            // QFO copied exactly this file here before, and it is unchanged:
+            // it is skipped whatever the conflict choice, never copied
+            // again as "name (2)" (finding R11).
+            let mut reason = "already copied by an earlier transfer".to_string();
+            if let Some(t) = &times {
+                if self.fs.set_times(&dest.join(&name), t).is_err() {
+                    reason.push_str(
+                        "; its time could not be changed, so players may show it out of order",
+                    );
+                }
+            }
+            let hash = manifest.get(&fold_key(&name)).map(|m| m.hash.clone());
+            let e = &mut journal.entries[i];
+            e.status = EntryStatus::Skipped;
+            e.final_name = Some(name.clone());
+            e.hash = hash;
+            self.record(journal, i)?;
+            self.sink.emit(Event::FileSkipped {
+                index: i,
+                name,
+                reason,
+            });
+            return Ok(());
         }
         if exists(&name)? {
             // A file an earlier QFO transfer wrote, unchanged since: with
@@ -737,7 +906,7 @@ impl Run<'_> {
                     let e = &mut journal.entries[i];
                     e.status = EntryStatus::Skipped;
                     e.final_name = Some(name.clone());
-                    self.save(journal)?;
+                    self.record(journal, i)?;
                     self.sink.emit(Event::FileSkipped {
                         index: i,
                         name,
@@ -785,7 +954,7 @@ impl Run<'_> {
             e.part_id = None;
             e.final_name = Some(name.clone());
         }
-        self.save(journal)?;
+        self.record(journal, i)?;
         self.sink.emit(Event::FileStarted {
             index: i,
             name: name.clone(),
@@ -805,13 +974,13 @@ impl Run<'_> {
             Err(e) => {
                 journal.entries[i].part_name = None;
                 journal.entries[i].part_id = None;
-                return Err(dest_error(&e, self.fs, dest, "creating a file"));
+                return Err(self.dest_err(&e, "creating a file"));
             }
         };
         // Record which file is ours before writing anything into it.
         if let Ok((id, _)) = self.fs.file_info(&part) {
             journal.entries[i].part_id = Some(id);
-            self.save(journal)?;
+            self.record(journal, i)?;
         }
         let mut hasher = blake3::Hasher::new();
         let mut copied: u64 = 0;
@@ -827,7 +996,7 @@ impl Run<'_> {
             };
             hasher.update(&buf[..n]);
             out.write_all(&buf[..n])
-                .map_err(|e| dest_error(&e, self.fs, dest, "writing"))?;
+                .map_err(|e| self.dest_err(&e, "writing"))?;
             copied += n as u64;
             *done_bytes += n as u64;
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -835,14 +1004,14 @@ impl Run<'_> {
                 index: i,
                 file_bytes: copied,
                 file_size: meta0.len(),
-                bytes_done: *done_bytes,
+                bytes_done: self.bytes_before.get() + *done_bytes,
                 bytes_total: plan.total_bytes,
                 bytes_per_sec: (*done_bytes as f64 / elapsed) as u64,
             });
         }
         out.flush()
             .and_then(|_| out.sync_all())
-            .map_err(|e| dest_error(&e, self.fs, dest, "saving"))?;
+            .map_err(|e| self.dest_err(&e, "saving"))?;
         drop(out);
 
         // The source must not have changed while it was read (checked on
@@ -865,10 +1034,10 @@ impl Run<'_> {
             let mut v = self
                 .fs
                 .open_verify(&part)
-                .map_err(|e| dest_error(&e, self.fs, dest, "reading back"))?;
+                .map_err(|e| self.dest_err(&e, "reading back"))?;
             let back = self
                 .hash(&mut v.reader, buf)
-                .map_err(|e| self.or_cancelled(dest_error(&e, self.fs, dest, "reading back")))?;
+                .map_err(|e| self.or_cancelled(self.dest_err(&e, "reading back")))?;
             if back != hash {
                 return Err(QfoError::new(
                     ErrorCode::E108,
@@ -880,14 +1049,14 @@ impl Run<'_> {
         if let Some(t) = &times {
             self.fs
                 .set_times(&part, t)
-                .map_err(|e| dest_error(&e, self.fs, dest, "setting the file time"))?;
+                .map_err(|e| self.dest_err(&e, "setting the file time"))?;
         }
         self.fs
             .rename(&part, &target)
-            .map_err(|e| dest_error(&e, self.fs, dest, "renaming"))?;
+            .map_err(|e| self.dest_err(&e, "renaming"))?;
         self.fs
             .sync_dir(dest)
-            .map_err(|e| dest_error(&e, self.fs, dest, "saving the folder"))?;
+            .map_err(|e| self.dest_err(&e, "saving the folder"))?;
 
         let e = &mut journal.entries[i];
         e.status = EntryStatus::Done;
@@ -896,7 +1065,7 @@ impl Run<'_> {
         e.hash = Some(hash.to_hex().to_string());
         e.size = copied;
         e.read_back = read_back;
-        self.save(journal)?;
+        self.record(journal, i)?;
         self.sink.emit(Event::FileDone {
             index: i,
             name,
@@ -924,15 +1093,48 @@ impl Run<'_> {
     /// Whether `name` in the destination is a file an earlier QFO transfer
     /// wrote, unchanged since (same BLAKE3 as recorded), and the user asked
     /// to replace the earlier set.
-    fn replaceable_earlier(&self, name: &str, manifest: &Manifest, buf: &mut [u8]) -> bool {
+    /// Whether the file at `name` is one an earlier QFO transfer wrote
+    /// (the manifest knows it), unchanged since, with the same contents as
+    /// the source. Leaves `src` at its start.
+    fn already_copied(
+        &self,
+        name: &str,
+        src: &mut std::fs::File,
+        src_len: u64,
+        manifest: &HashMap<String, ManifestEntry>,
+        buf: &mut [u8],
+    ) -> Result<bool, QfoError> {
+        let Some(entry) = manifest.get(&fold_key(name)) else {
+            return Ok(false);
+        };
+        if entry.size != src_len {
+            return Ok(false);
+        }
+        let src_hash = self
+            .hash(src, buf)
+            .map_err(|e| self.or_cancelled(source_error(&e, "reading the source failed")))?;
+        src.seek(SeekFrom::Start(0))
+            .map_err(|e| source_error(&e, "reading the source failed"))?;
+        if src_hash.to_hex().as_str() != entry.hash {
+            return Ok(false);
+        }
+        let unchanged = self.earlier_unchanged(entry, &self.plan.dest_dir.join(name), buf);
+        if self.control.is_cancelled() {
+            return Err(QfoError::new(ErrorCode::E111, "the transfer was cancelled"));
+        }
+        Ok(matches!(unchanged, Ok(true)))
+    }
+
+    fn replaceable_earlier(
+        &self,
+        name: &str,
+        manifest: &HashMap<String, ManifestEntry>,
+        buf: &mut [u8],
+    ) -> bool {
         if !self.opts.replace_earlier || !self.opts.verify {
             return false;
         }
-        let Some(entry) = manifest
-            .by_name()
-            .get(&fold_key(name))
-            .map(|e| (*e).clone())
-        else {
+        let Some(entry) = manifest.get(&fold_key(name)).cloned() else {
             return false;
         };
         matches!(
@@ -987,22 +1189,24 @@ impl Run<'_> {
             current.insert(fold_key(name));
         }
         let mut removed = Vec::new();
+        let mut forget = Vec::new();
         for entry in manifest.files.clone() {
             if self.control.is_cancelled() {
                 break;
             }
-            if current.contains(&fold_key(&entry.name)) {
+            let key = fold_key(&entry.name);
+            if current.contains(&key) {
                 continue;
             }
             let path = dest.join(&entry.name);
             if !self.fs.exists(&path).unwrap_or(true) {
-                manifest.forget(&entry.name);
+                forget.push(key);
                 continue;
             }
             match self.earlier_unchanged(&entry, &path, buf) {
                 Ok(true) => {
                     if self.fs.remove_file(&path).is_ok() {
-                        manifest.forget(&entry.name);
+                        forget.push(key);
                         self.sink.emit(Event::EarlierFileRemoved {
                             name: entry.name.clone(),
                         });
@@ -1010,10 +1214,11 @@ impl Run<'_> {
                     }
                 }
                 // Changed since QFO wrote it: not QFO's any more.
-                Ok(false) => manifest.forget(&entry.name),
+                Ok(false) => forget.push(key),
                 Err(_) => {}
             }
         }
+        manifest.forget_all(forget);
         if !removed.is_empty() {
             let _ = self.fs.sync_dir(dest);
         }
@@ -1040,7 +1245,7 @@ impl Run<'_> {
             .collect();
         let text = m3u8(&entries);
         let part = dest.join(format!("{name}{PART_SUFFIX}"));
-        let err = |e: io::Error| dest_error(&e, self.fs, dest, "writing the playlist");
+        let err = |e: io::Error| self.dest_err(&e, "writing the playlist");
         if self.fs.exists(&part).unwrap_or(false) {
             return Err(QfoError::new(
                 ErrorCode::E112,

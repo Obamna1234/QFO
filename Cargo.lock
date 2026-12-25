@@ -2245,13 +2245,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "qfo"
+name = "qfo-app"
 version = "0.1.0"
 dependencies = [
+ "gtk",
  "qfo-core",
+ "qfo-devices",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
 ]
 
 [[package]]
@@ -2281,6 +2286,11 @@ dependencies = [
 [[package]]
 name = "qfo-devices"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "qfo-log"

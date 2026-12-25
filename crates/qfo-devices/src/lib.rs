@@ -1,5 +1,16 @@
 //! QFO device detection: USB sticks, external drives, SD cards and phones.
-//! Milestone 1 is a scaffold; detection arrives in a later milestone.
+//!
+//! Milestone 3 lists plain drives (mounted volumes) and watches for drives
+//! being plugged in or removed ([`volumes`], [`watch`]). Phones (MTP) come
+//! in milestone 4. Nothing here opens files on a drive or talks to the
+//! network: it only asks the operating system which volumes are mounted and
+//! how full they are.
+
+pub mod volumes;
+pub mod watch;
+
+pub use volumes::{comparable_path, list_volumes, music_folder, volume_for, Volume, VolumeKind};
+pub use watch::{watch_volumes, VolumeWatch};
 
 /// The kind of storage a source or destination lives on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

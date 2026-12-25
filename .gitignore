@@ -1,6 +1,8 @@
 /target
 /dist
+/dist-mock
 /node_modules
+/ui/node_modules
 /src-tauri/gen
 /src-tauri/target
 *.part

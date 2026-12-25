@@ -168,3 +168,87 @@ fn queue_file_of_the_scan_limit_loads() {
         q.tracks()
     );
 }
+
+/// Q2: recording a 100,000-file transfer in the manifest is linear (it was
+/// quadratic: minutes at the end of a large transfer).
+#[test]
+fn manifest_of_a_hundred_thousand_files() {
+    use qfo_core::manifest::{Manifest, ManifestEntry};
+    let dest = PathBuf::from(if cfg!(windows) { "C:\\d" } else { "/d" });
+    let mut m = Manifest::new(&dest);
+    let t = Instant::now();
+    m.record_all((0..N).map(|i| ManifestEntry {
+        name: format!("{:06} - Track {i}.mp3", i + 1),
+        size: i as u64,
+        hash: "00".repeat(32),
+    }));
+    // Again, half of them renamed only in case: replaced, not added.
+    m.record_all((0..N / 2).map(|i| ManifestEntry {
+        name: format!("{:06} - TRACK {i}.MP3", i + 1),
+        size: 1,
+        hash: "11".repeat(32),
+    }));
+    assert_eq!(m.files.len(), N);
+    println!("manifest record 150,000: {:?}", t.elapsed());
+    assert!(t.elapsed().as_secs() < 30);
+}
+
+/// Q2: transfer speed must not fall with the length of the queue (the
+/// journal was rewritten in full several times per file: 100,000 tiny
+/// files ran at about 20 files/s). Copies 2,000 and then 20,000 tiny files
+/// into a temporary folder and compares files per second. Slow in debug
+/// builds, so ignored by default:
+///
+/// ```sh
+/// cargo test --release -p qfo-core --test perf -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore]
+fn transfer_rate_does_not_fall_with_queue_length() {
+    use qfo_core::destfs::StdFs;
+    use qfo_core::events::NullSink;
+    use qfo_core::plan::{plan, OrderMethod, PlanOptions};
+    use qfo_core::scan::{scan, ScanOptions};
+    use qfo_core::transfer::{TransferControl, TransferEngine, TransferOptions};
+    let wav = include_bytes!("fixtures/tiny.wav");
+    let rate = |n: usize| {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        for i in 0..n {
+            let dir = src.join(format!("{:03}", i / 1000));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut b = wav.to_vec();
+            let tag = i.to_string();
+            let l = b.len();
+            b[l - tag.len()..].copy_from_slice(tag.as_bytes());
+            std::fs::write(dir.join(format!("{:04} - t{i}.wav", i % 1000)), b).unwrap();
+        }
+        let report = scan(&[src], &ScanOptions::default(), &NullSink);
+        let mut q = Queue::new();
+        q.push(report.files.into_iter().map(Into::into).collect());
+        let dest = t.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let p = plan(
+            q.tracks(),
+            &dest,
+            &PlanOptions::new(OrderMethod::NumberedPrefix),
+            &StdFs,
+        )
+        .unwrap();
+        let o = TransferOptions::new(t.path().join("j"));
+        let start = Instant::now();
+        let r = TransferEngine::new()
+            .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
+            .unwrap();
+        assert_eq!(r.copied, n);
+        let per_sec = n as f64 / start.elapsed().as_secs_f64();
+        println!("{n} files: {per_sec:.0} files/s");
+        per_sec
+    };
+    let small = rate(2_000);
+    let large = rate(20_000);
+    assert!(
+        large * 2.0 >= small,
+        "20,000 files at {large:.0}/s, 2,000 at {small:.0}/s"
+    );
+}

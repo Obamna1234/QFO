@@ -32,6 +32,9 @@ pub struct ScanOptions {
     pub max_entries: usize,
     /// Whether to read tags (off for quick listings).
     pub read_tags: bool,
+    /// The network mounts to stay out of (None: this computer's, read when
+    /// the scan starts).
+    pub places: Option<crate::fsinfo::Places>,
 }
 
 impl Default for ScanOptions {
@@ -41,6 +44,7 @@ impl Default for ScanOptions {
             max_files: 200_000,
             max_entries: 2_000_000,
             read_tags: true,
+            places: None,
         }
     }
 }
@@ -78,6 +82,7 @@ struct Walker<'a> {
     opts: &'a ScanOptions,
     sink: &'a dyn EventSink,
     roots: Vec<PathBuf>,
+    places: crate::fsinfo::Places,
     visited_dirs: HashSet<PathBuf>,
     seen_files: HashSet<PathBuf>,
     entries: usize,
@@ -181,6 +186,16 @@ impl Walker<'_> {
         depth: usize,
         stack: &mut Vec<(PathBuf, usize)>,
     ) {
+        // A network share mounted inside a chosen folder is never entered
+        // (finding R5). Checked before the path is touched.
+        if self.places.is_network(path) {
+            self.issue(
+                ScanIssueKind::NotLocal,
+                path,
+                Some("network drives and shares are not supported".into()),
+            );
+            return;
+        }
         let lmeta = match fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) => {
@@ -214,6 +229,14 @@ impl Walker<'_> {
         };
         if !self.within_roots(&canonical) {
             self.issue(ScanIssueKind::LinkOutsideRoots, path, None);
+            return;
+        }
+        if is_link && self.places.is_network(&canonical) {
+            self.issue(
+                ScanIssueKind::NotLocal,
+                path,
+                Some("the link leads to a network drive or share".into()),
+            );
             return;
         }
         let meta = if is_link {
@@ -292,6 +315,10 @@ pub fn scan(roots: &[PathBuf], opts: &ScanOptions, sink: &dyn EventSink) -> Scan
         opts,
         sink,
         roots: Vec::new(),
+        places: opts
+            .places
+            .clone()
+            .unwrap_or_else(crate::fsinfo::Places::read),
         visited_dirs: HashSet::new(),
         seen_files: HashSet::new(),
         entries: 0,
@@ -302,7 +329,7 @@ pub fn scan(roots: &[PathBuf], opts: &ScanOptions, sink: &dyn EventSink) -> Scan
     for r in roots {
         // Checked before touching the path: a network path would connect
         // to another computer.
-        if !crate::fsinfo::is_local_path(r) {
+        if w.places.is_network(r) {
             w.issue(
                 ScanIssueKind::NotLocal,
                 r,

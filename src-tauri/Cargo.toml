@@ -1,5 +1,8 @@
 [package]
-name = "qfo"
+# The desktop app. Its binary is `qfo-app`, so it never overwrites the
+# command-line tool's `qfo` in target/ (finding Q13); installers still call
+# the app QFO (productName in tauri.conf.json).
+name = "qfo-app"
 description = "QFO (Quick File Organiser): order-preserving music transfer"
 version.workspace = true
 edition.workspace = true
@@ -16,3 +19,14 @@ tauri-build = { version = "2", features = [] }
 qfo-core = { path = "../crates/qfo-core" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+qfo-devices = { path = "../crates/qfo-devices" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+
+# Already part of Tauri on Linux (no new crate): used to free the file
+# dialogs rfd leaves behind (finding Q3, see `commands::release_dialogs`).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
+[dev-dependencies]
+tempfile = "3.27.0"

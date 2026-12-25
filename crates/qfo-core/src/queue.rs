@@ -168,6 +168,36 @@ impl Queue {
         self.tracks.iter().find(|t| t.id == id)
     }
 
+    /// The ids of tracks whose title, artist, album artist, album or file
+    /// name contains every word of `query` (case-insensitive), in queue
+    /// order. An empty query matches every track.
+    pub fn search(&self, query: &str) -> Vec<TrackId> {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if words.is_empty() {
+            return self.ids();
+        }
+        self.tracks
+            .iter()
+            .filter(|t| {
+                let tg = &t.tags;
+                let hay = [
+                    tg.title.as_deref(),
+                    tg.artist.as_deref(),
+                    tg.album_artist.as_deref(),
+                    tg.album.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(std::iter::once(t.file_name().as_str()))
+                .collect::<Vec<_>>()
+                .join("\u{1f}")
+                .to_lowercase();
+                words.iter().all(|w| hay.contains(w.as_str()))
+            })
+            .map(|t| t.id)
+            .collect()
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -437,6 +467,14 @@ impl Queue {
     /// plan reports them. Use [`Queue::outside_roots`] to warn about files
     /// outside the folders the user chose.
     pub fn load(path: &Path) -> Result<Queue, QfoError> {
+        Self::load_in(path, &crate::fsinfo::Places::read())
+    }
+
+    /// [`Queue::load`], refusing the queue file and listed files on the
+    /// network mounts in `places`. Checked before touching anything: QFO
+    /// reads nothing from another computer (finding R5).
+    pub fn load_in(path: &Path, places: &crate::fsinfo::Places) -> Result<Queue, QfoError> {
+        places.check(path, "The queue file")?;
         let f = std::fs::File::open(path)
             .map_err(|e| queue_error(format!("cannot open the queue file: {e}")))?;
         let mut bytes = Vec::new();
@@ -445,6 +483,7 @@ impl Queue {
             .map_err(|e| queue_error(format!("cannot read the queue file: {e}")))?;
         let q = Self::from_json(&bytes)?;
         for t in &q.tracks {
+            places.check(&t.path, "The queue file lists a file that")?;
             check_source_file(&t.path)?;
         }
         Ok(q)
@@ -631,6 +670,23 @@ mod tests {
                 .collect(),
         );
         q
+    }
+
+    #[test]
+    fn search_matches_every_word_in_tags_and_names() {
+        let mut q = abc(3);
+        let ids = q.ids();
+        let mut t = nt("Other");
+        t.tags.title = Some("Neon Harbour".into());
+        t.tags.artist = Some("The Paper Lanterns".into());
+        let id = q.push(vec![t])[0];
+        assert_eq!(q.search(""), q.ids());
+        assert_eq!(q.search("  "), q.ids());
+        assert_eq!(q.search("neon"), vec![id]);
+        assert_eq!(q.search("PAPER harbour"), vec![id]);
+        assert_eq!(q.search("paper zebra"), Vec::<TrackId>::new());
+        assert_eq!(q.search("b.mp3"), vec![ids[1]]);
+        assert_eq!(q.search("other"), vec![id], "file names count");
     }
 
     #[test]

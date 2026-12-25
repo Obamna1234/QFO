@@ -378,6 +378,288 @@ fn resume_after_disconnect() {
     assert!(v.ok(), "{:?}", v.problems);
 }
 
+/// A drive that is really pulled out: unlike [`FaultyFs`], whose calls
+/// fail, the destination's files then simply "do not exist" (the mount point
+/// is empty), and removing them fails with "not found".
+struct Unplugged(FaultyFs);
+
+impl qfo_core::destfs::DestFs for Unplugged {
+    fn create_new(&self, p: &Path) -> std::io::Result<Box<dyn qfo_core::destfs::DestFile>> {
+        self.0.create_new(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        self.0.open_read(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.0.rename(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        if self.0.is_disconnected() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        self.0.remove_file(p)
+    }
+    fn exists(&self, p: &Path) -> std::io::Result<bool> {
+        if self.0.is_disconnected() {
+            return Ok(false);
+        }
+        self.0.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        !self.0.is_disconnected() && self.0.is_dir(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.0.sync_dir(p)
+    }
+    fn set_times(&self, p: &Path, t: &qfo_core::destfs::Times) -> std::io::Result<()> {
+        self.0.set_times(p, t)
+    }
+    fn list(&self, p: &Path) -> std::io::Result<Vec<qfo_core::destfs::ListedFile>> {
+        self.0.list(p)
+    }
+    fn free_bytes(&self, p: &Path) -> std::io::Result<u64> {
+        self.0.free_bytes(p)
+    }
+}
+
+/// Deletes the destination folder when the third file is created.
+struct RemovesFolder {
+    dest: PathBuf,
+    created: std::sync::atomic::AtomicUsize,
+}
+
+impl qfo_core::destfs::DestFs for RemovesFolder {
+    fn create_new(&self, p: &Path) -> std::io::Result<Box<dyn qfo_core::destfs::DestFile>> {
+        if self
+            .created
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 2
+        {
+            fs::remove_dir_all(&self.dest).unwrap();
+        }
+        StdFs.create_new(p)
+    }
+    fn open_read(&self, p: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        StdFs.open_read(p)
+    }
+    fn rename(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        StdFs.rename(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.remove_file(p)
+    }
+    fn exists(&self, p: &Path) -> std::io::Result<bool> {
+        StdFs.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        StdFs.is_dir(p)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        StdFs.sync_dir(p)
+    }
+    fn set_times(&self, p: &Path, t: &qfo_core::destfs::Times) -> std::io::Result<()> {
+        StdFs.set_times(p, t)
+    }
+    fn list(&self, p: &Path) -> std::io::Result<Vec<qfo_core::destfs::ListedFile>> {
+        StdFs.list(p)
+    }
+    fn free_bytes(&self, p: &Path) -> std::io::Result<u64> {
+        StdFs.free_bytes(p)
+    }
+    fn volume_id(&self, p: &Path) -> Option<u64> {
+        StdFs.volume_id(p)
+    }
+}
+
+/// Q11: a destination folder deleted mid-transfer is reported as removed
+/// (QFO-E119), not as a disconnected drive; an unplugged drive still says
+/// QFO-E103 (see `resume_after_unplug_and_replug`).
+#[test]
+fn a_removed_destination_folder_is_not_a_disconnect() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    let jdir = t.path().join("journal");
+    let removes = RemovesFolder {
+        dest: p.dest_dir.clone(),
+        created: Default::default(),
+    };
+    let err = TransferEngine::new()
+        .run(
+            &p,
+            &removes,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::E119, "{err}");
+    assert!(err.message.contains("deleted or moved"), "{}", err.message);
+    // Starting again while it is still gone says the same.
+    let again = TransferEngine::new()
+        .run(
+            &p,
+            &StdFs,
+            &opts(&jdir),
+            &TransferControl::default(),
+            &NullSink,
+        )
+        .unwrap_err();
+    assert_eq!(again.code, ErrorCode::E119);
+}
+
+/// Q1: after a real unplug and replug, resume removes QFO's own partial
+/// file even though the drive said it was gone when the copy failed, and
+/// even though the file now has another identity (a new device number, or
+/// FAT's unstable inode numbers) and its unflushed tail reads as zeros.
+/// A same-named file with other contents is still never removed.
+#[test]
+fn resume_after_unplug_and_replug() {
+    for foreign in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let q = simple_queue(t.path(), 4);
+        let dest = t.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let jdir = t.path().join("journal");
+        let p = plan(
+            q.tracks(),
+            &dest,
+            &PlanOptions::new(OrderMethod::NumberedPrefix),
+            &StdFs,
+        )
+        .unwrap();
+        let size = p.files[0].size;
+        let unplugged = Unplugged(FaultyFs::new(Faults {
+            disconnect_after_bytes: Some(size * 2 + size / 2),
+            ..Faults::default()
+        }));
+        let mut o = opts(&jdir);
+        o.chunk_size = 4096;
+        let err = TransferEngine::new()
+            .run(&p, &unplugged, &o, &TransferControl::default(), &NullSink)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::E103);
+        let parts = part_files(&dest);
+        assert_eq!(parts.len(), 1);
+        // The journal still knows the partial file is QFO's.
+        let j = Journal::load(&jdir).unwrap().unwrap();
+        assert_eq!(j.entries[2].part_name.as_deref(), Some(parts[0].as_str()));
+        assert!(j.entries[2].part_id.is_some());
+
+        // Replugged: the same file comes back as another inode, its last
+        // chunk never reached the flash and reads as zeros.
+        let part = dest.join(&parts[0]);
+        let mut bytes = fs::read(&part).unwrap();
+        if foreign {
+            bytes[0] ^= 0xFF;
+        }
+        let n = bytes.len();
+        bytes[n - 100..].fill(0);
+        let moved = dest.join("moved");
+        fs::write(&moved, &bytes).unwrap();
+        fs::remove_file(&part).unwrap();
+        fs::rename(&moved, &part).unwrap();
+
+        let sink = VecSink::new();
+        let r = TransferEngine::new().run(&p, &StdFs, &o, &TransferControl::default(), &sink);
+        if foreign {
+            assert_eq!(r.unwrap_err().code, ErrorCode::E112);
+            assert_eq!(fs::read(&part).unwrap(), bytes);
+        } else {
+            let r = r.unwrap();
+            assert_eq!(r.resumed_from, 2);
+            assert_eq!(r.copied, 4);
+            assert!(part_files(&dest).is_empty());
+            assert!(sink
+                .events()
+                .iter()
+                .any(|e| matches!(e, Event::PartCleanedUp { .. })));
+            assert!(verify_destination(&r.journal, &StdFs).ok());
+            // Q8: progress counts on from the two files already there.
+            let ev = sink.events();
+            let started = ev.iter().find_map(|e| match e {
+                Event::TransferStarted { bytes_done, .. } => Some(*bytes_done),
+                _ => None,
+            });
+            assert_eq!(started, Some(size * 2));
+            let done: Vec<u64> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Progress { bytes_done, .. } => Some(*bytes_done),
+                    _ => None,
+                })
+                .collect();
+            assert!(done.first().is_some_and(|&b| b > size * 2), "{done:?}");
+            assert!(done.windows(2).all(|w| w[0] <= w[1]));
+            assert_eq!(done.last(), Some(&p.total_bytes));
+        }
+    }
+}
+
+/// Q12: a partial file left by a run that was stopped mid-file does not
+/// count against the free space, and files already copied need none.
+#[test]
+fn leftover_parts_and_done_files_do_not_count_against_free_space() {
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 4);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let jdir = t.path().join("journal");
+    let mut po = PlanOptions::new(OrderMethod::NumberedPrefix);
+    po.journal_dir = Some(jdir.clone());
+    let p = plan(q.tracks(), &dest, &po, &StdFs).unwrap();
+    let size = p.files[0].size;
+    let unplugged = Unplugged(FaultyFs::new(Faults {
+        disconnect_after_bytes: Some(size * 2 + size / 2),
+        ..Faults::default()
+    }));
+    let mut o = opts(&jdir);
+    o.chunk_size = 4096;
+    TransferEngine::new()
+        .run(&p, &unplugged, &o, &TransferControl::default(), &NullSink)
+        .unwrap_err();
+    let parts = part_files(&dest);
+    assert_eq!(parts.len(), 1);
+    let part = fs::metadata(dest.join(&parts[0])).unwrap().len();
+    assert!(part > 0);
+
+    // What the drive reports as free already lacks the partial file.
+    let need = size * 2 + p.margin_bytes;
+    let with_free = |free: u64| {
+        let fs = FaultyFs::new(Faults {
+            free_bytes: Some(free),
+            ..Faults::default()
+        });
+        plan(q.tracks(), &dest, &po, &fs).unwrap()
+    };
+    let p2 = with_free(need - part);
+    assert_eq!(p2.resume.map(|r| r.done), Some(2));
+    assert_eq!(p2.reclaim_bytes, part);
+    assert_eq!(p2.fits(), Some(true));
+    assert!(
+        !p2.issues.iter().any(|i| i.code == ErrorCode::E104),
+        "{:?}",
+        p2.issues
+    );
+    let p3 = with_free(need - part - 1);
+    assert_eq!(p3.fits(), Some(false));
+    assert!(p3.issues.iter().any(|i| i.code == ErrorCode::E104));
+    // The transfer removes the part before it checks the space again.
+    let r = TransferEngine::new()
+        .run(&p2, &StdFs, &o, &TransferControl::default(), &NullSink)
+        .unwrap();
+    assert_eq!(r.copied, 4);
+    assert!(part_files(&dest).is_empty());
+}
+
 #[test]
 fn disconnect_before_a_file_starts() {
     let t = tempfile::tempdir().unwrap();
@@ -1045,14 +1327,15 @@ fn earlier_transfer_files_can_be_replaced() {
     );
     assert!(verify_destination(&r.journal, &StdFs).ok());
 
-    // Running week 2 again: same-named earlier files are replaced, not
-    // copied again as "(2)"; without the option they are kept beside.
-    let (_, r) = run(&q2, true);
-    assert_eq!(r.copied, 2);
-    assert!(!dir_names(&dest).iter().any(|n| n.contains("(2)")));
-    let (_, r) = run(&q2, false);
-    assert_eq!(r.copied, 2);
-    assert!(dir_names(&dest).iter().any(|n| n.contains("(2)")));
+    // Running week 2 again: the files QFO already copied, unchanged, are
+    // skipped, never copied again as "(2)", with or without the option
+    // (R11).
+    for replace in [true, false] {
+        let (_, r) = run(&q2, replace);
+        assert_eq!((r.copied, r.skipped), (0, 2));
+        assert!(!dir_names(&dest).iter().any(|n| n.contains("(2)")));
+        assert!(verify_destination(&r.journal, &StdFs).ok());
+    }
     // The manifest only lists files QFO wrote.
     let m = qfo_core::manifest::Manifest::load_for(&jdir, &p2.dest_dir);
     assert!(m
@@ -1436,7 +1719,8 @@ fn resume_after_the_queue_changed() {
         .run(&p2, &StdFs, &o, &TransferControl::default(), &NullSink)
         .unwrap();
     assert_eq!(r.resumed_from, 0);
-    assert_eq!(r.copied, 3);
+    // "002 - b" is already there, exactly as the stopped run copied it.
+    assert_eq!((r.copied, r.skipped), (2, 1));
     assert!(part_files(&dest).is_empty());
     // Only the new set, in the new numbering, is left.
     let names: Vec<String> = r.files.iter().map(|f| f.name.clone()).collect();
@@ -1715,4 +1999,121 @@ fn completed_journal_starts_a_new_transfer() {
         .run(&p, &StdFs, &o, &TransferControl::default(), &NullSink)
         .unwrap();
     assert_eq!((r.copied, r.skipped, r.resumed_from), (0, 2, 0));
+}
+
+/// Q2: the journal is a snapshot plus an append-only log. Loading replays
+/// the log; an unfinished last line (a crash mid-append) is ignored; a log
+/// left from an older snapshot is never replayed; a log that does not fit
+/// the snapshot, or names an unsafe file, is "damaged" (E113); the log is
+/// compacted into the snapshot once it grows as large as the snapshot.
+#[test]
+fn journal_log_replay_and_crash_points() {
+    use qfo_core::journal::{log_path, JournalLog};
+    let t = tempfile::tempdir().unwrap();
+    let q = simple_queue(t.path(), 3);
+    let dest = t.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    let p = plan(
+        q.tracks(),
+        &dest,
+        &PlanOptions::new(OrderMethod::NumberedPrefix),
+        &StdFs,
+    )
+    .unwrap();
+    // Journals are keyed by the canonical destination, as the planner and
+    // the app give it (`/private/var/...` for a macOS temp folder).
+    let dest = p.dest_dir.clone();
+    let jdir = t.path().join("j");
+    let jpath = Journal::path_for(&jdir, &dest);
+    let lpath = log_path(&jpath);
+    let mut j = Journal::new(&p, 1_000_000_000);
+    let mut log = JournalLog::create(&jdir, &mut j).unwrap();
+    let snapshot = fs::read(&jpath).unwrap();
+    j.entries[0].status = EntryStatus::Done;
+    j.entries[0].final_name = Some(j.entries[0].planned_name.clone());
+    j.entries[0].hash = Some("ab".repeat(32));
+    log.record(&mut j, 0).unwrap();
+    j.entries[1].status = EntryStatus::InProgress;
+    j.entries[1].part_name = Some(format!("{}.qfo-part", j.entries[1].planned_name));
+    log.record(&mut j, 1).unwrap();
+    // The snapshot was not rewritten; the changes are in the log.
+    assert_eq!(fs::read(&jpath).unwrap(), snapshot);
+    let back = Journal::load_for(&jdir, &dest).unwrap().unwrap();
+    assert_eq!(back.entries, j.entries);
+
+    let good_log = fs::read(&lpath).unwrap();
+    // A crash in the middle of appending: the cut-off line is ignored.
+    let mut torn = good_log.clone();
+    torn.extend_from_slice(br#"{"index":2,"planned_name":"003"#);
+    fs::write(&lpath, &torn).unwrap();
+    assert_eq!(
+        Journal::load_for(&jdir, &dest).unwrap().unwrap().entries,
+        j.entries
+    );
+    // Garbage in a finished line: damaged.
+    let mut bad = good_log.clone();
+    bad.extend_from_slice(b"{not json}\n");
+    fs::write(&lpath, &bad).unwrap();
+    assert_eq!(
+        Journal::load_for(&jdir, &dest).unwrap_err().code,
+        ErrorCode::E113
+    );
+    // A line for a file the journal does not have, or with an unsafe name.
+    for (index, name, part) in [
+        (7, j.entries[0].planned_name.clone(), None),
+        (0, "other.wav".to_string(), None),
+        (
+            0,
+            j.entries[0].planned_name.clone(),
+            Some("../../x.qfo-part"),
+        ),
+    ] {
+        let mut e = j.entries[0].clone();
+        e.index = index;
+        e.planned_name = name;
+        e.part_name = part.map(String::from);
+        let mut bad = good_log.clone();
+        bad.extend_from_slice(&serde_json::to_vec(&e).unwrap());
+        bad.push(b'\n');
+        fs::write(&lpath, &bad).unwrap();
+        assert_eq!(
+            Journal::load_for(&jdir, &dest).unwrap_err().code,
+            ErrorCode::E113,
+            "{index}"
+        );
+    }
+    fs::write(&lpath, &good_log).unwrap();
+
+    // Compaction: the log never grows much beyond the snapshot.
+    for k in 0..2_000 {
+        j.entries[2].size = k;
+        log.record(&mut j, 2).unwrap();
+        let (s, l) = (
+            fs::metadata(&jpath).unwrap().len(),
+            fs::metadata(&lpath).unwrap().len(),
+        );
+        assert!(l <= s.max(64 * 1024) + 1024, "log {l} snapshot {s}");
+    }
+    let back = Journal::load_for(&jdir, &dest).unwrap().unwrap();
+    assert_eq!(back.entries, j.entries);
+    assert_ne!(fs::read(&jpath).unwrap(), snapshot);
+
+    // A crash between writing a new snapshot and starting its log: the old
+    // log (another id) is not replayed onto the new snapshot.
+    let old_log = fs::read(&lpath).unwrap();
+    j.entries[2].size = 42;
+    log.snapshot(&mut j).unwrap();
+    fs::write(&lpath, &old_log).unwrap();
+    let back = Journal::load_for(&jdir, &dest).unwrap().unwrap();
+    assert_eq!(back.entries[2].size, 42);
+    // Journal::save writes a snapshot without a log: a stale log is ignored.
+    j.entries[2].size = 7;
+    j.save(&jdir).unwrap();
+    assert_eq!(
+        Journal::load_for(&jdir, &dest).unwrap().unwrap().entries[2].size,
+        7
+    );
+    // Removing the journal removes its log.
+    Journal::remove(&jdir, &dest).unwrap();
+    assert!(!jpath.exists() && !lpath.exists());
 }

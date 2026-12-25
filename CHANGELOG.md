@@ -6,6 +6,17 @@ All notable changes to QFO are listed here. The format follows
 ## [Unreleased]
 
 ### Added
+- Milestone 3, the interface for plain drives: arrange screen with a virtualised track table (100,000 rows),
+  mouse and keyboard reordering, multi-select, undo/redo, auto-sort with a key choice, search, open/save
+  queue; empty state with a drop zone; transfer options dialog (order methods, recommended method, playlist,
+  verify, conflicts, earlier QFO files, free space and FAT32 checks); transfer progress with pause, cancel and
+  disconnect / disk-full cards with resume; placeholder settings with light/dark/system appearance. Inter is
+  bundled locally (OFL). Screen-reader roles, live regions and focus rings throughout.
+- Drive detection (`qfo-devices`) for Windows, macOS and Linux, with plug/unplug updates every 2 seconds.
+  Phones (MTP) come in milestone 4.
+- Tauri commands as a thin layer over the core. Dialogs run in the backend and drops arrive through the
+  window's drag-drop event; the backend only uses files and folders the user chose (QFO-E107 otherwise).
+- Frontend unit tests (vitest).
 - Core for plain drives and folders (`qfo-core`): safe recursive scan (links outside the chosen folders refused),
   tag reading with size limits, a queue with stable ids and undo/redo saved as a versioned file, one-click
   auto-sort, safe destination names, numbered-prefix and sequential-timestamp ordering, preflight checks (free
