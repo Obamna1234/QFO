@@ -13,6 +13,7 @@ fn limits() -> Limits {
         wait_for_session: Duration::from_millis(400),
         transaction: Duration::from_secs(2),
         busy_wait: Duration::from_millis(5),
+        idle_close: Duration::from_secs(3600),
     }
 }
 
@@ -51,7 +52,7 @@ fn reads_beyond_4_gb_use_the_64_bit_request() {
     let b = connect(&phone);
     let mut buf = [1u8; 8];
     let n = b
-        .read_at(KEY, &format!("{h:08x}"), (4 << 30) + 10, &mut buf)
+        .read_at(KEY, &b.id_for(KEY, h), (4 << 30) + 10, &mut buf)
         .unwrap();
     assert_eq!((n, buf), (8, [0u8; 8]));
     assert!(phone.ops().contains(&0x95C1));
@@ -70,7 +71,7 @@ fn a_file_is_sent_whole() {
     }
     let id = up.finish().unwrap();
     let (h, o) = phone.find("a.mp3").unwrap();
-    assert_eq!(format!("{h:08x}"), id);
+    assert_eq!(b.id_for(KEY, h), id);
     assert!(o.complete);
     assert_eq!(o.data, data);
     // The session is free again.
@@ -125,7 +126,7 @@ fn a_request_that_times_out_is_cancelled_and_the_session_goes_on() {
         p.framing.silent = true;
         p.framing.busy_after_cancel = 2;
     }
-    let id = format!("{h:08x}");
+    let id = b.id_for(KEY, h);
     let e = b.info(KEY, &id).unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     {
@@ -151,7 +152,7 @@ fn a_phone_that_cannot_cancel_is_dropped() {
         p.framing.silent = true;
         p.framing.control_dead = true;
     }
-    let id = format!("{h:08x}");
+    let id = b.id_for(KEY, h);
     assert_eq!(
         b.info(KEY, &id).unwrap_err().kind(),
         io::ErrorKind::TimedOut
@@ -246,7 +247,7 @@ fn files_are_renamed_through_the_object_file_name() {
     let h = phone.file(0, "a.mp3.qfo-part", b"x");
     let b = connect(&phone);
     assert!(b.caps(KEY).unwrap().can_rename);
-    b.rename(KEY, &format!("{h:08x}"), "a.mp3").unwrap();
+    b.rename(KEY, &b.id_for(KEY, h), "a.mp3").unwrap();
     assert_eq!(phone.lock().objects[&h].name, "a.mp3");
     assert!(phone
         .lock()
@@ -262,7 +263,7 @@ fn files_are_renamed_through_the_object_file_name() {
     let b = connect(&phone);
     assert!(!b.caps(KEY).unwrap().can_rename);
     assert_eq!(
-        b.rename(KEY, &format!("{h:08x}"), "b.mp3")
+        b.rename(KEY, &b.id_for(KEY, h), "b.mp3")
             .unwrap_err()
             .kind(),
         io::ErrorKind::Unsupported
@@ -277,7 +278,7 @@ fn files_of_4_gb_or_more_report_their_real_size() {
     let phone = FakePhone::new();
     let h = phone.sparse_file(0, "big.flac", b"fLaC", 5 << 30);
     let b = connect(&phone);
-    let id = format!("{h:08x}");
+    let id = b.id_for(KEY, h);
     assert_eq!(b.info(KEY, &id).unwrap().size, 5 << 30);
     assert_eq!(b.list(KEY, STORAGE_KEY, None).unwrap()[0].size, 5 << 30);
 
@@ -290,10 +291,10 @@ fn files_of_4_gb_or_more_report_their_real_size() {
     let small = phone.file(0, "small.mp3", b"abc");
     let b = connect(&phone);
     assert_eq!(
-        b.info(KEY, &format!("{h:08x}")).unwrap().size,
+        b.info(KEY, &b.id_for(KEY, h)).unwrap().size,
         super::super::UNKNOWN_SIZE
     );
-    assert_eq!(b.info(KEY, &format!("{small:08x}")).unwrap().size, 3);
+    assert_eq!(b.info(KEY, &b.id_for(KEY, small)).unwrap().size, 3);
 }
 
 /// R-M3: a container is read by the length in its header, not up to a
@@ -332,7 +333,7 @@ fn containers_are_read_by_their_length() {
         let h = phone.file(0, "a.mp3", &data);
         let b = connect(&phone);
         phone.lock().framing = framing;
-        let id = format!("{h:08x}");
+        let id = b.id_for(KEY, h);
         // 500 bytes: a 512-byte container, exactly one full packet.
         for (off, len) in [(0usize, 500usize), (10, 100), (0, 1012), (1, 4999)] {
             let mut buf = vec![0u8; len];
@@ -356,7 +357,7 @@ fn a_container_longer_than_asked_for_is_refused() {
     let h = phone.file(0, "a.mp3", &[1u8; 4000]);
     let b = connect(&phone);
     // The phone answers GetPartialObject with the whole file.
-    let id = format!("{h:08x}");
+    let id = b.id_for(KEY, h);
     let mut buf = [0u8; 100];
     phone.lock().framing.ignore_length = true;
     let e = b.read_at(KEY, &id, 0, &mut buf).unwrap_err();
@@ -382,7 +383,7 @@ fn a_phone_dripping_its_answer_is_cut_off() {
             p.framing.drip = Some(Duration::from_millis(40));
             p.framing.unknown_length = unknown_length;
         }
-        let id = format!("{h:08x}");
+        let id = b.id_for(KEY, h);
         let mut buf = vec![0u8; data.len()];
         let t = Instant::now();
         let e = b.read_at(KEY, &id, 0, &mut buf).unwrap_err();
@@ -411,7 +412,7 @@ fn opener(phone: &FakePhone, delay: Duration, opens: &Arc<AtomicUsize>) -> Opene
     Box::new(move || {
         opens.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(delay);
-        Conn::start(io, limits(), KEY)
+        Conn::start(io, limits(), KEY, None)
             .map(Arc::new)
             .map_err(failed_info)
     })
@@ -522,7 +523,7 @@ fn a_cancelled_transaction_is_an_error_not_a_retry() {
     phone.lock().refuse.push_back(ptp::RC_TRANSACTION_CANCELLED);
     let mut r = BackendReader {
         b: &b,
-        id: format!("{h:08x}"),
+        id: b.id_for(KEY, h),
         pos: 0,
     };
     let mut buf = [0u8; 5];
@@ -556,7 +557,7 @@ fn a_busy_phone_is_asked_again() {
     let phone = FakePhone::new();
     let h = phone.file(0, "a.mp3", b"x");
     let b = connect(&phone);
-    let id = format!("{h:08x}");
+    let id = b.id_for(KEY, h);
     let infos = |phone: &FakePhone| {
         phone
             .lock()
@@ -578,4 +579,120 @@ fn a_busy_phone_is_asked_again() {
     assert_eq!(infos(&phone) - before, 6);
     phone.lock().refuse.clear();
     assert_eq!(b.info(KEY, &id).unwrap().name, "a.mp3");
+}
+
+// ------------------------------------------- open only while it is used
+
+fn quick_idle() -> Limits {
+    Limits {
+        idle_close: Duration::from_millis(150),
+        ..limits()
+    }
+}
+
+fn reopenable(phone: &FakePhone, refuse: &Arc<AtomicBool>) -> UsbBackend {
+    let b = UsbBackend::new();
+    let p = phone.clone();
+    let refuse = Arc::clone(refuse);
+    b.attach_reopenable(
+        KEY,
+        move || {
+            if refuse.load(Ordering::SeqCst) {
+                Err(io::Error::new(io::ErrorKind::ResourceBusy, "busy"))
+            } else {
+                Ok(p.transport())
+            }
+        },
+        quick_idle(),
+    )
+    .unwrap();
+    b
+}
+
+fn count(phone: &FakePhone, op: u16) -> usize {
+    phone.ops().iter().filter(|o| **o == op).count()
+}
+
+#[test]
+fn an_unused_phone_is_let_go_and_opened_again_when_needed() {
+    let phone = FakePhone::new();
+    let music = phone.folder(0, "Music");
+    phone.file(music, "a.mp3", b"hello");
+    let b = reopenable(&phone, &Arc::new(AtomicBool::new(false)));
+    assert_eq!(b.refreshed(KEY).unwrap().state, PhoneState::Ready);
+    let old = b.list(KEY, STORAGE_KEY, None).unwrap()[0].id.clone();
+    // Device scans alone do not keep it open.
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(80));
+        b.refreshed(KEY).unwrap();
+    }
+    assert!(b.is_closed(KEY), "closed after being unused");
+    assert_eq!(count(&phone, ptp::OP_CLOSE_SESSION), 1);
+    // Closed, the device list still shows what it said last.
+    let info = b.refreshed(KEY).unwrap();
+    assert_eq!((info.state, info.storages.len()), (PhoneState::Ready, 1));
+    // Browsing opens it again.
+    let top = b.list(KEY, STORAGE_KEY, None).unwrap();
+    assert!(!b.is_closed(KEY));
+    assert_eq!(count(&phone, ptp::OP_OPEN_SESSION), 2);
+    assert_eq!(top[0].name, "Music");
+    // An id from the earlier session is refused, never taken for another file.
+    assert_ne!(top[0].id, old);
+    let e = b.list(KEY, STORAGE_KEY, Some(&old)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        b.list(KEY, STORAGE_KEY, Some(&top[0].id)).unwrap()[0].name,
+        "a.mp3"
+    );
+}
+
+#[test]
+fn a_transfer_holds_the_phone_open() {
+    let phone = FakePhone::new();
+    let b = reopenable(&phone, &Arc::new(AtomicBool::new(false)));
+    b.refreshed(KEY).unwrap();
+    let hold = b.hold(KEY);
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(80));
+        b.refreshed(KEY).unwrap();
+    }
+    assert!(!b.is_closed(KEY), "held open");
+    drop(hold);
+    // Unused for the idle time after the transfer: let go.
+    std::thread::sleep(Duration::from_millis(200));
+    b.refreshed(KEY).unwrap();
+    assert!(b.is_closed(KEY));
+}
+
+#[test]
+fn a_locked_phone_stays_open_so_unlocking_is_seen() {
+    let phone = FakePhone::new();
+    let b = reopenable(&phone, &Arc::new(AtomicBool::new(false)));
+    phone
+        .lock()
+        .refuse
+        .extend([ptp::RC_STORE_NOT_AVAILABLE; 64]);
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(b.refreshed(KEY).unwrap().state, PhoneState::Locked);
+    }
+    assert!(!b.is_closed(KEY));
+}
+
+#[test]
+fn a_phone_another_program_took_meanwhile_shows_as_busy() {
+    let phone = FakePhone::new();
+    let refuse = Arc::new(AtomicBool::new(false));
+    let b = reopenable(&phone, &refuse);
+    b.refreshed(KEY).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    b.refreshed(KEY).unwrap();
+    assert!(b.is_closed(KEY));
+    refuse.store(true, Ordering::SeqCst);
+    let e = b.list(KEY, STORAGE_KEY, None).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+    // Given up; the device scans try it again (as any phone that could not
+    // be opened) and show it as busy meanwhile.
+    let shown = b.shared.track(KEY, failing(&Arc::new(AtomicUsize::new(0))));
+    assert_eq!(shown.map(|i| i.state), Some(PhoneState::Busy));
 }

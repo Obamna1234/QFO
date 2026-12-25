@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 /// `clipboard-manager:allow-write-text` for milestone 5, but the Copy log
 /// command writes the clipboard from Rust, so the webview needs none
 /// (see `capabilities_grant_no_clipboard_permission`).
-const ALLOWED_PERMISSIONS: &[&str] = &["core:default", "dialog:allow-open"];
+/// `dialog:allow-open` was removed with the owner's approval (December
+/// 2026): file dialogs are opened from Rust, never by the webview.
+const ALLOWED_PERMISSIONS: &[&str] = &["core:default"];
 
 /// Plugins that may be configured in `tauri.conf.json` (`plugins` section).
 const ALLOWED_CONF_PLUGINS: &[&str] = &["dialog"];
@@ -63,7 +65,9 @@ const CLIPBOARD_READ_APIS: &[&str] = &[
 const CLIPBOARD_WRITER: (&str, &str) = ("src-tauri/src/commands.rs", "copy_log");
 
 /// `@tauri-apps/plugin-*` npm packages allowed in `package.json`.
-const ALLOWED_PLUGIN_PACKAGES: &[&str] = &["@tauri-apps/plugin-dialog"];
+/// None: the interface opens no dialog itself (`@tauri-apps/plugin-dialog`
+/// was removed with `dialog:allow-open`).
+const ALLOWED_PLUGIN_PACKAGES: &[&str] = &[];
 
 /// Networking crates that must never be part of the desktop app, matched by
 /// exact name, prefix, suffix or substring (see `is_banned_crate`). Mirrored as

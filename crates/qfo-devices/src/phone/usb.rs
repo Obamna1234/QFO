@@ -4,8 +4,18 @@
 //! comes from sysfs (Linux) or IOKit (macOS) without opening anything; a
 //! phone is opened only when it shows an MTP interface. QFO then claims
 //! that interface (never detaching another program's claim: if a file
-//! manager holds the phone, QFO says so, [`PhoneState::Busy`]), opens an
-//! MTP session and keeps it while the phone stays plugged in.
+//! manager holds the phone, QFO says so, [`PhoneState::Busy`]) and opens an
+//! MTP session to learn the phone's name and storages.
+//!
+//! The session is kept only while QFO uses the phone: once nothing has
+//! asked the phone for anything for [`IDLE_CLOSE`] (and no transfer holds
+//! it, [`PhoneBackend::hold`]), the session is closed and the interface let
+//! go, so a file manager can open the phone meanwhile. The next request
+//! (browsing the phone, a transfer) opens it again. A locked phone stays
+//! open, so QFO sees it being unlocked. Phones number their files afresh
+//! for every session, so the ids QFO hands out name the session they come
+//! from: an id from an earlier session is refused ("not found"), never
+//! taken for another file.
 //!
 //! Only the operations QFO needs are used (see [`super::ptp`]): device and
 //! storage information, listing a folder, reading a file in 1 MB pieces
@@ -30,7 +40,7 @@ use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, Direction, In, Ou
 use nusb::MaybeFuture;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -57,6 +67,12 @@ const TRANSACTION_LIMIT: Duration = Duration::from_secs(60);
 /// busy for a moment, for instance while its media scanner runs).
 const BUSY_RETRIES: u32 = 5;
 const BUSY_WAIT: Duration = Duration::from_millis(500);
+/// How long a phone nobody uses stays open (owner decision: the phone is
+/// open only while it is browsed or a transfer runs).
+pub const IDLE_CLOSE: Duration = Duration::from_secs(20);
+
+/// Session numbers, unique in this run (see [`Conn::id_out`]).
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 fn usb_err(e: io::Error) -> io::Error {
     match e.kind() {
@@ -351,6 +367,8 @@ pub(crate) struct Limits {
     pub transaction: Duration,
     /// How long to wait before asking a busy phone again.
     pub busy_wait: Duration,
+    /// How long a phone nobody uses stays open.
+    pub idle_close: Duration,
 }
 
 impl Default for Limits {
@@ -360,6 +378,7 @@ impl Default for Limits {
             wait_for_session: WAIT_FOR_SESSION,
             transaction: TRANSACTION_LIMIT,
             busy_wait: BUSY_WAIT,
+            idle_close: IDLE_CLOSE,
         }
     }
 }
@@ -399,6 +418,13 @@ impl Session {
             code => return Err(response_error(code)),
         }
         Ok(s)
+    }
+
+    /// Ends the session politely; the interface is let go when the
+    /// transport is dropped.
+    fn close(mut self) {
+        self.io.set_timeout(CONTROL_TIMEOUT);
+        let _ = self.ok(ptp::OP_CLOSE_SESSION, &[], None, 0);
     }
 
     /// Cancels transaction `tid` the way the still-image class defines it:
@@ -656,11 +682,26 @@ impl Session {
 
 // ---------------------------------------------------------- connections
 
+/// Opens the phone's interface again (after it was closed for idleness).
+type Reopen = Box<dyn Fn() -> io::Result<Box<dyn Transport>> + Send + Sync>;
+
 struct Conn {
-    /// The session, or `None` while a file is being sent (or once dead).
+    /// The session, or `None` while a file is being sent, while the phone
+    /// is closed for idleness (`closed`) or being opened again, or once
+    /// dead.
     slot: Mutex<Option<Session>>,
     cv: Condvar,
     dead: AtomicBool,
+    /// Closed because nobody used it (changed with `slot` locked).
+    closed: AtomicBool,
+    /// How to open it again (`None`: it cannot be, so it is never closed).
+    reopen: Option<Reopen>,
+    /// The session number that object ids carry.
+    session_no: AtomicU64,
+    /// When something last asked the phone for anything.
+    last_used: Mutex<Instant>,
+    /// Transfers holding the phone open ([`PhoneBackend::hold`]).
+    holds: AtomicUsize,
     info: Mutex<PhoneInfo>,
     caps: PhoneCaps,
     partial64: bool,
@@ -673,8 +714,123 @@ impl Conn {
         self.cv.notify_all();
     }
 
-    /// Waits for the session (while a file is sent) and takes it.
-    fn checkout(&self) -> io::Result<Session> {
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_used.lock() {
+            *t = Instant::now();
+        }
+    }
+
+    /// An object id for handle `h` of the current session.
+    fn id_out(&self, h: u32) -> ObjectId {
+        format!("{h:08x}-{:x}", self.session_no.load(Ordering::SeqCst))
+    }
+
+    /// The handle in an id this session handed out. An id from an earlier
+    /// session may name another file now, so it is refused.
+    fn id_in(&self, id: &str) -> io::Result<u32> {
+        let bad = || io::Error::new(io::ErrorKind::NotFound, "bad object id");
+        let (h, no) = id.split_once('-').ok_or_else(bad)?;
+        let no = u64::from_str_radix(no, 16).map_err(|_| bad())?;
+        if no != self.session_no.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the phone was opened again since this was listed",
+            ));
+        }
+        handle(h)
+    }
+
+    /// Ids in listings for the current session.
+    fn ids_out(&self, mut o: ObjectInfo) -> ObjectInfo {
+        if let Ok(h) = handle(&o.id) {
+            o.id = self.id_out(h);
+        }
+        o
+    }
+
+    /// Closes the phone if nobody has used it for a while (and it is
+    /// ready: a locked phone stays open, so QFO sees it unlocked).
+    fn close_if_idle(&self) {
+        if self.reopen.is_none()
+            || self.holds.load(Ordering::SeqCst) > 0
+            || self.dead.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let ready = self
+            .info
+            .lock()
+            .map(|i| i.state == PhoneState::Ready)
+            .unwrap_or(false);
+        let idle = self
+            .last_used
+            .lock()
+            .map(|t| t.elapsed() >= self.limits.idle_close)
+            .unwrap_or(false);
+        if !ready || !idle {
+            return;
+        }
+        let session = {
+            let Ok(mut g) = self.slot.lock() else {
+                return;
+            };
+            let Some(s) = g.take() else {
+                return;
+            };
+            self.closed.store(true, Ordering::SeqCst);
+            s
+        };
+        session.close();
+    }
+
+    /// Opens the phone again for a request.
+    fn open_again(&self) -> io::Result<Session> {
+        let r = self
+            .reopen
+            .as_ref()
+            .ok_or_else(not_connected)
+            .and_then(|f| f())
+            .and_then(|io| Session::open(io, self.limits));
+        match r {
+            Ok(s) => {
+                self.session_no.store(
+                    NEXT_SESSION.fetch_add(1, Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                self.touch();
+                Ok(s)
+            }
+            Err(e) => {
+                // Shown as busy or not allowed, and tried again on the
+                // device scans like any phone that could not be opened.
+                let state = match state_for_open_error(&e) {
+                    PhoneState::Busy => PhoneState::Busy,
+                    PhoneState::NoAccess => PhoneState::NoAccess,
+                    _ => PhoneState::Failed,
+                };
+                if let Ok(mut i) = self.info.lock() {
+                    i.state = state;
+                }
+                self.kill();
+                Err(match state {
+                    PhoneState::Busy => io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "another program is using the phone",
+                    ),
+                    PhoneState::NoAccess => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "QFO is not allowed to open the phone",
+                    ),
+                    _ => not_connected(),
+                })
+            }
+        }
+    }
+
+    /// Waits for the session (while a file is sent) and takes it, opening
+    /// the phone again if it was closed for idleness. `quiet`: for the
+    /// device scan, which neither counts as using the phone nor opens it.
+    fn checkout_as(&self, quiet: bool) -> io::Result<Session> {
         let until = Instant::now() + self.limits.wait_for_session;
         let mut g = self.slot.lock().map_err(|_| not_connected())?;
         loop {
@@ -682,7 +838,19 @@ impl Conn {
                 return Err(not_connected());
             }
             if let Some(s) = g.take() {
+                if !quiet {
+                    self.touch();
+                }
                 return Ok(s);
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                if quiet {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "closed"));
+                }
+                // Others wait meanwhile, as for a file being sent.
+                self.closed.store(false, Ordering::SeqCst);
+                drop(g);
+                return self.open_again();
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -699,32 +867,65 @@ impl Conn {
         }
     }
 
+    fn checkout(&self) -> io::Result<Session> {
+        self.checkout_as(false)
+    }
+
     fn checkin(&self, s: Session) {
         if let Ok(mut g) = self.slot.lock() {
             *g = Some(s);
         }
+        self.touch();
         self.cv.notify_all();
     }
 
     /// Runs `f` with the session. A USB failure or an out-of-step answer
     /// ends the connection (it is opened again on the next device scan).
     fn with<T>(&self, f: impl FnOnce(&mut Session) -> io::Result<T>) -> io::Result<T> {
-        let mut s = self.checkout()?;
+        self.with_as(false, f)
+    }
+
+    fn with_as<T>(
+        &self,
+        quiet: bool,
+        f: impl FnOnce(&mut Session) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut s = self.checkout_as(quiet)?;
         let r = f(&mut s);
+        let back = |s| {
+            if quiet {
+                self.put_back(s)
+            } else {
+                self.checkin(s)
+            }
+        };
         match &r {
             // A phone that was only slow: cancelled, it goes on (R-M1).
-            Err(e) if e.kind() == io::ErrorKind::TimedOut && s.recover().is_ok() => self.checkin(s),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut && s.recover().is_ok() => back(s),
             Err(e) if fatal(e) => self.kill(),
-            _ => self.checkin(s),
+            _ => back(s),
         }
         r
+    }
+
+    /// Returns the session without counting as use.
+    fn put_back(&self, s: Session) {
+        if let Ok(mut g) = self.slot.lock() {
+            *g = Some(s);
+        }
+        self.cv.notify_all();
     }
 }
 
 impl Conn {
     /// Starts a session over a transport and asks the phone what it is
     /// and what it can do.
-    fn start(io: Box<dyn Transport>, limits: Limits, key: &str) -> Result<Conn, PhoneState> {
+    fn start(
+        io: Box<dyn Transport>,
+        limits: Limits,
+        key: &str,
+        reopen: Option<Reopen>,
+    ) -> Result<Conn, PhoneState> {
         let mut s = Session::open(io, limits).map_err(|e| state_for_open_error(&e))?;
         let Ok(di) = s.device_info() else {
             return Err(PhoneState::Failed);
@@ -791,6 +992,11 @@ impl Conn {
             slot: Mutex::new(Some(s)),
             cv: Condvar::new(),
             dead: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            reopen,
+            session_no: AtomicU64::new(NEXT_SESSION.fetch_add(1, Ordering::SeqCst)),
+            last_used: Mutex::new(Instant::now()),
+            holds: AtomicUsize::new(0),
             info: Mutex::new(info),
             caps,
             partial64,
@@ -902,13 +1108,12 @@ impl Phones {
                 m.remove(key);
             }
             let info = c.info.lock().map(|i| i.clone()).ok()?;
-            self.failed(
-                key,
-                PhoneInfo {
-                    state: PhoneState::Failed,
-                    ..info
-                },
-            );
+            // Busy or not allowed when it was opened again: says so.
+            let state = match info.state {
+                PhoneState::Busy | PhoneState::NoAccess => info.state,
+                _ => PhoneState::Failed,
+            };
+            self.failed(key, PhoneInfo { state, ..info });
         }
         let failure = self.failed.lock().ok().and_then(|f| f.get(key).cloned());
         if let Some(f) = &failure {
@@ -1063,11 +1268,42 @@ impl UsbBackend {
         io: Box<dyn Transport>,
         limits: Limits,
     ) -> Result<(), PhoneState> {
-        let c = Arc::new(Conn::start(io, limits, key)?);
+        let c = Arc::new(Conn::start(io, limits, key, None)?);
         if let Ok(mut m) = self.shared.conns.lock() {
             m.insert(key.to_string(), c);
         }
         Ok(())
+    }
+
+    /// Like [`Self::attach`], for a phone that can be opened again after it
+    /// was closed for idleness.
+    #[cfg(test)]
+    pub(crate) fn attach_reopenable(
+        &self,
+        key: &str,
+        open: impl Fn() -> io::Result<Box<dyn Transport>> + Send + Sync + 'static,
+        limits: Limits,
+    ) -> Result<(), PhoneState> {
+        let io = open().map_err(|_| PhoneState::Failed)?;
+        let c = Arc::new(Conn::start(io, limits, key, Some(Box::new(open)))?);
+        if let Ok(mut m) = self.shared.conns.lock() {
+            m.insert(key.to_string(), c);
+        }
+        Ok(())
+    }
+
+    /// The id a phone's handle `h` has now (tests).
+    #[cfg(test)]
+    pub(crate) fn id_for(&self, key: &str, h: u32) -> String {
+        self.conn(key).map(|c| c.id_out(h)).unwrap_or_default()
+    }
+
+    /// Whether the phone is closed for idleness (tests).
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self, key: &str) -> bool {
+        self.conn(key)
+            .map(|c| c.closed.load(Ordering::SeqCst))
+            .unwrap_or(false)
     }
 
     /// A phone's information and storages, as [`PhoneBackend::devices`]
@@ -1120,7 +1356,11 @@ impl UsbBackend {
             Ok(t) => t,
             Err(e) => return Err(failed(state_for_open_error(&e))),
         };
-        Conn::start(Box::new(io), Limits::default(), key)
+        let again = dev.clone();
+        let reopen: Reopen = Box::new(move || {
+            NusbTransport::open(&again, &port).map(|t| Box::new(t) as Box<dyn Transport>)
+        });
+        Conn::start(Box::new(io), Limits::default(), key, Some(reopen))
             .map(Arc::new)
             .map_err(failed)
     }
@@ -1128,9 +1368,11 @@ impl UsbBackend {
     /// Asks a connected phone for its storages (skipped while a file is
     /// being sent: the last answer stands).
     fn refresh(conn: &Conn) -> PhoneInfo {
+        conn.close_if_idle();
+        // Closed for idleness: what it said last stands.
         let busy = conn.slot.lock().map(|g| g.is_none()).unwrap_or(true);
         if !busy {
-            let storages = conn.with(|s| {
+            let storages = conn.with_as(true, |s| {
                 let ids = s.storage_ids()?;
                 let mut v = Vec::new();
                 for id in ids.into_iter().take(16) {
@@ -1214,11 +1456,12 @@ impl PhoneBackend for UsbBackend {
 
     fn list(&self, dev: &str, storage: &str, parent: Option<&str>) -> io::Result<Vec<ObjectInfo>> {
         let sid = storage_id(storage)?;
+        let conn = self.conn(dev)?;
         let parent = match parent {
-            Some(p) => handle(p)?,
+            Some(p) => conn.id_in(p)?,
             None => ptp::ROOT_PARENT,
         };
-        self.conn(dev)?.with(|s| {
+        let list = conn.with(|s| {
             let (_, d) = s.ok(
                 ptp::OP_GET_OBJECT_HANDLES,
                 &[sid, 0, parent],
@@ -1236,12 +1479,14 @@ impl PhoneBackend for UsbBackend {
                 }
             }
             Ok(out)
-        })
+        })?;
+        Ok(list.into_iter().map(|o| conn.ids_out(o)).collect())
     }
 
     fn info(&self, dev: &str, id: &str) -> io::Result<ObjectInfo> {
-        let h = handle(id)?;
-        self.conn(dev)?.with(|s| s.object_info(h))
+        let conn = self.conn(dev)?;
+        let h = conn.id_in(id)?;
+        conn.with(|s| s.object_info(h)).map(|o| conn.ids_out(o))
     }
 
     fn create_folder(
@@ -1252,19 +1497,20 @@ impl PhoneBackend for UsbBackend {
         name: &str,
     ) -> io::Result<ObjectId> {
         let sid = storage_id(storage)?;
+        let conn = self.conn(dev)?;
         let parent = match parent {
-            Some(p) => handle(p)?,
+            Some(p) => conn.id_in(p)?,
             None => ptp::ROOT_PARENT,
         };
         let dataset = ptp::object_info_for_new(name, 0, true, None);
-        self.conn(dev)?.with(|s| {
+        let h = conn.with(|s| {
             let (params, _) = s.ok(ptp::OP_SEND_OBJECT_INFO, &[sid, parent], Some(&dataset), 0)?;
-            let h = params
+            params
                 .get(2)
                 .copied()
-                .ok_or_else(|| protocol_error("no folder id"))?;
-            Ok(format!("{h:08x}"))
-        })
+                .ok_or_else(|| protocol_error("no folder id"))
+        })?;
+        Ok(conn.id_out(h))
     }
 
     fn upload(
@@ -1283,8 +1529,9 @@ impl PhoneBackend for UsbBackend {
             ));
         }
         let sid = storage_id(storage)?;
+        let conn = self.conn(dev)?;
         let parent = match parent {
-            Some(p) => handle(p)?,
+            Some(p) => conn.id_in(p)?,
             None => ptp::ROOT_PARENT,
         };
         let date = modified.map(|t| {
@@ -1295,7 +1542,6 @@ impl PhoneBackend for UsbBackend {
             ptp::format_datetime(t, local_offset_secs(secs))
         });
         let dataset = ptp::object_info_for_new(name, size, false, date.as_deref());
-        let conn = self.conn(dev)?;
         let mut s = conn.checkout()?;
         let started = (|| {
             let (params, _) = s.ok(ptp::OP_SEND_OBJECT_INFO, &[sid, parent], Some(&dataset), 0)?;
@@ -1328,12 +1574,12 @@ impl PhoneBackend for UsbBackend {
     }
 
     fn read_at(&self, dev: &str, id: &str, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let h = handle(id)?;
+        let conn = self.conn(dev)?;
+        let h = conn.id_in(id)?;
         let want = buf.len().min(MAX_READ);
         if want == 0 {
             return Ok(0);
         }
-        let conn = self.conn(dev)?;
         let partial64 = conn.partial64;
         let data = conn.with(|s| {
             let (params, d) = if let Ok(off) = u32::try_from(offset) {
@@ -1366,9 +1612,19 @@ impl PhoneBackend for UsbBackend {
     }
 
     fn delete(&self, dev: &str, id: &str) -> io::Result<()> {
-        let h = handle(id)?;
-        self.conn(dev)?
-            .with(|s| s.ok(ptp::OP_DELETE_OBJECT, &[h, 0], None, 0).map(|_| ()))
+        let conn = self.conn(dev)?;
+        let h = conn.id_in(id)?;
+        conn.with(|s| s.ok(ptp::OP_DELETE_OBJECT, &[h, 0], None, 0).map(|_| ()))
+    }
+
+    fn hold(&self, dev: &str) -> Box<dyn std::any::Any + Send + Sync> {
+        match self.conn(dev) {
+            Ok(c) => {
+                c.holds.fetch_add(1, Ordering::SeqCst);
+                Box::new(Hold(c))
+            }
+            Err(_) => Box::new(()),
+        }
     }
 
     fn rename(&self, dev: &str, id: &str, name: &str) -> io::Result<()> {
@@ -1388,8 +1644,8 @@ impl PhoneBackend for UsbBackend {
     }
 
     fn set_modified(&self, dev: &str, id: &str, modified: SystemTime) -> io::Result<()> {
-        let h = handle(id)?;
         let conn = self.conn(dev)?;
+        let h = conn.id_in(id)?;
         if !conn.caps.can_set_mtime {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1420,10 +1676,11 @@ impl PhoneBackend for UsbBackend {
 impl UsbBackend {
     /// Sets a string property of an object.
     fn set_string_prop(&self, dev: &str, id: &str, code: u16, text: &str) -> io::Result<()> {
-        let h = handle(id)?;
+        let conn = self.conn(dev)?;
+        let h = conn.id_in(id)?;
         let mut data = Vec::new();
         ptp::put_string(&mut data, text);
-        self.conn(dev)?.with(|s| {
+        conn.with(|s| {
             s.ok(
                 ptp::OP_SET_OBJECT_PROP_VALUE,
                 &[h, u32::from(code)],
@@ -1432,6 +1689,16 @@ impl UsbBackend {
             )
             .map(|_| ())
         })
+    }
+}
+
+/// Keeps a phone open while a transfer uses it.
+struct Hold(Arc<Conn>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.holds.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1493,7 +1760,7 @@ impl Upload for UsbUpload {
         match r {
             Ok(r) if r.code == ptp::RC_OK => {
                 self.conn.checkin(s);
-                Ok(format!("{:08x}", self.handle))
+                Ok(self.conn.id_out(self.handle))
             }
             Ok(r) => {
                 // Refused at the end (say, storage full): the phone
@@ -1515,7 +1782,7 @@ impl Upload for UsbUpload {
     }
 
     fn id(&self) -> Option<ObjectId> {
-        Some(format!("{:08x}", self.handle))
+        Some(self.conn.id_out(self.handle))
     }
 }
 

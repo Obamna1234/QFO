@@ -310,6 +310,7 @@ mod tests {
         // Release builds: never.
         for f in [
             include_str!("../../.github/workflows/release.yml"),
+            include_str!("../../.github/workflows/test-build.yml"),
             include_str!("../../.github/scripts/build-release.sh"),
         ] {
             assert!(
@@ -378,6 +379,10 @@ mod tests {
             (
                 "health.yml",
                 include_str!("../../.github/workflows/health.yml"),
+            ),
+            (
+                "test-build.yml",
+                include_str!("../../.github/workflows/test-build.yml"),
             ),
         ] {
             for line in wf.lines().filter(|l| l.contains("npm ci")) {

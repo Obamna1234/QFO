@@ -98,6 +98,8 @@ struct Inner {
     backend: Arc<dyn PhoneBackend>,
     cache: Mutex<Cache>,
     caps: Option<PhoneCaps>,
+    /// Phones kept open while this is in use ([`PhoneBackend::hold`]).
+    holds: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// A phone (or several) seen as files and folders. Cheap to clone.
@@ -169,20 +171,33 @@ impl PhoneFs {
                 backend,
                 cache: Mutex::default(),
                 caps: None,
+                holds: Mutex::default(),
             }),
         }
     }
 
     /// A `PhoneFs` for writing to the phone `dev`: asks it what it can do.
+    /// The phone stays open for as long as the `PhoneFs` lives.
     pub fn for_destination(backend: Arc<dyn PhoneBackend>, dev: &str) -> io::Result<PhoneFs> {
         let caps = backend.caps(dev)?;
+        let hold = backend.hold(dev);
         Ok(PhoneFs {
             inner: Arc::new(Inner {
                 backend,
                 cache: Mutex::default(),
                 caps: Some(caps),
+                holds: Mutex::new(vec![hold]),
             }),
         })
+    }
+
+    /// Keeps the phone `dev` open for as long as this `PhoneFs` lives (a
+    /// transfer reading from it).
+    pub fn hold(&self, dev: &str) {
+        let h = self.inner.backend.hold(dev);
+        if let Ok(mut v) = self.inner.holds.lock() {
+            v.push(h);
+        }
     }
 
     pub fn backend(&self) -> &Arc<dyn PhoneBackend> {

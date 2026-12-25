@@ -70,7 +70,7 @@ retest, and two whole-app break-it cycles with pipeline reviews. Full results, m
 | Debugger and Copy button | Seeded leak harness; redaction tables; hostile entries; clipboard monitored in the e2e journey | `seeded_leaks.rs`, `planted_secrets.rs`, `redaction.rs`, `caps.rs`, `free_text_guard.rs`; e2e step "Preview the log and copy it" | 6,000 sessions / 12,000 exports: 27.0% leaked → 0.0%; seeds 1, 42, 0xdeadbeef, 987654321, 31337, 0xdeadbeef01 clean. Clipboard never read, written only on Copy, equals the preview |
 | Command injection, deserialisation, external programs | No external programs are run. Queue, journal, manifest and session files are size-limited, versioned and validated; tampered files tested | `hostile.rs` `tampered_queue_cannot_send_private_files`, `damaged_queue_files_never_panic`, `damaged_journals_never_panic`, `planted_manifest_entries_delete_nothing` | Refused safely |
 | No network calls | strace through full automated sessions; static guard | `privacy_guard.rs` (networking crates and APIs, raw sockets, npm analytics/HTTP, CSP) | No network sockets except the WebDriver loopback used by the tests; no `execve` except WebKit's own processes |
-| Permissions | Runs as a normal user; window allow-list `core:default` + `dialog:allow-open`; backend uses only user-granted paths (QFO-E107 otherwise); network drives refused (QFO-E118); phone access needs a native confirmation | `privacy_guard.rs`, `app_tests.rs` | Holds. `dialog:allow-open` is unused but kept until the owner approves removing it |
+| Permissions | Runs as a normal user; window allow-list `core:default` only; backend uses only user-granted paths (QFO-E107 otherwise); network drives refused (QFO-E118); phone access needs a native confirmation | `privacy_guard.rs`, `app_tests.rs` | Holds. `dialog:allow-open` was removed with the owner's approval |
 | Dependency audit | cargo audit, cargo deny, npm audit, OSV-Scanner; lockfiles; Dependabot | `security.yml`, `health.yml` | One OSV ignore: RUSTSEC-2024-0436 (`paste`, unmaintained, compile-time only) until 2027-06-30 |
 | Static analysis, secrets | CodeQL (only `e2e/` excluded, with reason), Semgrep, gitleaks (3 test-data fingerprints) | `codeql.yml`, `security.yml`, `repo_hygiene.rs` | All findings fixed or documented |
 | Reproducible builds, checksums, signatures | CLI binary built twice and compared; `SHA256SUMS` signed with minisign; signing tested with throwaway keys | `reproducible.yml`, `release-signing-test.yml` | CLI reproducible; frontend build deterministic; app binary not yet checked; installers not reproducible (bundlers stamp times); installers not code-signed |
@@ -256,7 +256,8 @@ retested, and given a regression test where one is possible (a few UI layout fix
    vulnerability, used by `SECURITY.md`).
 3. **Signing key**: make a minisign key on your own computer, put it and its password into the
    `release` environment secrets, commit only `docs/minisign.pub`.
-4. **Decisions**: removing the unused `dialog:allow-open` permission; whether to pay for installer code
-   signing; keeping a phone's MTP session open while it is plugged in; shipping a udev rule on Linux.
+4. **Decisions** (made December 2026): `dialog:allow-open` is removed. Installers start unsigned, with
+   signed checksums. Phones stay open only while QFO uses them. The Linux packages ship a narrow udev
+   rule.
 5. **Approval**: of the version bump, of this report, and the words "release it" after every test has
    passed on the exact commit. Beta first.

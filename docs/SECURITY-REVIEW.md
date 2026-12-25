@@ -173,7 +173,7 @@ milestone 2 fix commits cannot be listed. Commit IDs are short SHAs on `m6-pipel
 | N1 – N5, UNC, write_atomic (M2 retest; severity not recorded) | Replace-earlier could touch non-QFO files; tag caps in bytes; destination reads could hang on FIFOs; `verify` said OK for unfinished transfers; replugged drive refused on Unix; UNC paths accepted; predictable temp file | Each fixed separately | `7ef3b5d`, `bdf9e16`, `c9c94c9`, `8e0cac9`, `507a7fe`, `8efa116`, `c0f9d3b` (+ wording `94f80b0`) | `hostile.rs`, `e2e.rs`, `cli.rs`, `perf.rs` |
 | Q6–Q13 (M3) | Doubled `.m3u8`; stale "Sending"; progress reset on resume; Start while paused; triple dialogs; deleted folder shown as disconnect; leftover parts counted against space; binary name clash | Each fixed | `2d2437f`, `7dea987`, `af05aff`, `fed80f8`, `498d915`, `31577cc`, `f93a8cc` | `e2e.rs`, `app_tests.rs`, vitest |
 | R4, R5, R8–R11 (M3) | Windows Music folder; network drives accepted (now refused, E118); pause status overwrite; lost Alt+Arrow presses; drive kinds and stale free space; missing tests | Each fixed | `674cd67`, `f6857da`, `0ddb6c0`, `53c9ad9`, `9b3d679`, `f6cb18c`, `a4fbfb0` | `app_tests.rs`, vitest, `reorder_cases.rs` |
-| R6 (M3) | `dialog:allow-open` permission no longer used | **Not changed**: allow-list changes need the owner's approval | — | — |
+| R6 (M3) | `dialog:allow-open` permission no longer used | Removed with the owner's approval (December 2026), with the unused `@tauri-apps/plugin-dialog` npm package; the allow-lists now hold `core:default` and no npm plugin | M7 branch | `privacy_guard.rs` |
 | RL1–RL4, SL1, SL4, SS1, SS2, RT (M4) | Cancelled transaction retried forever; Windows DST offset; busy phone failed transfer; unsalted 64-bit phone key; hostile tree memory; privacy guard missed raw sockets; slow device (suspected); 1M-entry listing; no USB tests | Each fixed | `88ba391`, `fab308b`, `3f2a803`, `53389bd`, `99ae72e`, `019f73a`, `a0699a6`, `8a7f1af`, `a451e23` | `usb_tests.rs`, `hostile_phone.rs`, `privacy_guard.rs`, `app_tests.rs` |
 | R7–R11, P-L3, P-L4 (M5) | Computer name and other home forms; curly apostrophes; over-scrubbing common words; lost log reset; panic hook under lock; trie DoS; clipboard loop | Each fixed | `8b15301`, `1e1049c`, `012eaf5`, `912cd6c`, `37d5825`, `8c780b7`, `8d52019` | `redaction.rs`, `caps.rs`, `panic_hook.rs`, `logview.test.ts` |
 | C1-L5 – C1-L10, C1 note (cycle 1) | E107 dialog stuck; RLO in table; paused after cancel; stale date preview; raw byte counts; FAT name refusal shown as read-only; CLI exit codes | Each fixed | `29b18bd`, `add07b9`, `23dd4ba`, `41a9ee7` (+ `063b29c`), `98bebdf`, `c4b7ca8`, `0c37a00` | `app_tests.rs`, `e2e.rs`, `cli.rs`, vitest |
@@ -245,9 +245,17 @@ this report only records what the review notes show.
   support; their names are used instead.
 - **The log scrubber over-redacts by design.** Unknown words in system error text show as `<text>`.
   Tags shorter than 3 characters are not hidden elsewhere in free text.
-- **`dialog:allow-open` stays granted** though the interface no longer uses it (M3 R6). Removing it
-  needs the owner's approval.
 - **Screen-reader use was not tested with a real screen reader** (ARIA roles, live regions and focus
   were checked in code and tests).
 - **The release pipeline depends on two owner settings** (required reviewer on `release`, `v*` tag
   ruleset). Until they are set, the signing key is not protected against someone with push access.
+
+## Changes after the review: the owner's decisions (December 2026)
+
+| Change | What it means for security | Guarded by |
+|---|---|---|
+| `dialog:allow-open` and `@tauri-apps/plugin-dialog` removed | The webview can open no dialog. File dialogs are opened from Rust only, as before. The allow-list is smaller. | `privacy_guard.rs` |
+| Phones are open only while QFO uses them (macOS, Linux) | The phone is held for less time. Object ids now name their MTP session, so an id from an earlier session is refused instead of reaching another file. | `usb_tests.rs` |
+| Linux packages install `69-qfo-mtp.rules` | This grants `uaccess` (the signed-in user at the seat) to PTP/MTP devices, and to Android MTP interfaces from known phone makers. It sets no mode, group or program, and the packages run no install scripts. | `repo_hygiene.rs`, `udevadm verify` |
+| `test-build.yml` (by hand only) | Builds installers without test hooks and keeps them 7 days as a run artifact. No secrets are used, no cache, read-only token. | `main.rs` tests (no test hooks, `npm ci --ignore-scripts`) |
+| e2e builds pass the WebDriver's WebView2 arguments through the API (Windows) | This is only in builds with `e2e-hooks`, which can't compile without debug assertions and which release scripts refuse. | `release_builds_have_no_test_hooks` |
