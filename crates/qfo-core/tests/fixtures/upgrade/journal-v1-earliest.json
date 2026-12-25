@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "plan_id": "a3f1c2d4e5b60718",
+  "dest_dir": "@ROOT@/dest",
+  "method": "both",
+  "base_time_secs": 1700000000,
+  "step_secs": 2,
+  "completed": true,
+  "entries": [
+    {
+      "index": 0,
+      "planned_name": "1 - Ignition.mp3",
+      "final_name": "1 - Ignition.mp3",
+      "part_name": null,
+      "status": "done",
+      "size": 33,
+      "hash": "c75418a47213fc8e9a3b8c47a8810efe6dafd91e25d0584ddf316ba3b3f11ae1",
+      "read_back": "device"
+    },
+    {
+      "index": 1,
+      "planned_name": "2 - Tunnel.mp3",
+      "final_name": "2 - Tunnel.mp3",
+      "part_name": null,
+      "status": "done",
+      "size": 34,
+      "hash": "47792be8af0d43d506d15f8c9ef59783cb1b7eb033c382b2125d077f4a2777c2"
+    }
+  ]
+}

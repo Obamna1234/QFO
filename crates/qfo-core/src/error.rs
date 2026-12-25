@@ -165,6 +165,27 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// A size as people read it: "218 MB", "31.2 GB", "512 B" (decimal units,
+/// three significant digits at most, as the interface shows sizes).
+pub fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        return format!("{n} B");
+    }
+    let s = if v >= 100.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    };
+    format!("{} {}", s.trim_end_matches(".0"), UNITS[i])
+}
+
 /// One piece of a [`Msg`], typed so the activity log knows what it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Detail {
@@ -172,6 +193,8 @@ pub enum Detail {
     Lit(&'static str),
     /// A number.
     Count(u64),
+    /// A size in bytes, shown as "218 MB" (finding C1-L9).
+    Bytes(u64),
     /// A file name.
     File(String),
     /// A folder name.
@@ -224,6 +247,10 @@ impl Msg {
     pub fn n(self, n: impl TryInto<u64>) -> Self {
         self.push(Detail::Count(n.try_into().unwrap_or(u64::MAX)))
     }
+    /// A size in bytes, shown readably ("218 MB").
+    pub fn bytes(self, n: u64) -> Self {
+        self.push(Detail::Bytes(n))
+    }
     pub fn file(self, s: impl Into<String>) -> Self {
         self.push(Detail::File(s.into()))
     }
@@ -275,6 +302,7 @@ impl fmt::Display for Msg {
             match p {
                 Detail::Lit(s) => f.write_str(s)?,
                 Detail::Count(n) => write!(f, "{n}")?,
+                Detail::Bytes(n) => f.write_str(&format_bytes(*n))?,
                 Detail::File(s)
                 | Detail::Folder(s)
                 | Detail::FilePath(s)

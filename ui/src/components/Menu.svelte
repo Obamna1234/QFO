@@ -10,6 +10,7 @@
 </script>
 
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import type { Snippet } from "svelte";
   import { tick } from "svelte";
 
@@ -102,7 +103,7 @@
       class:up
       role="menu"
       {id}
-      aria-label={label}
+      aria-label={safeText(label)}
       bind:this={menu}
       onkeydown={onKey}
     >
@@ -118,7 +119,7 @@
           onclick={() => pick(item)}
         >
           {#if radio}<span class="mcheck" aria-hidden="true">{item.checked ? "✓" : ""}</span>{/if}
-          {item.label}
+          {safeText(item.label)}
           {#if item.hint}<small>{item.hint}</small>{/if}
         </button>
       {/each}

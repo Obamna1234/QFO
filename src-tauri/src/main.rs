@@ -5,7 +5,11 @@ mod activity;
 mod app;
 mod commands;
 mod dto;
+#[cfg(feature = "e2e-hooks")]
+mod e2e_hooks;
+mod file_dialog;
 mod grants;
+mod webcrash;
 
 #[cfg(test)]
 mod app_tests;
@@ -36,6 +40,16 @@ fn phone_backend() -> Option<Arc<dyn qfo_devices::phone::PhoneBackend>> {
     {
         None
     }
+}
+
+/// The app's own data folder (resume journals, the session, the phone key
+/// salt). End-to-end test builds may use a test folder instead.
+fn data_dir<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<std::path::PathBuf> {
+    #[cfg(feature = "e2e-hooks")]
+    if let Some(d) = e2e_hooks::data_dir() {
+        return Ok(d);
+    }
+    app.path().app_data_dir()
 }
 
 /// How often the Troubleshooting panel hears that the log changed.
@@ -69,7 +83,24 @@ fn main() {
             .with_local_offset(qfo_devices::phone::local_offset_secs),
     );
     qfo_log::install_panic_hook(Arc::clone(&log));
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut context = tauri::generate_context!();
+    #[cfg(all(feature = "e2e-hooks", windows))]
+    e2e_hooks::pass_webdriver_args(context.config_mut());
+    let builder = tauri::Builder::default();
+    // macOS: WKWebView's content process stopped (finding C1-M3; Linux and
+    // Windows are watched in `setup`, see webcrash.rs).
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let log = Arc::clone(&log);
+        let reloads = std::sync::Mutex::new(webcrash::Reloads::default());
+        builder.on_web_content_process_terminate(move |webview| {
+            if webcrash::on_stopped(&log, &reloads, webcrash::Stopped::Other) {
+                let _ = webview.reload();
+            }
+        })
+    };
+    builder
         .plugin(tauri_plugin_dialog::init())
         // Used only from the Copy log command; the webview has no
         // clipboard permission (see capabilities/default.json).
@@ -77,15 +108,16 @@ fn main() {
         .setup(move |app| {
             let handle = app.handle().clone();
             // The resume journals live in the app's own data folder.
-            let journal_dir = app.path().app_data_dir()?.join("journals");
+            let data = data_dir(app)?;
+            let journal_dir = data.join("journals");
             std::fs::create_dir_all(&journal_dir)?;
             let emit: Emit = Arc::new(move |name, payload| {
                 let _ = handle.emit(name, payload);
             });
-            let session_dir = app.path().app_data_dir()?.join("session");
+            let session_dir = data.join("session");
             // Phone keys are salted per installation (before any phone is
             // seen).
-            qfo_core::phonepath::set_install_salt(app::install_salt(&app.path().app_data_dir()?));
+            qfo_core::phonepath::set_install_salt(app::install_salt(&data));
             let asker = app.handle().clone();
             log.record(qfo_log::Entry::info().t("QFO started. Debug logging off"));
             log.record(qfo_log::Entry::info().t("Watching for devices"));
@@ -109,8 +141,16 @@ fn main() {
                     watched.set_phones(p)
                 }));
             }
+            // The last session is read now, before the interface can ask
+            // for anything; changes to the queue wait for it (C2-M1).
+            state.start_restore();
             app.manage(state);
             app.manage(Watcher(watches));
+            if let Some(w) = app.get_webview_window("main") {
+                webcrash::watch(&w, Arc::clone(&log));
+            }
+            #[cfg(feature = "e2e-hooks")]
+            e2e_hooks::watch_close_requests(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -171,6 +211,10 @@ fn main() {
             commands::plan_transfer,
             commands::start_transfer,
             commands::retry_transfer,
+            commands::skip_transfer_file,
+            commands::transfer_snapshot,
+            commands::dismiss_transfer,
+            commands::remove_unavailable,
             commands::pause_transfer,
             commands::resume_transfer,
             commands::cancel_transfer,
@@ -186,7 +230,7 @@ fn main() {
             commands::log_clear,
             commands::log_set_debug,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building QFO")
         .run(|handle, event| {
             // Quitting from the menu or the dock (Cmd+Q) does not close the
@@ -237,6 +281,129 @@ mod tests {
         assert!(!app.contains("[[bin]]"));
         assert!(cli.contains("[[bin]]\nname = \"qfo\"\n"));
         assert!(include_str!("../tauri.conf.json").contains("\"productName\": \"QFO\""));
+    }
+
+    /// The end-to-end test hooks answer file dialogs from a file: they
+    /// must never be part of a release. The feature is off by default,
+    /// refuses to compile without debug assertions, and no workflow that
+    /// builds a release or an installer turns it on.
+    #[test]
+    fn release_builds_have_no_test_hooks() {
+        let manifest = include_str!("../Cargo.toml").replace("\r\n", "\n");
+        let features = manifest
+            .split("[features]")
+            .nth(1)
+            .expect("[features] section")
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(features.contains("e2e-hooks = []"), "{features}");
+        let default = features
+            .lines()
+            .find(|l| l.trim_start().starts_with("default"))
+            .unwrap_or("default = []");
+        assert!(!default.contains("e2e"), "{default}");
+        let hooks = include_str!("e2e_hooks.rs").replace("\r\n", "\n");
+        assert!(hooks.contains("#[cfg(not(debug_assertions))]\ncompile_error!"));
+        let main = include_str!("main.rs").replace("\r\n", "\n");
+        assert!(main.contains("#[cfg(feature = \"e2e-hooks\")]\nmod e2e_hooks;"));
+        // Release builds: never.
+        for f in [
+            include_str!("../../.github/workflows/release.yml"),
+            include_str!("../../.github/scripts/build-release.sh"),
+        ] {
+            assert!(
+                !f.contains("e2e-hooks"),
+                "a release build turns the test hooks on"
+            );
+        }
+        // Other workflows only with a debug build.
+        for f in [
+            include_str!("../../.github/workflows/simulate.yml"),
+            include_str!("../../.github/workflows/e2e.yml"),
+        ] {
+            for line in f.lines().filter(|l| l.contains("--features e2e-hooks")) {
+                assert!(
+                    line.contains("--debug"),
+                    "test hooks outside a debug build: {line}"
+                );
+            }
+        }
+    }
+
+    /// P-M2 (and P-M1): the release pipeline's own guards stay in place.
+    #[test]
+    fn release_pipeline_guards_stay() {
+        let release = include_str!("../../.github/workflows/release.yml").replace("\r\n", "\n");
+        let gate = &release[..release.find("\n  build:").expect("build job")];
+        assert!(
+            gate.contains("contents/.github/workflows/release.yml?ref=main"),
+            "the gate compares release.yml with main's"
+        );
+        // P-L1: the latest push-to-main run of CI and e2e must be green.
+        assert!(gate.contains("&event=push&branch=main&per_page=1"));
+        assert!(gate.contains("\"completed success\""));
+        assert!(
+            !gate.contains("status=success"),
+            "any green run is not enough"
+        );
+        let sign = &release[release.find("\n  sign:").expect("sign job")..];
+        assert!(sign.contains("environment: release"));
+        // P-L2: the tag still names the commit that was checked and built.
+        let create = &sign[sign.find("Create the draft release").expect("create step")..];
+        let check = create.find("\"$obj\" != \"$GATE_SHA\"").expect("tag check");
+        assert!(check < create.find("gh release create").expect("create"));
+        let docs = include_str!("../../docs/RELEASING.md");
+        for must in [
+            "Required reviewers",
+            "New tag ruleset",
+            "Restrict creations",
+        ] {
+            assert!(docs.contains(must), "RELEASING.md lost {must:?}");
+        }
+        let e2e = include_str!("../../.github/workflows/e2e.yml");
+        assert!(
+            e2e.contains("QFO_E2E_STRICT: \"1\""),
+            "e2e runs strict in CI"
+        );
+        // P-L8: no install scripts from npm packages run in CI or in the release build.
+        for (name, wf) in [
+            ("release.yml", release.as_str()),
+            ("ci.yml", include_str!("../../.github/workflows/ci.yml")),
+            ("e2e.yml", include_str!("../../.github/workflows/e2e.yml")),
+            (
+                "simulate.yml",
+                include_str!("../../.github/workflows/simulate.yml"),
+            ),
+            (
+                "health.yml",
+                include_str!("../../.github/workflows/health.yml"),
+            ),
+        ] {
+            for line in wf.lines().filter(|l| l.contains("npm ci")) {
+                assert!(line.contains("--ignore-scripts"), "{name}: {line}");
+            }
+        }
+        // P-L7: only the file name pattern is expanded; the bsdtar archive caveat is documented.
+        let build = include_str!("../../.github/scripts/build-release.sh");
+        assert!(build.contains("for f in \"$1\"/$2; do"));
+        assert!(!build.contains("for f in $1;"));
+        assert!(
+            docs.contains("bsdtar"),
+            "RELEASING.md explains the macOS archive"
+        );
+        // P-L6: the downloaded msedgedriver runs only if Microsoft signed it.
+        let tools = include_str!("../../.github/scripts/install-e2e-tools.sh");
+        let signed = tools
+            .find("Get-AuthenticodeSignature")
+            .expect("signature check");
+        assert!(tools.contains("\"Valid|CN=Microsoft Corporation,\"*)"));
+        assert!(
+            signed
+                < tools
+                    .find("msedgedriver.exe\" --version")
+                    .expect("first run")
+        );
     }
 
     #[test]

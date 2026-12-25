@@ -26,14 +26,41 @@ impl Rng {
     }
 }
 
-fn seed() -> u64 {
-    let s = std::env::var("QFO_SEED").unwrap_or_default();
-    let s = s.trim();
-    let parsed = match s.strip_prefix("0x") {
+const DEFAULT_SEED: u64 = 0x00c0_ffee_5eed;
+
+/// The seed from `QFO_SEED` (decimal or 0x hex; unset or empty: the fixed
+/// one). One that cannot be read is an error, not silently the default: a
+/// run asked to try another seed must not quietly test the usual one.
+fn parse_seed(value: Option<&str>) -> Result<u64, String> {
+    let s = value.unwrap_or_default().trim();
+    if s.is_empty() {
+        return Ok(DEFAULT_SEED);
+    }
+    let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         Some(h) => u64::from_str_radix(&h.replace('_', ""), 16).ok(),
-        None => s.parse().ok(),
+        None => s.replace('_', "").parse().ok(),
     };
-    parsed.unwrap_or(0x00c0_ffee_5eed).max(1)
+    parsed
+        .map(|n| n.max(1))
+        .ok_or_else(|| format!("QFO_SEED={s:?} is not a number (decimal or 0x hex)"))
+}
+
+fn seed() -> u64 {
+    let value = std::env::var("QFO_SEED").ok();
+    parse_seed(value.as_deref()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn an_unreadable_seed_fails_loudly() {
+    assert_eq!(parse_seed(None), Ok(DEFAULT_SEED));
+    assert_eq!(parse_seed(Some(" ")), Ok(DEFAULT_SEED));
+    assert_eq!(parse_seed(Some("42")), Ok(42));
+    assert_eq!(parse_seed(Some("0x2a")), Ok(42));
+    assert_eq!(parse_seed(Some("0")), Ok(1));
+    for bad in ["seed", "12abc", "0xzz", "-5", "1.5"] {
+        let e = parse_seed(Some(bad)).unwrap_err();
+        assert!(e.contains("QFO_SEED"), "{e}");
+    }
 }
 
 const USERS: &[&str] = &["zq7user", "Zoë Ñandú", "Bob Smith"];

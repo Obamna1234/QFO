@@ -4,11 +4,12 @@
 
 use crate::app::{App, Confirmation};
 use crate::dto::*;
+use crate::file_dialog::Dialog;
 use qfo_core::audio::AUDIO_EXTENSIONS;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, State};
-use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 
 type Shared<'a> = State<'a, Arc<App>>;
 
@@ -68,12 +69,20 @@ fn release_dialogs<R: Runtime>(app: &AppHandle<R>) {
 /// Asks the user a yes-or-no question in a dialog of the operating
 /// system, attached to the main window (never the interface's own: the
 /// interface cannot answer it). Must not run on the main thread.
+/// Text for a native dialog: without bidi controls or invisible format
+/// characters, so a file name in it cannot reverse the question (C2-L3).
+pub fn dialog_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !qfo_core::naming::is_deceptive_char(c))
+        .collect()
+}
+
 pub fn confirm_natively<R: Runtime>(app: &AppHandle<R>, c: &Confirmation) -> bool {
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
     let mut d = app
         .dialog()
-        .message(c.message.clone())
-        .title(c.title.clone())
+        .message(dialog_text(&c.message))
+        .title(dialog_text(&c.title))
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             c.ok.clone(),
@@ -81,6 +90,10 @@ pub fn confirm_natively<R: Runtime>(app: &AppHandle<R>, c: &Confirmation) -> boo
         ));
     if let Some(w) = app.get_webview_window("main") {
         d = d.parent(&w);
+    }
+    #[cfg(feature = "e2e-hooks")]
+    if let Some(answer) = crate::e2e_hooks::confirm(&c.title) {
+        return answer;
     }
     d.blocking_show()
 }
@@ -90,11 +103,7 @@ fn path_of(fp: FilePath) -> Option<PathBuf> {
 }
 
 /// A file dialog attached to the main window, starting in `start` if given.
-fn dialog<R: Runtime>(
-    app: &AppHandle<R>,
-    title: &str,
-    start: Option<PathBuf>,
-) -> FileDialogBuilder<R> {
+fn dialog<R: Runtime>(app: &AppHandle<R>, title: &str, start: Option<PathBuf>) -> Dialog<R> {
     let mut d = app.dialog().file().set_title(title);
     if let Some(w) = app.get_webview_window("main") {
         d = d.set_parent(&w);
@@ -102,7 +111,7 @@ fn dialog<R: Runtime>(
     if let Some(dir) = start {
         d = d.set_directory(dir);
     }
-    d
+    Dialog::new(d, title)
 }
 
 // ---------------------------------------------------------------- queue
@@ -352,6 +361,39 @@ pub async fn retry_transfer(state: Shared<'_>) -> Result<StartInfo, CmdError> {
     noted(&state, blocking(move || me.resume_after_stop()).await?)
 }
 
+/// "Skip this file": takes the file at `index` of the stopped transfer out
+/// of the queue.
+#[tauri::command]
+pub fn skip_transfer_file(state: Shared<'_>, index: usize) -> Result<QueueState, CmdError> {
+    noted(&state, state.skip_file(index))
+}
+
+/// "Remove missing files from the queue".
+#[tauri::command]
+pub async fn remove_unavailable(state: Shared<'_>) -> Result<RemovedResult, CmdError> {
+    let me = Arc::clone(&state);
+    noted(&state, blocking(move || me.remove_unavailable()).await?)
+}
+
+/// The last transfer, for an interface that was reloaded.
+#[tauri::command]
+pub fn transfer_snapshot(state: Shared<'_>) -> Option<TransferSnapshot> {
+    let s = state.transfer_snapshot();
+    #[cfg(feature = "e2e-hooks")]
+    crate::e2e_hooks::note_snapshot(match &s {
+        None => "none",
+        Some(s) if s.end.is_some() => "ended",
+        Some(s) if s.paused => "paused",
+        Some(_) => "running",
+    });
+    s
+}
+
+#[tauri::command]
+pub fn dismiss_transfer(state: Shared<'_>) {
+    state.dismiss_transfer();
+}
+
 #[tauri::command]
 pub fn pause_transfer(state: Shared<'_>) {
     state.pause();
@@ -502,4 +544,14 @@ pub fn log_clear(state: Shared<'_>) {
 #[tauri::command]
 pub fn log_set_debug(state: Shared<'_>, on: bool) {
     state.log_set_debug(on);
+}
+
+#[cfg(test)]
+mod dialog_text_tests {
+    /// C2-L3: a right-to-left override in a name cannot reverse a native question.
+    #[test]
+    fn native_dialog_text_has_no_bidi_controls() {
+        let q = "Replace '\u{202e}gnp.exe' and \u{2066}x\u{2069}?\nOK";
+        assert_eq!(super::dialog_text(q), "Replace 'gnp.exe' and x?\nOK");
+    }
 }

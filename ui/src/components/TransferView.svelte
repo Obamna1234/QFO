@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { safeText } from "../lib/display";
   import Icon from "./Icon.svelte";
   import { app } from "../lib/state.svelte";
   import { bytes, playlistFile, plural } from "../lib/format";
   import type { OrderMethod } from "../lib/api";
-  import { isActive, timeLeftText, transferTitle } from "../lib/transfer";
+  import { finishedTitle, isActive, stoppedActions, timeLeftText, transferTitle } from "../lib/transfer";
 
   const p = $derived(app.progress);
   const info = $derived(app.transferInfo);
@@ -15,13 +16,20 @@
   const filePct = $derived(p.fileSize > 0 ? Math.round((p.fileBytes / p.fileSize) * 100) : 0);
   const left = $derived(p.speed > 0 ? (p.bytesTotal - p.bytesDone) / p.speed : NaN);
   const dest = $derived(info?.destination);
-  const destName = $derived(dest?.volume_name ?? "the destination");
+  const destName = $derived(safeText(dest?.volume_name) || "the destination");
   const active = $derived(isActive(p.phase));
   const err = $derived(p.end?.error ?? null);
   const disconnected = $derived(err?.code === "QFO-E103");
   const full = $derived(err?.code === "QFO-E104");
   /** The folder was deleted or moved, the drive is still there (finding Q11). */
   const removed = $derived(err?.code === "QFO-E119");
+  /**
+   * A source file is missing, changed, unusable or replaced by a link: offer
+   * to go on without it (C1-M2, C2-L2); a file the transfer cannot copy can be skipped.
+   */
+  const actions = $derived(stoppedActions(err));
+  const sourceProblem = $derived(actions.removeUnusable);
+  const skipIndex = $derived(actions.skipIndex);
 
   const METHOD_TEXT: Record<OrderMethod, string> = {
     numbered_prefix: "Numbered names",
@@ -106,12 +114,12 @@
   {:else}
     <div class="page-head">
       <div>
-        <div class="crumbs">Transfers <Icon name="chev-right" size={14} /> {p.queueName}</div>
+        <div class="crumbs">Transfers <Icon name="chev-right" size={14} /> {safeText(p.queueName)}</div>
         <h1 id="page-title">
           {transferTitle(p.phase, destName)}
         </h1>
         <p>
-          {dest?.folder || destName} · {METHOD_TEXT[info.method]} · Verify {info.verify ? "on" : "off"}
+          {safeText(dest?.folder || destName)} · {METHOD_TEXT[info.method]} · Verify {info.verify ? "on" : "off"}
         </p>
       </div>
     </div>
@@ -152,8 +160,8 @@
           <section class="card current" aria-label="Current file">
             <span class="ficon"><Icon name="music" /></span>
             <div class="meta">
-              <b class="mono">{current.name}</b>
-              <small>{current.source ? `From ${current.source} · ` : ""}{bytes(current.size)} · {filePct}%</small>
+              <b class="mono">{safeText(current.name)}</b>
+              <small>{current.source ? `From ${safeText(current.source)} · ` : ""}{bytes(current.size)} · {filePct}%</small>
               <div class="mini"><i style:width="{filePct}%"></i></div>
             </div>
           </section>
@@ -165,7 +173,7 @@
             <ul>
               {#each upNext as f, i (i)}
                 <li class="un">
-                  <span class="mono">{f.name}</span><span>{f.source ? `${f.source} · ` : ""}{bytes(f.size)}</span>
+                  <span class="mono">{safeText(f.name)}</span><span>{f.source ? `${safeText(f.source)} · ` : ""}{bytes(f.size)}</span>
                 </li>
               {/each}
             </ul>
@@ -178,24 +186,24 @@
             <div>
               <b>
                 {disconnected
-                  ? `${destName} disconnected`
+                  ? `${safeText(destName)} disconnected`
                   : full
-                    ? `${destName} is full`
+                    ? `${safeText(destName)} is full`
                     : removed
                       ? "The destination folder was removed"
                       : "The transfer stopped"}
               </b>
               <p>
                 {#if removed}
-                  {dest?.folder || "The folder"} on {destName} was deleted or moved while QFO was copying into it.
-                  {destName} is still connected. Choose a folder again and start the transfer.
+                  {safeText(dest?.folder || "The folder")} on {safeText(destName)} was deleted or moved while QFO was copying into it.
+                  {safeText(destName)} is still connected. Choose a folder again and start the transfer.
                 {:else if disconnected}
                   {p.copied} of {n} copied{info.verify ? " and verified" : ""}. Nothing is damaged. Reconnect the drive to
                   resume where it stopped.
                 {:else if full}
                   {p.copied} of {n} copied. Nothing is damaged. Free up space on the drive, then resume.
                 {:else}
-                  <span class="mono">{err.code}</span> {err.message}. {err.fix}
+                  <span class="mono">{err.code}</span> {safeText(err.message)}. {safeText(err.fix)}
                 {/if}
               </p>
               <div class="acts">
@@ -204,6 +212,12 @@
                 {:else}
                   <button type="button" class="btn primary" onclick={() => app.retryTransfer()}><Icon name="play" size={14} />Resume</button>
                   <button type="button" class="btn" onclick={() => app.retryTransfer()}><Icon name="retry" size={14} />Retry last file</button>
+                  {#if skipIndex != null}
+                    <button type="button" class="btn" onclick={() => app.skipFile(skipIndex!)}>Skip this file</button>
+                  {/if}
+                  {#if sourceProblem}
+                    <button type="button" class="btn" onclick={() => app.removeUnavailable()}>Remove missing files from the queue</button>
+                  {/if}
                   <button type="button" class="btn ghost" onclick={() => app.dismissTransfer()}><Icon name="stop" size={14} />Stop</button>
                 {/if}
               </div>
@@ -226,15 +240,11 @@
             <span class="ai"><Icon name="check" size={20} /></span>
             <div>
               <b>
-                {p.end?.verify?.ok
-                  ? `All ${plural(n, "track")} copied and verified in order`
-                  : p.end?.verify
-                    ? "Copied, but the read-back found a problem"
-                    : `All ${plural(n, "track")} copied in order`}
+                {finishedTitle(n, p.end?.verify, p.end)}
               </b>
               <p>
-                {bytes(p.end?.bytes ?? 0)} written{p.end?.skipped ? `, ${p.end.skipped} skipped` : ""}. You can unplug
-                {destName} once your system says it is safe to remove.
+                {p.end?.verify?.ok ? "Read back and verified in order. " : ""}{bytes(p.end?.bytes ?? 0)} written. You can unplug
+                {safeText(destName)} once your system says it is safe to remove.
               </p>
               <div class="acts">
                 <button type="button" class="btn primary" onclick={() => { app.dismissTransfer(); app.view = "arrange"; }}>Done</button>

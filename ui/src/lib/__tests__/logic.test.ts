@@ -10,8 +10,8 @@ import {
 import { applyMove, dropTarget, isNoOpDrop, stepTarget } from "../reorder";
 import * as sel from "../selection";
 import { globalAction, tableAction, type KeyLike } from "../keys";
-import { bytes, discTrack, eta, playTime, playlistFile, splitPrefix, trackTime, transferSeconds } from "../format";
-import { isActive, timeLeftText, transferTitle } from "../transfer";
+import { bytes, clock, discTrack, eta, playTime, playlistFile, previewDates, splitPrefix, trackTime, transferSeconds } from "../format";
+import { countsText, finishedTitle, isActive, mixWarnings, stoppedActions, timeLeftText, transferTitle } from "../transfer";
 import { fsLabel, isPhone, isPlugged, kindLabel, phoneReady, usedPercent, volumeIcon, volumeMeta } from "../devices";
 import { resolveTheme } from "../theme";
 
@@ -308,6 +308,30 @@ describe("transfer wording (Q7)", () => {
   });
 });
 
+describe("other files in the destination folder (C1-M4)", () => {
+  const v = { ok: true, checked: 190, hashes_matched: 190, problems: 0, other_audio: 0 };
+  it("never calls a mixed folder simply 'in order'", () => {
+    expect(finishedTitle(190, v)).toBe("All 190 tracks copied and verified in order");
+    const mixed = finishedTitle(190, { ...v, other_audio: 190 });
+    expect(mixed).toBe("Your 190 tracks are in order, but 190 other files in this folder are mixed in");
+    expect(mixed).not.toMatch(/verified in order/);
+    expect(finishedTitle(1, { ...v, other_audio: 1 })).toBe("Your track is in order, but 1 other file in this folder is mixed in");
+    expect(finishedTitle(3, { ...v, ok: false })).toMatch(/problem/);
+    expect(finishedTitle(3, null)).toBe("All 3 tracks copied in order");
+  });
+  it("warns in the dialog unless the earlier set is replaced", () => {
+    expect(mixWarnings({ earlier_files: 0, other_audio_files: 0 }, false)).toEqual([]);
+    const kept = mixWarnings({ earlier_files: 190, other_audio_files: 0 }, false);
+    expect(kept).toHaveLength(1);
+    expect(kept[0].message).toMatch(/190 files from an earlier QFO transfer .* mix them into your order/);
+    expect(mixWarnings({ earlier_files: 190, other_audio_files: 0 }, true)).toEqual([]);
+    const other = mixWarnings({ earlier_files: 190, other_audio_files: 2 }, true);
+    expect(other).toHaveLength(1);
+    expect(other[0].message).toMatch(/^2 other audio files are in this folder/);
+    expect(other[0].fix).toMatch(/empty folder/);
+  });
+});
+
 describe("drive kinds (R10)", () => {
   it("calls a drive removable only when the system says so", () => {
     expect(kindLabel("external")).toBe("External drive");
@@ -317,5 +341,59 @@ describe("drive kinds (R10)", () => {
     expect(volumeIcon("external", 2e12)).toBe("hdd");
     expect(isPlugged("external") && isPlugged("removable")).toBe(true);
     expect(isPlugged("home") || isPlugged("internal") || isPlugged(null)).toBe(false);
+  });
+});
+
+describe("date preview (C1-L8)", () => {
+  it("starts at the plan's own first date and steps by its step", () => {
+    const first = Date.UTC(2026, 11, 16, 9, 0, 0) / 1000;
+    const want = [0, 2, 4].map((s) => clock(new Date((first + s) * 1000)));
+    expect(previewDates(first, 2)).toEqual(want);
+    expect(previewDates(first, 1, 2)).toEqual([clock(new Date(first * 1000)), clock(new Date((first + 1) * 1000))]);
+  });
+  it("shows no dates when they are not known (no plan, the check refused)", () => {
+    expect(previewDates(0, 1)).toEqual([]);
+    expect(previewDates(null, 1)).toEqual([]);
+    expect(previewDates(undefined, 2)).toEqual([]);
+    expect(previewDates(1_800_000_000, 0)).toEqual([]);
+  });
+});
+
+describe("a stopped transfer's choices (C1-M2, C2-L2)", () => {
+  const e = (code: string, index?: number) => ({ code, message: "m", fix: "f", index });
+  it("a file replaced by a link (E107) can be skipped or removed, like E115", () => {
+    expect(stoppedActions(e("QFO-E107", 3))).toEqual({ skipIndex: 3, removeUnusable: true });
+    expect(stoppedActions(e("QFO-E115", 0))).toEqual({ skipIndex: 0, removeUnusable: true });
+  });
+  it("missing or changed files too; a name the drive refuses can only be skipped", () => {
+    expect(stoppedActions(e("QFO-E101", 1))).toEqual({ skipIndex: 1, removeUnusable: true });
+    expect(stoppedActions(e("QFO-E102"))).toEqual({ skipIndex: null, removeUnusable: true });
+    expect(stoppedActions(e("QFO-E106", 2))).toEqual({ skipIndex: 2, removeUnusable: false });
+  });
+  it("errors not about one file offer neither", () => {
+    expect(stoppedActions(e("QFO-E107"))).toEqual({ skipIndex: null, removeUnusable: false });
+    expect(stoppedActions(e("QFO-E103", 4))).toEqual({ skipIndex: null, removeUnusable: false });
+    expect(stoppedActions(null)).toEqual({ skipIndex: null, removeUnusable: false });
+  });
+});
+
+describe("a finished transfer's counts (C2-L4)", () => {
+  const v = { ok: true, checked: 190, hashes_matched: 190, problems: 0, other_audio: 0 };
+  const c = (copied: number, already_there = 0, done_before = 0, skipped = 0) => ({ copied, already_there, done_before, skipped });
+  it("sending identical files again: on the drive, none copied, none 'skipped'", () => {
+    const t = finishedTitle(190, v, c(0, 190));
+    expect(t).toBe("All 190 tracks are on the drive: 0 copied now, 190 already there");
+    expect(t).not.toMatch(/skipped|copied and verified/);
+  });
+  it("after a resume, files finished before the stop are not 'skipped'", () => {
+    expect(finishedTitle(190, v, c(29, 0, 161))).toBe("All 190 tracks are on the drive: 29 copied now, 161 copied before the resume");
+  });
+  it("only files really left out count as skipped, and the headline says so", () => {
+    expect(finishedTitle(190, v, c(150, 38, 0, 2))).toBe("188 of 190 tracks are on the drive: 150 copied now, 38 already there, 2 skipped");
+    expect(countsText(c(1, 0, 0, 0))).toBe("1 copied now");
+  });
+  it("a plain transfer keeps its headline", () => {
+    expect(finishedTitle(34, v, c(34))).toBe("All 34 tracks copied and verified in order");
+    expect(finishedTitle(1, null, c(0, 1))).toBe("All 1 track is on the drive: 0 copied now, 1 already there");
   });
 });

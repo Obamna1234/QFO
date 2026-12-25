@@ -38,7 +38,7 @@ use crate::srcfile::{open_source, SourceError, SourceId};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -181,6 +181,150 @@ pub trait DestFs: Send + Sync {
     fn volume_id(&self, _dir: &Path) -> Option<u64> {
         None
     }
+    /// Takes the "one transfer at a time into this folder" lock (finding
+    /// C2-L5), without waiting: `Ok(None)` if another transfer holds it.
+    /// The journal lock only covers transfers that share a journal folder;
+    /// this one covers the destination folder itself. The default, for
+    /// devices that are not file systems on this computer (phones over
+    /// MTP), is a lock within this process keyed by the destination path
+    /// (which names the device); together with the journal lock that is
+    /// enough, since only one program at a time can hold an MTP session.
+    fn lock_folder(&self, dir: &Path) -> io::Result<Option<FolderLock>> {
+        Ok(FolderLock::in_process(dir))
+    }
+}
+
+/// The name of the lock file [`StdFs`] keeps in a destination folder while a
+/// transfer runs into it. Hidden (a dot name; the hidden attribute on
+/// Windows), never audio, so it is never planned, listed in a playlist or
+/// counted as one of the folder's tracks, and removed when the transfer ends.
+pub const FOLDER_LOCK_NAME: &str = ".qfo-lock";
+
+/// A held destination-folder lock ([`DestFs::lock_folder`]); released when
+/// dropped.
+#[derive(Debug)]
+pub struct FolderLock {
+    kind: FolderLockKind,
+}
+
+#[derive(Debug)]
+enum FolderLockKind {
+    InProcess(PathBuf),
+    /// The open lock file. Unix: locked with `flock`, and removed (still
+    /// locked) when released. Windows: opened exclusively with
+    /// delete-on-close, so the system removes it when it is closed, also
+    /// when QFO dies.
+    File {
+        #[cfg_attr(windows, allow(dead_code))]
+        path: PathBuf,
+        _file: File,
+    },
+}
+
+fn in_process_locks() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
+impl FolderLock {
+    /// The lock within this process for `dir` (`None`: already held).
+    pub fn in_process(dir: &Path) -> Option<FolderLock> {
+        let mut held = in_process_locks().lock().unwrap_or_else(|p| p.into_inner());
+        held.insert(dir.to_path_buf()).then(|| FolderLock {
+            kind: FolderLockKind::InProcess(dir.to_path_buf()),
+        })
+    }
+
+    /// The lock file in `dir`, locked by the operating system: whether a
+    /// lock is held is decided by the lock itself, never by the file
+    /// existing (a file left by a crash does not block anyone).
+    pub fn file_in(dir: &Path) -> io::Result<Option<FolderLock>> {
+        let path = dir.join(FOLDER_LOCK_NAME);
+        let Some(file) = lock_file(&path)? else {
+            return Ok(None);
+        };
+        Ok(Some(FolderLock {
+            kind: FolderLockKind::File { path, _file: file },
+        }))
+    }
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        match &self.kind {
+            FolderLockKind::InProcess(dir) => {
+                in_process_locks()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(dir);
+            }
+            // Removed while still locked; whoever opened the old file in
+            // the meantime sees it is no longer the one at the path.
+            #[cfg(not(windows))]
+            FolderLockKind::File { path, .. } => {
+                let _ = fs::remove_file(path);
+            }
+            // Delete-on-close removes it as the handle closes.
+            #[cfg(windows)]
+            FolderLockKind::File { .. } => {}
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn lock_file(path: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::MetadataExt;
+    // A holder that just released removed the file: try again with the
+    // new one (a few times; more means someone is busy with it).
+    for _ in 0..8 {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let held = file.metadata()?;
+        match fs::symlink_metadata(path) {
+            Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {
+                return Ok(Some(file));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn lock_file(path: &Path) -> io::Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // No sharing: while it is open, no one else can open it.
+    match OpenOptions::new()
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .create(true)
+        .truncate(false)
+        .attributes(FILE_ATTRIBUTE_HIDDEN)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Opens an existing destination file for reading the way source files are
@@ -217,6 +361,9 @@ impl DestFile for StdFile {
 }
 
 impl DestFs for StdFs {
+    fn lock_folder(&self, dir: &Path) -> io::Result<Option<FolderLock>> {
+        FolderLock::file_in(dir)
+    }
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn DestFile>> {
         let f = OpenOptions::new().write(true).create_new(true).open(path)?;
         #[cfg(target_os = "macos")]
@@ -899,6 +1046,10 @@ impl<R: Read> Read for CorruptReader<R> {
 }
 
 impl DestFs for FaultyFs {
+    /// The real lock file, as [`StdFs`] (the folder is a real one).
+    fn lock_folder(&self, dir: &Path) -> io::Result<Option<FolderLock>> {
+        FolderLock::file_in(dir)
+    }
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn DestFile>> {
         {
             let mut st = self.state.lock().map_err(|_| gone())?;
@@ -993,5 +1144,58 @@ impl DestFs for FaultyFs {
             Some(n) => Ok(n),
             None => StdFs.free_bytes(dir),
         }
+    }
+}
+
+#[cfg(test)]
+mod folder_lock_tests {
+    use super::*;
+
+    /// C2-L5: the folder lock is exclusive, released on drop (its file
+    /// removed), and a file left behind without a holder blocks no one.
+    #[test]
+    fn the_folder_lock_is_exclusive_and_leaves_nothing_behind() {
+        let t = tempfile::tempdir().unwrap();
+        let lock_path = t.path().join(FOLDER_LOCK_NAME);
+        let held = StdFs.lock_folder(t.path()).unwrap().expect("free");
+        assert!(lock_path.exists());
+        assert!(StdFs.lock_folder(t.path()).unwrap().is_none(), "held");
+        drop(held);
+        assert!(!lock_path.exists(), "removed when released");
+        // Left behind by a crash: not locked, so it is taken.
+        #[cfg(not(windows))]
+        {
+            fs::write(&lock_path, b"").unwrap();
+            let again = StdFs
+                .lock_folder(t.path())
+                .unwrap()
+                .expect("a stale file blocks no one");
+            drop(again);
+            assert!(!lock_path.exists());
+        }
+        // In-process locks (phones) are exclusive too.
+        let a = FolderLock::in_process(Path::new("qfo-phone://dev/1/Music")).unwrap();
+        assert!(FolderLock::in_process(Path::new("qfo-phone://dev/1/Music")).is_none());
+        drop(a);
+        assert!(FolderLock::in_process(Path::new("qfo-phone://dev/1/Music")).is_some());
+    }
+
+    /// On Windows the lock file is hidden while it exists.
+    #[cfg(windows)]
+    #[test]
+    fn the_lock_file_is_hidden_on_windows() {
+        use std::os::windows::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let _held = StdFs.lock_folder(t.path()).unwrap().expect("free");
+        let found = fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| e.file_name() == FOLDER_LOCK_NAME)
+            .expect("the lock file");
+        assert_ne!(
+            found.metadata().unwrap().file_attributes() & 0x2,
+            0,
+            "hidden"
+        );
     }
 }

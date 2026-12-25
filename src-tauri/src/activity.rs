@@ -217,6 +217,18 @@ pub fn transfer_start_entry(files: usize, dest: &Path, req: &TransferRequest) ->
 
 pub fn transfer_end_entry(end: &TransferEnd) -> Option<Entry> {
     match (end.outcome, &end.verify) {
+        ("finished", Some(v)) if v.ok && v.other_audio > 0 => Some(
+            Entry::warning()
+                .code(qfo_core::ErrorCode::E117.as_str())
+                .t("Read back: ")
+                .n(v.checked)
+                .t(" files checked, ")
+                .n(v.hashes_matched)
+                .t(" checksums matched, order kept; ")
+                .n(v.other_audio)
+                .t(" other audio files in the folder are mixed in")
+                .fix(qfo_core::ErrorCode::E117.suggested_fix()),
+        ),
         ("finished", Some(v)) if v.ok => Some(
             Entry::info()
                 .t("Read back: ")
@@ -242,6 +254,7 @@ pub fn transfer_end_entry(end: &TransferEnd) -> Option<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dto::VerifyDto;
     use qfo_log::ScrubContext;
     use std::path::PathBuf;
 
@@ -337,5 +350,38 @@ mod tests {
         assert_eq!(v.lines[0].fix.as_deref(), Some("Free up space."));
         assert_eq!(v.lines[1].code, None);
         assert_eq!(v.lines[1].fix, None);
+    }
+
+    /// C1-M4: a read-back with other audio files in the folder is not
+    /// logged as plain success.
+    #[test]
+    fn a_mixed_folder_is_logged_as_a_warning() {
+        let end = |other_audio| TransferEnd {
+            run: 1,
+            outcome: "finished",
+            error: None,
+            copied: 3,
+            already_there: 0,
+            done_before: 0,
+            skipped: 0,
+            bytes: 1,
+            verify: Some(VerifyDto {
+                ok: true,
+                checked: 3,
+                hashes_matched: 3,
+                problems: 0,
+                other_audio,
+            }),
+        };
+        let log = Log::new(ScrubContext::default());
+        log.record(transfer_end_entry(&end(0)).unwrap());
+        log.record(transfer_end_entry(&end(5)).unwrap());
+        let t = texts(&log);
+        assert!(t[0].ends_with("order kept"), "{t:?}");
+        assert!(
+            t[1].ends_with("order kept; 5 other audio files in the folder are mixed in"),
+            "{t:?}"
+        );
+        assert_eq!(log.view(0, false).lines[1].code, Some("QFO-E117"));
     }
 }

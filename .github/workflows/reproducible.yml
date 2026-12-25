@@ -1,0 +1,66 @@
+name: Reproducible build
+
+# Builds the qfo CLI twice from the same commit, in two different folders, with SOURCE_DATE_EPOCH and the
+# build folders remapped out of the binary, on each system, and fails if the two binaries differ.
+# By hand, "gui" also builds the desktop app twice and reports whether it matches (information only:
+# see docs/RELEASING.md for what is and is not reproducible). No secrets are used.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "13 4 * * 3" # every Wednesday
+  workflow_dispatch:
+    inputs:
+      gui:
+        description: "Also build the desktop app twice and compare (slow, information only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reproducible-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repro:
+    name: Reproducible (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux' && inputs.gui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.gui
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Build twice and compare
+        env:
+          GUI: ${{ inputs.gui && '--gui' || '' }}
+        run: bash .github/scripts/repro-check.sh "$RUNNER_TEMP/repro" "$GUI"
+
+      - name: Summary
+        if: always()
+        run: cat "$RUNNER_TEMP/repro/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true

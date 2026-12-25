@@ -82,6 +82,16 @@ export function clock(d: Date): string {
     .join(":");
 }
 
+/**
+ * The first dates the files get, from the plan's own base time and step
+ * (finding C1-L8: the preview was computed apart and did not match).
+ */
+export function previewDates(firstSecs: number | null | undefined, stepSecs: number, n = 3): string[] {
+  // Unknown (no plan, or the check was refused): no dates rather than made-up ones.
+  if (!firstSecs || firstSecs <= 0 || !(stepSecs > 0)) return [];
+  return Array.from({ length: n }, (_, i) => clock(new Date((firstSecs + i * stepSecs) * 1000)));
+}
+
 /** The playlist file shown to the user: the planned name already ends in ".m3u8" (finding Q6). */
 export function playlistFile(name: string | null | undefined): string {
   return name ?? "Named after the folder (.m3u8)";

@@ -1,0 +1,50 @@
+name: Release signing test
+
+# Tests the release signing scripts end to end with throwaway minisign keys made at run time (UniFetcher's
+# key-rotation-test pattern): no real secret is used or needed. A key with a password and one without sign
+# a stand-in release; a tampered file, an unlisted file, an edited SHA256SUMS, the wrong public key, a wrong
+# password and a missing key must all be caught.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/scripts/checksums.sh"
+      - ".github/scripts/sign-checksums.sh"
+      - ".github/scripts/verify-checksums.sh"
+      - ".github/scripts/release-signing-test.sh"
+      - ".github/workflows/release-signing-test.yml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths:
+      - ".github/scripts/checksums.sh"
+      - ".github/scripts/sign-checksums.sh"
+      - ".github/scripts/verify-checksums.sh"
+      - ".github/scripts/release-signing-test.sh"
+      - ".github/workflows/release-signing-test.yml"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Sign and verify with throwaway keys
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install minisign and shellcheck
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign shellcheck > /dev/null
+
+      - name: Lint the release scripts
+        run: shellcheck -x .github/scripts/*.sh
+
+      - name: Sign and verify end to end
+        run: bash .github/scripts/release-signing-test.sh "$RUNNER_TEMP/signtest"

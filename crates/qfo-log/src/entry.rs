@@ -249,6 +249,7 @@ impl Entry {
             self = match p {
                 D::Lit(s) => self.t(s),
                 D::Count(n) => self.n(*n),
+                D::Bytes(n) => self.bytes(*n),
                 D::File(s) => self.file(s.clone()),
                 D::Folder(s) => self.folder(s.clone()),
                 D::FilePath(s) => self.file_path(s),

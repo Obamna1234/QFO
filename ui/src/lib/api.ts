@@ -20,6 +20,8 @@ export interface CmdError {
   code: string;
   message: string;
   fix: string;
+  /** The queue position of the file the error is about, if any. */
+  index?: number;
 }
 
 export interface Row {
@@ -118,11 +120,15 @@ export interface PlanSummary {
   fits: boolean;
   too_large: number;
   earlier_files: number;
+  /** Other audio files already in the folder (not from QFO). */
+  other_audio_files: number;
   recommended: OrderMethod;
   /** The playlist's file name, with ".m3u8". */
   playlist_name: string | null;
   examples: string[];
   step_secs: number;
+  /** The first file's date if the transfer starts now (seconds since 1970). */
+  first_date_secs: number;
   blocked: boolean;
   /** Set when starting resumes an unfinished run of this transfer. */
   resume: ResumeInfo | null;
@@ -151,6 +157,8 @@ export interface PlannedRow {
 }
 
 export interface StartInfo {
+  /** This run's number; its end event carries the same one. */
+  run?: number;
   files: PlannedRow[];
   total_bytes: number;
   destination: Destination;
@@ -166,12 +174,40 @@ export interface VerifyResult {
   checked: number;
   hashes_matched: number;
   problems: number;
+  /** Other audio files in the folder, which players mix in with these. */
+  other_audio: number;
+}
+
+/** The last transfer, as the backend knows it (for a reloaded window). */
+export interface TransferSnapshot {
+  info: StartInfo;
+  request: TransferRequest;
+  running: boolean;
+  paused: boolean;
+  index: number | null;
+  copied: number;
+  verified: number;
+  skipped: number;
+  /** Already there, identical (C2-L4). */
+  already_there: number;
+  bytes_done: number;
+  bytes_total: number;
+  playlist_done: boolean;
+  read_back_started: boolean;
+  end: TransferEnd | null;
 }
 
 export interface TransferEnd {
+  run?: number;
   outcome: "finished" | "failed" | "cancelled";
   error: CmdError | null;
+  /** Copied by this run (C2-L4: each file is counted once). */
   copied: number;
+  /** Already there, identical, from an earlier transfer. */
+  already_there: number;
+  /** Finished before a stop, by the run this one resumed. */
+  done_before: number;
+  /** Not there as planned: a different file has the name, or the user skipped it. */
   skipped: number;
   bytes: number;
   verify: VerifyResult | null;
@@ -191,12 +227,12 @@ export type TransferEvent =
       bytes_per_sec: number;
     }
   | { event: "file_done"; index: number; name: string; verified: boolean }
-  | { event: "file_skipped"; index: number; name: string; reason: string }
+  | { event: "file_skipped"; index: number; name: string; reason: string; identical: boolean }
   | { event: "paused" }
   | { event: "resumed" }
   | { event: "playlist_written"; name: string }
   | { event: "transfer_failed"; code: string; message: string }
-  | { event: "transfer_finished"; copied: number; skipped: number; bytes: number }
+  | { event: "transfer_finished"; copied: number; already_there: number; done_before: number; skipped: number; bytes: number }
   | { event: "read_back_started" }
   | { event: "part_cleaned_up" | "journal_damaged" | "earlier_file_removed" };
 
@@ -273,6 +309,10 @@ export const api = {
   planTransfer: (request: TransferRequest) => invoke<PlanSummary>("plan_transfer", { request }),
   startTransfer: (request: TransferRequest) => invoke<StartInfo>("start_transfer", { request }),
   retryTransfer: () => invoke<StartInfo>("retry_transfer"),
+  transferSnapshot: () => invoke<TransferSnapshot | null>("transfer_snapshot"),
+  dismissTransfer: () => invoke<void>("dismiss_transfer"),
+  skipTransferFile: (index: number) => invoke<QueueState>("skip_transfer_file", { index }),
+  removeUnavailable: () => invoke<{ state: QueueState; removed: number }>("remove_unavailable"),
   pauseTransfer: () => invoke<void>("pause_transfer"),
   resumeTransfer: () => invoke<void>("resume_transfer"),
   cancelTransfer: () => invoke<void>("cancel_transfer"),
@@ -310,7 +350,9 @@ export const events = {
 export function asError(e: unknown): CmdError {
   if (e && typeof e === "object" && "code" in e && "message" in e) {
     const o = e as Partial<CmdError>;
-    return { code: String(o.code), message: String(o.message), fix: String(o.fix ?? "") };
+    const out: CmdError = { code: String(o.code), message: String(o.message), fix: String(o.fix ?? "") };
+    if (typeof o.index === "number" && Number.isInteger(o.index) && o.index >= 0) out.index = o.index;
+    return out;
   }
   return { code: "QFO-E199", message: String(e), fix: "Try again." };
 }

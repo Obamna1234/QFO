@@ -47,7 +47,7 @@ jobs:
       # One command per step: on Windows the default shell (pwsh) does not stop
       # a multi-line script when an earlier native command fails.
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Frontend (svelte-check + vite build)
         run: npm run build

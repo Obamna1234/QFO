@@ -2,7 +2,7 @@
 //! scripting. It never uses the network and never runs other programs.
 
 use qfo_core::destfs::StdFs;
-use qfo_core::events::{Event, EventSink, NullSink};
+use qfo_core::events::{Event, EventSink, NullSink, ScanIssueKind};
 use qfo_core::journal::Journal;
 use qfo_core::plan::{plan, OrderMethod, Plan, PlanOptions};
 use qfo_core::queue::{NewTrack, Queue};
@@ -57,8 +57,56 @@ struct Args {
     json: bool,
 }
 
+/// The usage lines of one command, for its usage errors (the whole text
+/// buried the line that mattered).
+fn command_usage(command: &str) -> Option<String> {
+    let text = usage();
+    let start = text.find(&format!("  qfo {command} "))?;
+    let rest = &text[start..];
+    let end = rest[1..]
+        .find("\n  qfo ")
+        .map(|i| i + 1)
+        .unwrap_or_else(|| rest.find("\n\n").unwrap_or(rest.len()));
+    Some(rest[..end].trim_end().to_string())
+}
+
+/// A usage error: the problem, the command's own usage, and where to find
+/// the rest.
+fn usage_error(command: &str, problem: &str) -> String {
+    match command_usage(command) {
+        Some(u) => format!(
+            "qfo: {}
+
+Usage:
+{u}
+
+See 'qfo --help'.
+",
+            shown(problem)
+        ),
+        None => format!(
+            "qfo: {}
+
+{}
+",
+            shown(problem),
+            usage()
+        ),
+    }
+}
+
 fn parse_args(raw: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
+    // "--dest=folder" is the same as "--dest folder".
+    let raw: Vec<String> = raw
+        .iter()
+        .flat_map(|r| match r.split_once('=') {
+            Some((k, v)) if k.starts_with("--") && !k.contains(char::is_whitespace) => {
+                vec![k.to_string(), v.to_string()]
+            }
+            _ => vec![r.clone()],
+        })
+        .collect();
     let mut it = raw.iter();
     a.command = it.next().cloned().ok_or("no command given")?;
     while let Some(arg) = it.next() {
@@ -164,6 +212,19 @@ fn cmd_scan(a: &Args) -> Result<Output, Failure> {
     if report.more_issues > 0 {
         text.push_str(&format!("  ! ...and {} more\n", report.more_issues));
     }
+    // A file or folder that was asked for and is not there (or is a network
+    // path) is a failure, not a quiet empty result (finding C1 note).
+    let unusable = report
+        .issues
+        .iter()
+        .filter(|i| matches!(i.kind, ScanIssueKind::Missing | ScanIssueKind::NotLocal))
+        .count();
+    if unusable > 0 {
+        text.push_str(&format!(
+            "{unusable} of the given files or folders cannot be used (not found, or not on this computer)\n"
+        ));
+        return Ok(Output::Problems(text, to_json(&report)));
+    }
     Ok(Output::Done(text, to_json(&report)))
 }
 
@@ -251,10 +312,15 @@ fn cmd_transfer(a: &Args) -> Result<Output, Failure> {
     let report = TransferEngine::new()
         .run(&p, &StdFs, &o, &TransferControl::default(), sink)
         .map_err(Failure::Qfo)?;
+    // Each file counted once (C2-L4).
+    let c = report.counts;
     let mut text = format!(
-        "{} copied, {} skipped, {} earlier file(s) removed, {} bytes{}\n",
-        report.copied,
-        report.skipped,
+        "{} copied now, {} already there, {} copied before the resume, {} skipped, \
+         {} earlier file(s) removed, {} bytes{}\n",
+        c.copied_now,
+        c.already_there,
+        c.done_before,
+        c.skipped,
         report.removed_earlier.len(),
         report.bytes_copied,
         if report.resumed_from > 0 {
@@ -303,7 +369,13 @@ fn cmd_verify(a: &Args) -> Result<Output, Failure> {
         };
         text.push_str(&format!("  ! {}\n", shown(&line)));
     }
-    if report.ok() {
+    if report.ok() && report.other_audio > 0 {
+        text.push_str(&format!(
+            "OK: contents and order of the transferred files match, but {} other audio file(s) in this folder are mixed in\n",
+            report.other_audio
+        ));
+        Ok(Output::Done(text, to_json(&report)))
+    } else if report.ok() {
         text.push_str("OK: contents and order match\n");
         Ok(Output::Done(text, to_json(&report)))
     } else {
@@ -317,7 +389,44 @@ enum Failure {
     Io(String),
 }
 
+/// The command whose own help is asked for: `qfo <command> --help` (or
+/// `-h`, before a `--`) and `qfo help <command>`. `None` if none is.
+fn help_for(raw: &[String]) -> Option<&str> {
+    let (first, rest) = raw.split_first()?;
+    if first == "help" {
+        return rest.first().map(String::as_str);
+    }
+    rest.iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+        .then_some(first.as_str())
+}
+
+/// `qfo <command> --help`: that command's usage (finding C2 nit: it used
+/// to answer "unknown option '--help'").
+fn command_help(command: &str) -> Option<String> {
+    Some(format!(
+        "Usage:\n{}\n\nSee 'qfo --help' for every command.\n",
+        command_usage(command)?
+    ))
+}
+
 fn run(raw: &[String]) -> ExitCode {
+    if let Some(command) = help_for(raw) {
+        return match command_help(command) {
+            Some(text) => {
+                out(&text);
+                ExitCode::SUCCESS
+            }
+            None => {
+                err(&usage_error(
+                    command,
+                    &format!("unknown command '{command}'"),
+                ));
+                ExitCode::from(2)
+            }
+        };
+    }
     match raw.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => {
             out(&format!("{}\n", usage()));
@@ -332,7 +441,10 @@ fn run(raw: &[String]) -> ExitCode {
     let a = match parse_args(raw) {
         Ok(a) => a,
         Err(e) => {
-            err(&format!("qfo: {}\n\n{}\n", shown(&e), usage()));
+            err(&usage_error(
+                raw.first().map(String::as_str).unwrap_or(""),
+                &e,
+            ));
             return ExitCode::from(2);
         }
     };
@@ -354,7 +466,7 @@ fn run(raw: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
         Err(Failure::Usage(e)) => {
-            err(&format!("qfo: {}\n\n{}\n", shown(&e), usage()));
+            err(&usage_error(&a.command, &e));
             ExitCode::from(2)
         }
         Err(Failure::Qfo(e)) => {
@@ -480,6 +592,25 @@ mod tests {
     #[test]
     fn usage_names_the_program() {
         assert!(usage().starts_with("qfo "));
+    }
+
+    /// `qfo transfer --help` shows the command's usage instead of
+    /// "unknown option" (cycle 2 nit).
+    #[test]
+    fn every_command_has_its_own_help() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for c in ["scan", "sort", "plan", "transfer", "verify"] {
+            assert_eq!(help_for(&args(&[c, "--help"])), Some(c));
+            assert_eq!(help_for(&args(&[c, "x.json", "-h"])), Some(c));
+            assert_eq!(help_for(&args(&["help", c])), Some(c));
+            let h = command_help(c).unwrap();
+            assert!(h.contains(&format!("qfo {c} ")), "{h}");
+        }
+        assert!(command_help("transfer").unwrap().contains("--journal-dir"));
+        // After "--" it is a file name.
+        assert_eq!(help_for(&args(&["scan", "--", "--help"])), None);
+        assert_eq!(help_for(&args(&["help"])), None);
+        assert!(command_help("nope").is_none());
     }
 
     #[test]

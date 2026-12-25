@@ -103,6 +103,9 @@ pub struct ResumeInfo {
     pub total: usize,
     /// Bytes of those files.
     pub bytes: u64,
+    /// The first file's date in that run (seconds since 1970): resuming
+    /// keeps it, so the dates stay in one sequence.
+    pub base_time_secs: u64,
 }
 
 /// One file of a plan.
@@ -167,6 +170,10 @@ pub struct Plan {
     /// `replace_earlier` removes those not part of this transfer, after it
     /// has verified every new file.
     pub earlier_files: Vec<String>,
+    /// Other audio files in the destination folder: not from an earlier QFO
+    /// transfer and not named like a file of this plan. A player that plays
+    /// the folder mixes them into the order (finding C1-M4).
+    pub other_audio_files: usize,
     /// Set when this plan continues an unfinished transfer (finding Q4).
     pub resume: Option<ResumeInfo>,
     pub issues: Vec<PlanIssue>,
@@ -203,6 +210,20 @@ impl Plan {
     /// The modification-time step between files on this destination.
     pub fn time_step(&self) -> Duration {
         Duration::from_secs(self.fs.kind.mtime_step_secs())
+    }
+
+    /// The date the first file gets if this plan starts at `now` (seconds
+    /// since 1970): the same base the transfer uses, or the unfinished
+    /// run's when resuming (finding C1-L8: the dialog's preview did not
+    /// match the real dates).
+    pub fn first_date_secs(&self, now: SystemTime) -> u64 {
+        match self.resume {
+            Some(r) => r.base_time_secs,
+            None => timestamp_base(now, self.files.len(), self.time_step())
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        }
     }
 
     /// The name limit used for planned names (room is left for [`PART_SUFFIX`]).
@@ -557,6 +578,23 @@ pub fn plan_from(
             ));
         }
     }
+    // A drive whose file system QFO cannot tell may refuse characters such
+    // as emoji, with a misleading error (finding C1-L10): said up front.
+    if caps.local && info.kind == FsKind::Other {
+        let unusual = files.iter().filter(|f| !f.dest_name.is_ascii()).count();
+        if unusual > 0 {
+            let mut it = issue(
+                Severity::Warning,
+                ErrorCode::E106,
+                None,
+                Msg::new().t("QFO cannot tell which file system this drive uses; ").n(unusual).t(
+                    " file name(s) have characters (such as emoji or accents) that some drives refuse",
+                ),
+            );
+            it.fix = Some("If the transfer stops on such a name, rename that file or leave it out. Drives formatted as exFAT or NTFS take such names.");
+            issues.push(it);
+        }
+    }
     if renamed_for_safety > 0 && !opts.method.renames() {
         issues.push(issue(
             Severity::Warning,
@@ -607,6 +645,7 @@ pub fn plan_from(
             done: finished().count(),
             total: j.entries.len(),
             bytes: finished().map(|e| e.size).sum(),
+            base_time_secs: j.base_time_secs,
         }
     });
     let existing = existing
@@ -666,17 +705,19 @@ pub fn plan_from(
                 None,
                 Msg::new()
                     .t("not enough free space: ")
-                    .n(needed)
-                    .t(" needed (with margin), ")
-                    .n(free)
+                    .bytes(needed)
+                    .t(" needed (with a small margin), ")
+                    .bytes(free)
                     .t(" free"),
             ));
         }
     }
 
     // Files from earlier transfers (finding R-M4).
+    // Players play a folder as a whole: any other audio file in it is
+    // mixed into the order (finding C1-M4).
     let mut earlier_files = Vec::new();
-    let mut foreign_numbered = 0usize;
+    let mut other_audio_files = 0usize;
     if let Ok(listing) = fs.list(&dest_dir) {
         for f in &listing {
             let key = fold_key(&f.name);
@@ -688,8 +729,8 @@ pub fn plan_from(
                     earlier_files.push(f.name.clone())
                 }
                 _ => {
-                    if !used.contains(&f.name) && looks_numbered(&f.name) {
-                        foreign_numbered += 1;
+                    if !used.contains(&f.name) && has_audio_extension(Path::new(&f.name)) {
+                        other_audio_files += 1;
                     }
                 }
             }
@@ -701,20 +742,22 @@ pub fn plan_from(
             Severity::Warning,
             ErrorCode::E117,
             None,
-            Msg::new()
-                .n(earlier_files.len())
-                .t(" file(s) from an earlier QFO transfer are in this folder"),
+            Msg::new().n(earlier_files.len()).t(
+                " file(s) from an earlier QFO transfer are in this folder; unless they are replaced, players will mix them into the new order",
+            ),
         ));
     }
-    if foreign_numbered > 0 && opts.method.renames() {
-        issues.push(issue(
+    if other_audio_files > 0 {
+        let mut it = issue(
             Severity::Warning,
             ErrorCode::E117,
             None,
-            Msg::new().n(foreign_numbered).t(
-                " other numbered file(s) are in this folder; players may mix them into the order",
+            Msg::new().n(other_audio_files).t(
+                " other audio file(s) are in this folder; players will mix them into your order",
             ),
-        ));
+        );
+        it.fix = Some("To keep the order exact, choose an empty folder or make a new one.");
+        issues.push(it);
     }
 
     let playlist_name = opts.playlist.as_ref().map(|p| {
@@ -741,16 +784,10 @@ pub fn plan_from(
         reclaim_bytes,
         playlist_name,
         earlier_files,
+        other_audio_files,
         resume,
         issues,
     })
-}
-
-/// Whether a name starts like a numbered prefix: three or more digits, then
-/// " - " (QFO's own pattern, from this or another tool).
-fn looks_numbered(name: &str) -> bool {
-    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
-    digits >= 3 && name[digits..].starts_with(" - ")
 }
 
 /// One playlist entry.
