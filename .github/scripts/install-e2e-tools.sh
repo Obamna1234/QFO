@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs what the end-to-end UI tests need on a CI runner:
 #   Linux:   WebKitWebDriver (webkit2gtk-driver), Xvfb, xclip (to read the clipboard back), ImageMagick
-#   Windows: msedgedriver of exactly the installed WebView2 runtime's version (from Microsoft)
+#   Windows: msedgedriver of exactly the installed WebView2 runtime's version (from Microsoft,
+#            checked against its published SHA-256 and its Authenticode signature)
 #   both:    tauri-driver (pinned version, built from crates.io with its lockfile)
 # On Windows it writes QFO_NATIVE_DRIVER=<path> to $GITHUB_ENV.
 set -euo pipefail
@@ -23,7 +24,17 @@ case "$(uname -s)" in
     echo "WebView2 runtime $version"
     dir="${RUNNER_TEMP:-/tmp}/msedgedriver"
     mkdir -p "$dir"
-    curl -sSfL --retry 3 -o "$dir/edgedriver.zip" "https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip"
+    url="https://msedgedriver.microsoft.com/$version/edgedriver_win64.zip"
+    # The SHA-256 Microsoft's winget catalogue (microsoft/winget-pkgs) publishes for this exact download. It
+    # comes from another host than the download itself. No published hash for this version: stop.
+    manifest="https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/m/Microsoft/EdgeDriver/$version/Microsoft.EdgeDriver.installer.yaml"
+    if ! curl -sSfL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize 1000000 -o "$dir/edgedriver.yaml" "$manifest"; then
+      echo "::error title=e2e tools::could not get the published checksum for msedgedriver $version (network, or not in winget-pkgs yet); try again later"
+      exit 1
+    fi
+    expected=$(bash "$(dirname "$0")/winget-sha256.sh" "$dir/edgedriver.yaml" "$url")
+    curl -sSfL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize 200000000 -o "$dir/edgedriver.zip" "$url"
+    bash "$(dirname "$0")/check-sha256.sh" "$dir/edgedriver.zip" "$expected"
     # Git Bash on windows-latest has no unzip, and its tar is GNU tar (no zip
     # support), so let PowerShell's Expand-Archive unpack it. Paths go through
     # the environment, never into the PowerShell command text.
@@ -34,8 +45,7 @@ case "$(uname -s)" in
       echo "::error title=e2e tools::msedgedriver.exe missing after unpacking the download"
       exit 1
     fi
-    # Microsoft publishes no checksums for these downloads, so check the
-    # driver's Authenticode signature instead: it must be valid and Microsoft's
+    # And the driver's Authenticode signature must be valid and Microsoft's
     # before it runs. (The job holds no secrets; this guards the test result.)
     exe=$(cygpath -w "$dir/msedgedriver.exe")
     # shellcheck disable=SC2016 # PowerShell expands these, not bash

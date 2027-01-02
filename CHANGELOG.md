@@ -38,6 +38,8 @@ All notable changes to QFO are listed here. The format follows
   wrote, with an option to replace an earlier set; auto-sort keeps albums together when tags differ between
   tracks; safe terminal output in the command line; and smaller fixes (journal and part-file clean-up, id
   limits, compact queue files, daylight-saving changes on FAT, NTFS-style name clashes).
+- Hardening: a limit on how much of a file is read for its tags, more permanent tests with hostile files, and
+  checksum checks for the tools the tests download. Long AAC files are added faster.
 - End-to-end, hostile-input (fixed-seed) and 100,000-track tests; cargo-fuzz targets.
 - Project scaffold: Rust workspace (`qfo-core`, `qfo-devices`, `qfo-log`, `qfo-cli`), Tauri 2 desktop shell and
   Svelte 5 + TypeScript interface.

@@ -13,6 +13,8 @@ on:
       - ".github/scripts/sign-checksums.sh"
       - ".github/scripts/verify-checksums.sh"
       - ".github/scripts/release-signing-test.sh"
+      - ".github/scripts/install-minisign.sh"
+      - ".github/scripts/check-sha256.sh"
       - ".github/workflows/release-signing-test.yml"
       - ".github/workflows/release.yml"
   pull_request:
@@ -21,6 +23,8 @@ on:
       - ".github/scripts/sign-checksums.sh"
       - ".github/scripts/verify-checksums.sh"
       - ".github/scripts/release-signing-test.sh"
+      - ".github/scripts/install-minisign.sh"
+      - ".github/scripts/check-sha256.sh"
       - ".github/workflows/release-signing-test.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
@@ -38,10 +42,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install minisign and shellcheck
+      - name: Install shellcheck
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q minisign shellcheck > /dev/null
+          sudo apt-get install -y -q shellcheck > /dev/null
+
+      - name: Install minisign (pinned version, SHA-256 checked)
+        run: bash .github/scripts/install-minisign.sh
 
       - name: Lint the release scripts
         run: shellcheck -x .github/scripts/*.sh
