@@ -37,6 +37,8 @@ enum Mode {
     SelfLoop,
     /// This many entries QFO cannot use (names with a separator).
     BadNames(usize),
+    /// Files with audio names and sizes that do not start like audio.
+    NotAudio,
 }
 
 struct Evil {
@@ -115,6 +117,9 @@ impl PhoneBackend for Evil {
                 obj("loop", "loop", true, 0),
                 obj(&format!("{n}m"), "a.mp3", false, mp3),
             ],
+            Mode::NotAudio => ["a.mp3", "b.flac", "c.m4a", "d.wav", "e.exe"]
+                .map(|n| obj(n, n, false, mp3))
+                .into(),
             Mode::BadNames(count) => (0..count)
                 .map(|i| obj(&format!("b{i}"), format!("{long}/{i}.mp3"), false, mp3))
                 .collect(),
@@ -152,6 +157,13 @@ impl PhoneBackend for Evil {
             _ => MP3.len() as u64,
         };
         let n = (buf.len() as u64).min(size.saturating_sub(offset)) as usize;
+        if self.mode == Mode::NotAudio {
+            buf[..n].fill(0);
+            if offset == 0 && n >= 2 {
+                buf[..2].copy_from_slice(b"MZ");
+            }
+            return Ok(n);
+        }
         for (i, b) in buf[..n].iter_mut().enumerate() {
             *b = usize::try_from(offset)
                 .ok()
@@ -286,4 +298,15 @@ fn a_phone_full_of_bad_names_keeps_few_issues() {
     assert!(r.files.is_empty());
     assert_eq!(r.issues.len(), MAX_SCAN_ISSUES);
     assert_eq!(r.issue_count(), 50_000);
+}
+
+/// Files on a phone are judged by their contents too, not by their names.
+#[test]
+fn other_files_named_as_audio_on_a_phone_are_refused() {
+    let b = Arc::new(Evil::new(Mode::NotAudio));
+    let fs = PhoneFs::new(Arc::clone(&b) as Arc<dyn PhoneBackend>);
+    let r = scan_phone(&fs, &[root()], &ScanOptions::default(), &NullSink);
+    assert!(r.files.is_empty(), "{:?}", r.files);
+    assert_eq!(r.issue_count(), 4);
+    assert!(r.issues.iter().all(|i| i.kind == ScanIssueKind::NotAudio));
 }

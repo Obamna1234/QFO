@@ -8,6 +8,8 @@
 //!   larger than [`MAX_TAG_BYTES`] are not read (finding M1);
 //! - compressed ID3v2 frames are never inflated (lofty's
 //!   `id3v2_compression_support` feature is off; finding H1);
+//! - at most [`TAG_READ_BUDGET`] bytes of a file are read for its tags,
+//!   however large it is;
 //! - every text field is cleaned of control characters and capped at
 //!   [`MAX_TEXT_BYTES`] bytes of UTF-8, and all text fields of one track
 //!   together at [`MAX_TRACK_TEXT_BYTES`] (finding N2: bytes, not
@@ -21,7 +23,8 @@ use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag};
 use serde::{Deserialize, Serialize};
-use std::io::{Cursor, Read, Seek};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
@@ -41,6 +44,12 @@ pub const TAG_ALLOCATION_LIMIT: usize = 8 * 1024 * 1024;
 /// practice only huge embedded pictures, or hostile files) fall back to the
 /// file name.
 pub const MAX_TAG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The most bytes read from one file on this computer while looking for its
+/// tags and duration (phones have their own, smaller budget): several times
+/// what the largest accepted tag needs, and enough for the duration of a
+/// day-long file in every format.
+pub const TAG_READ_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// Track and disc numbers above this are treated as missing.
 const MAX_NUMBER: u32 = 9999;
@@ -327,11 +336,11 @@ fn check_tag_sizes<R: Read + Seek>(r: &mut R) -> Result<(), String> {
     Ok(())
 }
 
-fn read_with<R: Read + Seek>(mut reader: R) -> Result<TrackTags, String> {
+fn read_with<R: Read + Seek>(mut reader: R, duration: bool) -> Result<TrackTags, String> {
     check_tag_sizes(&mut reader)?;
     apply_limits();
     let tagged = Probe::new(reader)
-        .options(parse_options())
+        .options(parse_options().read_properties(duration))
         .guess_file_type()
         .map_err(|e| e.to_string())?
         .read()
@@ -351,11 +360,75 @@ fn read_with<R: Read + Seek>(mut reader: R) -> Result<TrackTags, String> {
     Ok(out)
 }
 
-fn guarded<R: Read + Seek>(reader: R) -> Result<TrackTags, String> {
-    match catch_unwind(AssertUnwindSafe(|| read_with(reader))) {
+fn guarded<R: Read + Seek>(reader: R, duration: bool) -> Result<TrackTags, String> {
+    match catch_unwind(AssertUnwindSafe(|| read_with(reader, duration))) {
         Ok(r) => r,
         Err(_) => Err("the tag reader failed on this file".to_string()),
     }
+}
+
+/// A file that stops giving bytes, with an error, after `left` of them.
+/// Short seeks stay inside the buffer instead of emptying it, because some
+/// formats are read by hopping from frame to frame.
+struct Budgeted<'a> {
+    inner: BufReader<&'a File>,
+    pos: u64,
+    left: u64,
+}
+
+impl Read for Budgeted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Err(std::io::Error::other(
+                "QFO stopped reading this file: it asked for too much of it",
+            ));
+        }
+        let most = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = self.inner.read(&mut buf[..most])?;
+        self.pos += n as u64;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Budgeted<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let hop = match to {
+            SeekFrom::Current(by) => Some(by),
+            SeekFrom::Start(at) => i64::try_from(i128::from(at) - i128::from(self.pos)).ok(),
+            SeekFrom::End(_) => None,
+        };
+        self.pos = match hop.and_then(|by| Some((by, self.pos.checked_add_signed(by)?))) {
+            Some((by, at)) => {
+                self.inner.seek_relative(by)?;
+                at
+            }
+            None => self.inner.seek(to)?,
+        };
+        Ok(self.pos)
+    }
+}
+
+/// The tags of `file`, reading at most [`TAG_READ_BUDGET`] bytes of it. If
+/// working out the duration used that up, the tags are read without it.
+fn tags_of(file: &File) -> Result<TrackTags, String> {
+    let open = || {
+        let mut inner = BufReader::new(file);
+        inner.rewind().map_err(|e| e.to_string())?;
+        Ok::<_, String>(Budgeted {
+            inner,
+            pos: 0,
+            left: TAG_READ_BUDGET,
+        })
+    };
+    let mut first = open()?;
+    let result = guarded(&mut first, true);
+    if result.is_err() && first.left == 0 {
+        return guarded(open()?, false);
+    }
+    result
 }
 
 /// Reads tags from `path`. Never fails: on any problem it returns tags taken
@@ -367,21 +440,14 @@ pub fn read_tags(path: &Path) -> (TrackTags, Option<String>) {
         .unwrap_or_default();
     let result = crate::srcfile::open_source(path, None)
         .map_err(|e| e.to_string())
-        .and_then(|(f, _)| guarded(std::io::BufReader::new(f)));
+        .and_then(|(f, _)| tags_of(&f));
     finish(result, &file_name)
 }
 
 /// Reads tags from a file that is already open (at any position; it is
 /// rewound first). Never fails, like [`read_tags`].
-pub fn read_tags_from_file(
-    mut file: std::fs::File,
-    file_name: &str,
-) -> (TrackTags, Option<String>) {
-    let result = file
-        .seek(std::io::SeekFrom::Start(0))
-        .map_err(|e| e.to_string())
-        .and_then(|_| guarded(std::io::BufReader::new(file)));
-    finish(result, file_name)
+pub fn read_tags_from_file(file: File, file_name: &str) -> (TrackTags, Option<String>) {
+    finish(tags_of(&file), file_name)
 }
 
 /// Reads tags through any seekable reader (a file on a phone, read in
@@ -390,12 +456,12 @@ pub fn read_tags_from_reader<R: Read + Seek>(
     reader: R,
     file_name: &str,
 ) -> (TrackTags, Option<String>) {
-    finish(guarded(reader), file_name)
+    finish(guarded(reader, true), file_name)
 }
 
 /// Reads tags from bytes already in memory (used by tests and fuzzing).
 pub fn read_tags_from_bytes(bytes: &[u8], file_name: &str) -> (TrackTags, Option<String>) {
-    finish(guarded(Cursor::new(bytes)), file_name)
+    finish(guarded(Cursor::new(bytes), true), file_name)
 }
 
 fn finish(result: Result<TrackTags, String>, file_name: &str) -> (TrackTags, Option<String>) {
