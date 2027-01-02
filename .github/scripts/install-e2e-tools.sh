@@ -29,17 +29,12 @@ case "$(uname -s)" in
     # comes from another host than the download itself. No published hash for this version: stop.
     manifest="https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/m/Microsoft/EdgeDriver/$version/Microsoft.EdgeDriver.installer.yaml"
     if ! curl -sSfL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize 1000000 -o "$dir/edgedriver.yaml" "$manifest"; then
-      echo "::error title=e2e tools::no published checksum for msedgedriver $version in winget-pkgs (yet?); try again later"
+      echo "::error title=e2e tools::could not get the published checksum for msedgedriver $version (network, or not in winget-pkgs yet); try again later"
       exit 1
     fi
     expected=$(bash "$(dirname "$0")/winget-sha256.sh" "$dir/edgedriver.yaml" "$url")
     curl -sSfL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize 200000000 -o "$dir/edgedriver.zip" "$url"
-    actual=$(sha256sum < "$dir/edgedriver.zip" | cut -d' ' -f1)
-    if [ "$actual" != "$expected" ]; then
-      echo "::error title=e2e tools::msedgedriver $version does not match its published SHA-256 (expected $expected, got $actual)"
-      exit 1
-    fi
-    echo "msedgedriver $version: SHA-256 matches the published one"
+    bash "$(dirname "$0")/check-sha256.sh" "$dir/edgedriver.zip" "$expected"
     # Git Bash on windows-latest has no unzip, and its tar is GNU tar (no zip
     # support), so let PowerShell's Expand-Archive unpack it. Paths go through
     # the environment, never into the PowerShell command text.

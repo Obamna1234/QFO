@@ -8,8 +8,7 @@
 //!   larger than [`MAX_TAG_BYTES`] are not read (finding M1);
 //! - compressed ID3v2 frames are never inflated (lofty's
 //!   `id3v2_compression_support` feature is off; finding H1);
-//! - at most [`TAG_READ_BUDGET`] bytes of a file are read for its tags,
-//!   however large it is;
+//! - the reading done for one file's tags is limited by [`TAG_READ_BUDGET`];
 //! - every text field is cleaned of control characters and capped at
 //!   [`MAX_TEXT_BYTES`] bytes of UTF-8, and all text fields of one track
 //!   together at [`MAX_TRACK_TEXT_BYTES`] (finding N2: bytes, not
@@ -45,11 +44,15 @@ pub const TAG_ALLOCATION_LIMIT: usize = 8 * 1024 * 1024;
 /// file name.
 pub const MAX_TAG_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The most bytes read from one file on this computer while looking for its
-/// tags and duration (phones have their own, smaller budget): several times
-/// what the largest accepted tag needs, and enough for the duration of a
-/// day-long file in every format.
+/// How much reading one file on this computer may cost while its tags and
+/// duration are looked for (phones have their own, smaller budget). Bytes
+/// given to the tag reader count, and so does a full buffer for every jump
+/// to another part of the file. That is several times what the largest
+/// accepted tag needs, and enough for the duration of a day-long file.
 pub const TAG_READ_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// The buffer used to read tags from a file on this computer.
+const READ_BUFFER: usize = 8 * 1024;
 
 /// Track and disc numbers above this are treated as missing.
 const MAX_NUMBER: u32 = 9999;
@@ -336,11 +339,11 @@ fn check_tag_sizes<R: Read + Seek>(r: &mut R) -> Result<(), String> {
     Ok(())
 }
 
-fn read_with<R: Read + Seek>(mut reader: R, duration: bool) -> Result<TrackTags, String> {
+fn read_with<R: Read + Seek>(mut reader: R) -> Result<TrackTags, String> {
     check_tag_sizes(&mut reader)?;
     apply_limits();
     let tagged = Probe::new(reader)
-        .options(parse_options().read_properties(duration))
+        .options(parse_options())
         .guess_file_type()
         .map_err(|e| e.to_string())?
         .read()
@@ -360,14 +363,14 @@ fn read_with<R: Read + Seek>(mut reader: R, duration: bool) -> Result<TrackTags,
     Ok(out)
 }
 
-fn guarded<R: Read + Seek>(reader: R, duration: bool) -> Result<TrackTags, String> {
-    match catch_unwind(AssertUnwindSafe(|| read_with(reader, duration))) {
+fn guarded<R: Read + Seek>(reader: R) -> Result<TrackTags, String> {
+    match catch_unwind(AssertUnwindSafe(|| read_with(reader))) {
         Ok(r) => r,
         Err(_) => Err("the tag reader failed on this file".to_string()),
     }
 }
 
-/// A file that stops giving bytes, with an error, after `left` of them.
+/// A file that stops giving bytes, with an error, once `left` is used up.
 /// Short seeks stay inside the buffer instead of emptying it, because some
 /// formats are read by hopping from frame to frame.
 struct Budgeted<'a> {
@@ -407,28 +410,24 @@ impl Seek for Budgeted<'_> {
             }
             None => self.inner.seek(to)?,
         };
+        // A jump makes the next read fetch a new buffer. Steps to the next
+        // frame and small steps back are ordinary reading.
+        if !hop.is_some_and(|by| (-1024..=READ_BUFFER as i64).contains(&by)) {
+            self.left = self.left.saturating_sub(READ_BUFFER as u64);
+        }
         Ok(self.pos)
     }
 }
 
-/// The tags of `file`, reading at most [`TAG_READ_BUDGET`] bytes of it. If
-/// working out the duration used that up, the tags are read without it.
+/// The tags of `file`, spending at most [`TAG_READ_BUDGET`] on it.
 fn tags_of(file: &File) -> Result<TrackTags, String> {
-    let open = || {
-        let mut inner = BufReader::new(file);
-        inner.rewind().map_err(|e| e.to_string())?;
-        Ok::<_, String>(Budgeted {
-            inner,
-            pos: 0,
-            left: TAG_READ_BUDGET,
-        })
-    };
-    let mut first = open()?;
-    let result = guarded(&mut first, true);
-    if result.is_err() && first.left == 0 {
-        return guarded(open()?, false);
-    }
-    result
+    let mut inner = BufReader::with_capacity(READ_BUFFER, file);
+    inner.rewind().map_err(|e| e.to_string())?;
+    guarded(Budgeted {
+        inner,
+        pos: 0,
+        left: TAG_READ_BUDGET,
+    })
 }
 
 /// Reads tags from `path`. Never fails: on any problem it returns tags taken
@@ -456,12 +455,12 @@ pub fn read_tags_from_reader<R: Read + Seek>(
     reader: R,
     file_name: &str,
 ) -> (TrackTags, Option<String>) {
-    finish(guarded(reader, true), file_name)
+    finish(guarded(reader), file_name)
 }
 
 /// Reads tags from bytes already in memory (used by tests and fuzzing).
 pub fn read_tags_from_bytes(bytes: &[u8], file_name: &str) -> (TrackTags, Option<String>) {
-    finish(guarded(Cursor::new(bytes), true), file_name)
+    finish(guarded(Cursor::new(bytes)), file_name)
 }
 
 fn finish(result: Result<TrackTags, String>, file_name: &str) -> (TrackTags, Option<String>) {

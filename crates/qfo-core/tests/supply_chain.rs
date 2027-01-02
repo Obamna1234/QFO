@@ -127,48 +127,93 @@ fn no_archive_or_updater_dependencies() {
     }
 }
 
-/// Byte offset of `needle` in `text`.
-fn at(text: &str, needle: &str) -> usize {
-    text.find(needle)
-        .unwrap_or_else(|| panic!("missing: {needle}"))
+/// The command lines of a script or workflow: no comments, no indentation.
+fn commands(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect()
+}
+
+/// The position of the command line that is exactly `want`.
+fn line_at(lines: &[&str], want: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| *l == want)
+        .unwrap_or_else(|| panic!("missing line: {want}"))
+}
+
+/// The position of the first command line starting with `want`.
+fn line_from(lines: &[&str], want: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l.starts_with(want))
+        .unwrap_or_else(|| panic!("missing: {want}"))
 }
 
 #[test]
 fn the_edge_driver_is_checked_before_it_is_unpacked_and_run() {
     let s = read(".github/scripts/install-e2e-tools.sh");
-    let expected = at(&s, "winget-sha256.sh\" \"$dir/edgedriver.yaml\" \"$url\"");
-    let download = at(&s, "-o \"$dir/edgedriver.zip\" \"$url\"");
-    let compare = at(&s, "if [ \"$actual\" != \"$expected\" ]; then");
-    let unpack = at(&s, "Expand-Archive -LiteralPath");
-    let signature = at(&s, "$(QFO_EXE=\"$exe\" powershell");
-    let first_run = at(&s, "\"$dir/msedgedriver.exe\" --version");
-    assert!(expected < download && download < compare && compare < unpack);
-    assert!(unpack < signature && signature < first_run);
+    let l = commands(&s);
+    assert!(l.contains(&"set -euo pipefail"));
+    let expected = line_at(
+        &l,
+        r#"expected=$(bash "$(dirname "$0")/winget-sha256.sh" "$dir/edgedriver.yaml" "$url")"#,
+    );
+    let check = line_at(
+        &l,
+        r#"bash "$(dirname "$0")/check-sha256.sh" "$dir/edgedriver.zip" "$expected""#,
+    );
+    let signature = line_from(&l, "signer=$(QFO_EXE=");
+    let first_run = line_from(&l, r#""$dir/msedgedriver.exe" --version"#);
+    let unpack = l
+        .iter()
+        .position(|l| l.contains("Expand-Archive -LiteralPath"))
+        .expect("unpacking");
+    assert!(expected < check && check < unpack && unpack < signature && signature < first_run);
+    // The hash is set once, and nothing replaces the checked file.
+    assert_eq!(l.iter().filter(|l| l.contains("expected=")).count(), 1);
+    assert_eq!(
+        l.iter()
+            .filter(|l| l.contains("-o \"$dir/edgedriver.zip\""))
+            .count(),
+        1
+    );
 }
 
 #[test]
 fn minisign_is_pinned_and_checked_before_it_is_unpacked() {
     let s = read(".github/scripts/install-minisign.sh");
-    let pin = s
-        .lines()
-        .find_map(|l| l.strip_prefix("SHA256="))
-        .expect("pinned SHA-256");
+    let l = commands(&s);
+    assert!(l.contains(&"set -euo pipefail"));
+    let pin = l[line_from(&l, "SHA256=")].trim_start_matches("SHA256=");
     assert!(pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert!(at(&s, "sha256sum -c --quiet -") < at(&s, "tar -xzf"));
+    let check = line_at(
+        &l,
+        r#"bash "$(dirname "$0")/check-sha256.sh" "$work/minisign.tar.gz" "$SHA256""#,
+    );
+    assert!(check < line_from(&l, "tar -xzf"));
     let wf = read(".github/workflows/release-signing-test.yml");
-    assert!(wf.contains("bash .github/scripts/install-minisign.sh"));
+    let w = commands(&wf);
+    line_at(&w, "run: bash .github/scripts/install-minisign.sh");
+    assert!(!w
+        .iter()
+        .any(|l| l.contains("apt-get") && l.contains("minisign")));
 }
 
-/// Scripts download over HTTPS only, and with a size cap.
+/// Scripts and workflows download over HTTPS only, and with a size cap.
 #[test]
-fn ci_script_downloads_are_https_and_capped() {
+fn ci_downloads_are_https_and_capped() {
     let mut files = Vec::new();
     files_in(".github/scripts", "sh", &mut files);
+    files_in(".github/workflows", "yml", &mut files);
     let mut downloads = 0;
     for f in files {
-        for line in fs::read_to_string(&f).unwrap().lines() {
-            let l = line.trim_start();
-            if l.starts_with('#') || !(l.contains("curl ") || l.contains("wget ")) {
+        for l in commands(&fs::read_to_string(&f).unwrap()) {
+            if !["curl ", "wget ", "Invoke-WebRequest", "iwr "]
+                .iter()
+                .any(|w| l.contains(w))
+            {
                 continue;
             }
             downloads += 1;
@@ -182,6 +227,32 @@ fn ci_script_downloads_are_https_and_capped() {
         }
     }
     assert_eq!(downloads, 3, "a new download needs a checksum: see above");
+}
+
+/// The hash check itself, run on a good and on a changed file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_download_fails_the_hash_check() {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("tool.zip");
+    fs::write(&file, b"abc").unwrap();
+    let ok = |hash: &str| {
+        std::process::Command::new("bash")
+            .arg(root().join(".github/scripts/check-sha256.sh"))
+            .arg(&file)
+            .arg(hash)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(ok(abc));
+    assert!(!ok(&abc.replace('b', "c")));
+    assert!(!ok(&abc[..63]));
+    assert!(!ok(""));
+    fs::write(&file, b"abd").unwrap();
+    assert!(!ok(abc));
 }
 
 /// Dependabot waits before proposing a new release, for every ecosystem.

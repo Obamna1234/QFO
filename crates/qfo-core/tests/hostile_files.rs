@@ -396,6 +396,35 @@ fn a_long_ordinary_file_keeps_its_duration() {
     assert!(ms > 30 * 60 * 1000, "{ms} ms");
 }
 
+/// What one huge file costs to scan, counted by the system, stays near the
+/// budget; and its tags, which are at the start, are still found.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_huge_file_costs_little_reading_and_keeps_its_tags() {
+    let read_so_far = || -> u64 {
+        let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+        let line = io.lines().find_map(|l| l.strip_prefix("rchar: "));
+        line.unwrap().parse().unwrap()
+    };
+    let t = tempfile::tempdir().unwrap();
+    let track = write_track(
+        t.path(),
+        "a.mp3",
+        &spec("Artist", "Album", None, Some(3), "Title"),
+    );
+    let f = fs::OpenOptions::new().append(true).open(&track).unwrap();
+    f.set_len(4 << 40).expect("a sparse file");
+    let before = read_so_far();
+    let report = scan_dir(t.path());
+    let cost = read_so_far() - before;
+    assert!(
+        cost < 2 * qfo_core::tags::TAG_READ_BUDGET,
+        "{cost} bytes read"
+    );
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].tags.title.as_deref(), Some("Title"));
+}
+
 /// Copies are plain data: an executable bit on the source is not carried
 /// over.
 #[cfg(unix)]

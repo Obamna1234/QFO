@@ -24,10 +24,7 @@ work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/minisign.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 curl -sSfL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize "$MAX_BYTES" -o "$work/minisign.tar.gz" \
   "https://github.com/jedisct1/minisign/releases/download/$VERSION/minisign-$VERSION-linux.tar.gz"
-if ! printf '%s  %s\n' "$SHA256" "$work/minisign.tar.gz" | sha256sum -c --quiet -; then
-  echo "::error title=minisign::the download does not match the pinned SHA-256; nothing was installed" >&2
-  exit 1
-fi
+bash "$(dirname "$0")/check-sha256.sh" "$work/minisign.tar.gz" "$SHA256"
 # Only the one program is unpacked.
 tar -xzf "$work/minisign.tar.gz" -C "$work" --warning=no-unknown-keyword "minisign-linux/$arch/minisign"
 if [ $# -gt 0 ]; then

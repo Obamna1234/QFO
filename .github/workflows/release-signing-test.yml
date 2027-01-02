@@ -14,6 +14,7 @@ on:
       - ".github/scripts/verify-checksums.sh"
       - ".github/scripts/release-signing-test.sh"
       - ".github/scripts/install-minisign.sh"
+      - ".github/scripts/check-sha256.sh"
       - ".github/workflows/release-signing-test.yml"
       - ".github/workflows/release.yml"
   pull_request:
@@ -23,6 +24,7 @@ on:
       - ".github/scripts/verify-checksums.sh"
       - ".github/scripts/release-signing-test.sh"
       - ".github/scripts/install-minisign.sh"
+      - ".github/scripts/check-sha256.sh"
       - ".github/workflows/release-signing-test.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
