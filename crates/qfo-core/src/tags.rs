@@ -48,7 +48,8 @@ pub const MAX_TAG_BYTES: u64 = 16 * 1024 * 1024;
 /// duration are looked for (phones have their own, smaller budget). Bytes
 /// given to the tag reader count, and so does a full buffer for every jump
 /// to another part of the file. That is several times what the largest
-/// accepted tag needs, and enough for the duration of a day-long file.
+/// accepted tag needs, and enough for the duration of ordinary files of many
+/// hours; past it a file keeps its tags but may show no duration.
 pub const TAG_READ_BUDGET: u64 = 64 * 1024 * 1024;
 
 /// The buffer used to read tags from a file on this computer.
@@ -339,11 +340,11 @@ fn check_tag_sizes<R: Read + Seek>(r: &mut R) -> Result<(), String> {
     Ok(())
 }
 
-fn read_with<R: Read + Seek>(mut reader: R) -> Result<TrackTags, String> {
+fn read_with<R: Read + Seek>(mut reader: R, duration: bool) -> Result<TrackTags, String> {
     check_tag_sizes(&mut reader)?;
     apply_limits();
     let tagged = Probe::new(reader)
-        .options(parse_options())
+        .options(parse_options().read_properties(duration))
         .guess_file_type()
         .map_err(|e| e.to_string())?
         .read()
@@ -363,8 +364,8 @@ fn read_with<R: Read + Seek>(mut reader: R) -> Result<TrackTags, String> {
     Ok(out)
 }
 
-fn guarded<R: Read + Seek>(reader: R) -> Result<TrackTags, String> {
-    match catch_unwind(AssertUnwindSafe(|| read_with(reader))) {
+fn guarded<R: Read + Seek>(reader: R, duration: bool) -> Result<TrackTags, String> {
+    match catch_unwind(AssertUnwindSafe(|| read_with(reader, duration))) {
         Ok(r) => r,
         Err(_) => Err("the tag reader failed on this file".to_string()),
     }
@@ -419,15 +420,25 @@ impl Seek for Budgeted<'_> {
     }
 }
 
-/// The tags of `file`, spending at most [`TAG_READ_BUDGET`] on it.
-fn tags_of(file: &File) -> Result<TrackTags, String> {
-    let mut inner = BufReader::with_capacity(READ_BUFFER, file);
-    inner.rewind().map_err(|e| e.to_string())?;
-    guarded(Budgeted {
-        inner,
-        pos: 0,
-        left: TAG_READ_BUDGET,
-    })
+/// The tags of `file`, spending at most `budget` on tags and duration. If
+/// that is used up and nothing could be read, the tags alone are tried once
+/// more with a small budget of their own.
+fn tags_of(file: &File, budget: u64) -> Result<TrackTags, String> {
+    let open = |left| {
+        let mut inner = BufReader::with_capacity(READ_BUFFER, file);
+        inner.rewind().map_err(|e| e.to_string())?;
+        Ok::<_, String>(Budgeted {
+            inner,
+            pos: 0,
+            left,
+        })
+    };
+    let mut first = open(budget)?;
+    let result = guarded(&mut first, true);
+    if result.is_err() && first.left == 0 {
+        return guarded(open(2 * MAX_TAG_BYTES)?, false);
+    }
+    result
 }
 
 /// Reads tags from `path`. Never fails: on any problem it returns tags taken
@@ -439,14 +450,14 @@ pub fn read_tags(path: &Path) -> (TrackTags, Option<String>) {
         .unwrap_or_default();
     let result = crate::srcfile::open_source(path, None)
         .map_err(|e| e.to_string())
-        .and_then(|(f, _)| tags_of(&f));
+        .and_then(|(f, _)| tags_of(&f, TAG_READ_BUDGET));
     finish(result, &file_name)
 }
 
 /// Reads tags from a file that is already open (at any position; it is
 /// rewound first). Never fails, like [`read_tags`].
 pub fn read_tags_from_file(file: File, file_name: &str) -> (TrackTags, Option<String>) {
-    finish(tags_of(&file), file_name)
+    finish(tags_of(&file, TAG_READ_BUDGET), file_name)
 }
 
 /// Reads tags through any seekable reader (a file on a phone, read in
@@ -455,12 +466,12 @@ pub fn read_tags_from_reader<R: Read + Seek>(
     reader: R,
     file_name: &str,
 ) -> (TrackTags, Option<String>) {
-    finish(guarded(reader), file_name)
+    finish(guarded(reader, true), file_name)
 }
 
 /// Reads tags from bytes already in memory (used by tests and fuzzing).
 pub fn read_tags_from_bytes(bytes: &[u8], file_name: &str) -> (TrackTags, Option<String>) {
-    finish(guarded(Cursor::new(bytes)), file_name)
+    finish(guarded(Cursor::new(bytes), true), file_name)
 }
 
 fn finish(result: Result<TrackTags, String>, file_name: &str) -> (TrackTags, Option<String>) {
@@ -546,6 +557,38 @@ mod tests {
         assert_eq!(t.title.as_deref(), Some("07"));
         let t = tags_from_file_name("");
         assert_eq!(t.title, None);
+    }
+
+    /// A file too long for the budget loses its duration, not its tags.
+    #[test]
+    fn tags_survive_a_used_up_budget() {
+        let mut bytes = b"ID3\x04\0\0\0\0\0\x10TIT2\0\0\0\x06\0\0\x03Title".to_vec();
+        for i in 0..20_000usize {
+            let len = 200 + (i % 6) * 8;
+            let mut frame = vec![0x21u8; len];
+            frame[..7].copy_from_slice(&[
+                0xFF,
+                0xF1,
+                0x50,
+                0x80,
+                (len >> 3) as u8,
+                ((len & 7) as u8) << 5 | 0x1F,
+                0xFC,
+            ]);
+            bytes.extend(frame);
+        }
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("long.aac");
+        std::fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let full = tags_of(&file, TAG_READ_BUDGET).unwrap();
+        assert_eq!(full.title.as_deref(), Some("Title"));
+        assert!(full.duration_ms.is_some());
+        // Budgets that run out at every point of a frame header.
+        for budget in 100_000..100_020 {
+            let short = tags_of(&file, budget).unwrap();
+            assert_eq!(short.title.as_deref(), Some("Title"), "{budget}");
+        }
     }
 
     #[test]
